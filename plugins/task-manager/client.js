@@ -25,6 +25,10 @@ window.__ModuleLoader__.load({
       expandNavigation: "展开导航",
       createdOn: "创建于",
       filtersActive: "筛选已启用",
+      totalTasks: "任务总数",
+      completedCount: "已完成 {count} 项",
+      priorityDistribution: "优先级分布（含已完成）",
+      statusDistribution: "状态分布",
 
       parentTask: "所属主任务",
       board: "看板",
@@ -133,6 +137,10 @@ window.__ModuleLoader__.load({
       expandNavigation: "Expand navigation",
       createdOn: "Created",
       filtersActive: "Filters active",
+      totalTasks: "Total tasks",
+      completedCount: "{count} completed",
+      priorityDistribution: "Priority distribution (includes completed)",
+      statusDistribution: "Status distribution",
 
       parentTask: "Parent task",
       board: "Board",
@@ -268,9 +276,15 @@ window.__ModuleLoader__.load({
       .mtt-card{position:relative;padding:8px 10px;margin:0 0 6px;border:1px solid color-mix(in srgb,var(--mt-line) 75%,transparent);border-radius:7px;background:var(--mt-surface);box-shadow:0 1px 2px #00000003;transition:border-color .15s;overflow-wrap:anywhere}
       .mtt-card:hover{border-color:color-mix(in srgb,var(--mt-muted) 30%,var(--mt-line))}
       .mtt-card-top{display:flex;align-items:flex-start;gap:8px;min-height:20px}
-      .mtt-card input[type=checkbox]{appearance:none;flex-shrink:0;width:14px;height:14px;min-width:14px;padding:0;margin:3px 0 0;border:1.4px solid color-mix(in srgb,var(--mt-muted) 55%,transparent);border-radius:4px;background:transparent;cursor:pointer;display:grid;place-content:center}
-      .mtt-card input[type=checkbox]:checked{background:var(--mt-surface);border-color:var(--mt-completed-mark)}
-      .mtt-card input[type=checkbox]:checked::after{content:'';width:8px;height:4px;border-left:1.25px solid var(--mt-completed-mark);border-bottom:1.25px solid var(--mt-completed-mark);transform:translateY(-1px) rotate(-45deg)}
+      .mtt-task-check{position:relative;display:grid;place-items:center;width:24px;height:24px;margin:-2px -4px;flex:none;cursor:pointer}
+      .mtt .mtt-task-check>input{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;opacity:0;cursor:inherit}
+      .mtt-task-check>span{display:grid;place-items:center;width:14px;height:14px;border:1px solid light-dark(#8b939e,#89939d);border-radius:3px;pointer-events:none}
+      .mtt-task-check:hover>span{border-color:var(--mt-muted)}
+      .mtt-task-check>input:checked+span{border-color:transparent;color:var(--mt-completed-mark)}
+      .mtt-task-check>input:checked+span::after{content:'';width:8px;height:4px;border-left:1.5px solid;border-bottom:1.5px solid;transform:translateY(-1px) rotate(-45deg)}
+      .mtt-task-check>input:focus-visible+span{outline:2px solid var(--mt-accent);outline-offset:2px}
+      .mtt-task-check:has(>input:disabled){cursor:default;opacity:.55}
+      @media(forced-colors:active){.mtt-task-check>span{border-color:ButtonText}.mtt-task-check>input:checked+span{color:ButtonText;border-color:transparent}}
       .mtt-card .mtt-task-title{font-weight:400;line-height:20px;font-size:14px;overflow-wrap:anywhere}
       .mtt-card-top>.mtt-task-title{padding-right:20px!important}
       .mtt-card .mtt-task-title:hover{color:var(--mt-accent)}
@@ -301,17 +315,17 @@ window.__ModuleLoader__.load({
       .mtt-status-dot{width:4px;height:4px;border-radius:50%;background:currentColor;flex-shrink:0}
       .mtt-chip .mtt-icon{width:10px;height:10px}
       .mtt-subtasks{grid-column:1 / -1;grid-row:2;margin:0 0 0 22px;min-width:0}
-      .mtt-card:has(.mtt-subtasks) .mtt-card-top>.mtt-task-title{padding-right:66px!important}
+      .mtt-card:has(.mtt-subtasks) .mtt-card-top>.mtt-task-title{padding-right:90px!important}
       .mtt-subtasks>summary{position:absolute;top:9px;right:34px;list-style:none;display:flex;align-items:center;gap:3px;width:fit-content;max-width:100%;color:var(--mt-muted);font-size:11px;line-height:18px;cursor:pointer;border-radius:4px}
       .mtt-subtasks>summary::-webkit-details-marker{display:none}
       .mtt-subtasks>summary>.mtt-icon{width:10px;height:10px;transition:transform .15s}
+      @container task-card (max-width:380px){.mtt-card:has(.mtt-subtasks) .mtt-card-top>.mtt-task-title{padding-right:66px!important}}
       .mtt-subtasks[open]{margin-top:6px}
       .mtt-subtasks[open]>summary>.mtt-icon{transform:rotate(90deg)}
       .mtt-subtasks>.mtt-child{padding:8px 10px;margin:3px 0 0;gap:8px;border:1px solid color-mix(in srgb,var(--mt-line) 75%,transparent);border-radius:6px;background:var(--mt-surface)}
       .mtt-card .mtt-child .mtt-task-title{font-size:14px;font-weight:400;line-height:20px}
       .mtt-card .mtt-child:not(.mtt-done) .mtt-task-title{text-decoration:none;color:inherit}
       .mtt-card .mtt-child.mtt-done .mtt-task-title{color:var(--mt-muted);text-decoration:line-through}
-      .mtt-card .mtt-child input[type=checkbox]{width:14px;height:14px;min-width:14px;margin:0}
       .mtt-action-menu:not(:popover-open){display:none}
       .mtt-action-menu{height:auto;display:block;position:fixed;inset:auto;margin:0;width:190px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:auto;padding:5px;border:1px solid var(--mt-line);border-radius:8px;background:var(--mt-surface);color:var(--dsw-alias-label-primary);box-shadow:0 8px 24px #00000016}
       .mtt-menu-fields{padding:4px 7px 8px;border-bottom:1px solid var(--mt-line);margin-bottom:4px}
@@ -379,9 +393,7 @@ window.__ModuleLoader__.load({
       .mtt-view-list .mtt-card-secondary{margin:3px 0 0 26px;padding-right:0}
       .mtt-view-list .mtt-content>.mtt-card,.mtt-completed-section{max-width:1100px;margin-left:auto;margin-right:auto}
       .mtt-card{container-type:inline-size;container-name:task-card;padding:10px 12px;border-radius:11px;border-color:color-mix(in srgb,var(--mt-line) 60%,transparent);box-shadow:none;margin-bottom:6px}
-      .mtt-card input[type=checkbox],.mtt-card .mtt-child input[type=checkbox]{width:16px;height:16px;min-width:16px;border-radius:5px}
       .mtt-card-top{gap:10px}
-      .mtt-card-top>input[type=checkbox]{margin-top:2px}
       .mtt-card[data-selected=true],.mtt-child[data-selected=true]{border-color:color-mix(in srgb,var(--mt-accent) 60%,var(--mt-line));background:color-mix(in srgb,var(--mt-accent) 3%,var(--mt-surface))}
       .mtt-card .mtt-task-title{font-size:14px;line-height:20px}
       .mtt-card-secondary{font-size:11px;gap:4px 8px;margin-left:26px;line-height:18px}
@@ -438,7 +450,6 @@ window.__ModuleLoader__.load({
       .mtt-quadrant-options{display:flex;gap:16px;font-size:12px}
       .mtt-quadrant-options input{accent-color:var(--mt-accent)}
       .mtt-detail-child{display:flex;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--mt-line)}
-      .mtt-detail-child input{width:15px;height:15px;accent-color:var(--mt-accent)}
       .mtt-detail-child>button{border:0;background:transparent;padding:2px 0;font-size:13px;text-align:left;overflow-wrap:anywhere;min-width:0}
       .mtt-strike{text-decoration:line-through;color:var(--mt-muted)!important}
       .mtt-detail-child-create{display:flex;align-items:center;gap:4px;border-bottom:1px solid var(--mt-line);margin-top:6px}
@@ -461,20 +472,42 @@ window.__ModuleLoader__.load({
         .mtt-child>.mtt-child-more{position:absolute;right:4px;top:5px}
         .mtt-card .mtt-child>.mtt-task-title{padding-right:18px!important}
       }
-    .mtt{--mt-accent:light-dark(#486077,#aac1d2);--mt-board-accent:light-dark(#2558d8,#93b6ff);--mt-completed-mark:#43e97b;--mt-canvas:light-dark(#fafbfc,#191c20);--mt-sidebar:light-dark(#f4f6f7,#1e2328);--mt-surface:light-dark(#fff,#22272d);--mt-line:light-dark(#e2e5e8,#3b444d);--mt-muted:light-dark(#626b74,#b0bac2)}
+    .mtt{--mt-accent:light-dark(#486077,#aac1d2);--mt-board-accent:light-dark(#2558d8,#93b6ff);--mt-completed-mark:light-dark(#3c625b,#9bc5bc);--mt-canvas:light-dark(#f4f5f7,#191c20);--mt-sidebar:light-dark(#f2f6fa,#1e2328);--mt-surface:light-dark(#fff,#22272d);--mt-line:light-dark(#e2e5e8,#3b444d);--mt-muted:light-dark(#626b74,#b0bac2)}
     .mtt .mtt-views button[aria-pressed=true]{background:light-dark(#e1e8ed,#303e49);color:light-dark(#304b62,#ccdeea);box-shadow:inset 3px 0 var(--mt-board-accent)}
-    .mtt .mtt-group{background:light-dark(#f1f3f5,#262c32);border-radius:9px}
-    .mtt .mtt-group h2{color:light-dark(#505d68,#c4cdd4);font-weight:600}
+    .mtt{--mt-chart-urgent:light-dark(#e5484d,#ff7b81)}
+    .mtt [data-bucket=q1]{--mt-bucket:var(--mt-chart-urgent)}
+    .mtt{--mt-chart-active:light-dark(#3b9eff,#70b8ff)}
+    .mtt [data-bucket=q2],.mtt [data-bucket=doing]{--mt-bucket:var(--mt-chart-active)}
+    .mtt{--mt-chart-time-sensitive:light-dark(#f5a400,#ffc15c)}
+    .mtt [data-bucket=q3]{--mt-bucket:var(--mt-chart-time-sensitive)}
+    .mtt{--mt-chart-neutral:light-dark(#8b95a5,#9da8b7)}
+    .mtt [data-bucket=q4],.mtt [data-bucket=todo]{--mt-bucket:var(--mt-chart-neutral)}
+    .mtt{--mt-chart-done:light-dark(#12a594,#53dac8)}
+    .mtt [data-bucket=done]{--mt-bucket:var(--mt-chart-done)}
+    .mtt{--mt-chart-track:color-mix(in srgb,var(--mt-muted) 13%,var(--mt-surface))}
+    .mtt .mtt-content:has(>.mtt-overview){display:flex;flex-direction:column;gap:14px}
+    .mtt .mtt-content:has(>.mtt-overview)>.mtt-columns{flex:1;height:auto}
+    .mtt-overview{display:grid;grid-template-columns:minmax(158px,.75fr) minmax(0,1.75fr);gap:12px;flex:none}
+    .mtt-overview>div{min-width:0;background:var(--mt-surface);border:.5px solid var(--mt-line);border-radius:11px;padding:12px}
+    .mtt-overview-summary{display:flex;align-items:center;gap:12px}
+    .mtt-overview h2{font-size:13px;font-weight:600}
+    .mtt-overview-summary p{margin:2px 0 0;color:var(--mt-muted);font-size:12px}
+    .mtt-overview-ring{width:65px;height:65px;border-radius:50%;flex:none;display:grid;place-items:center;background:var(--mt-ring,var(--mt-chart-track))}
+    .mtt-overview-ring strong{width:55px;height:55px;border-radius:50%;display:grid;place-items:center;background:var(--mt-surface);font-size:23px;font-weight:650;font-variant-numeric:tabular-nums}
+    .mtt-overview-track{height:3px;margin:9px 0;display:flex;gap:2px;border-radius:2px;overflow:hidden;background:var(--mt-chart-track)}
+    .mtt-overview-track>span{background:var(--mt-bucket);border-radius:2px}
+    .mtt-overview-legend{display:flex;flex-wrap:wrap;gap:4px 13px;color:var(--mt-muted);font-size:12px}
+    .mtt-overview-legend>span{display:inline-flex;align-items:center;gap:5px}
+    .mtt-overview-legend strong{font-weight:600;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
+    .mtt-overview-legend>span::before,.mtt .mtt-group>h2::before{content:'';width:7px;height:7px;border-radius:2px;background:var(--mt-bucket);flex:none}
+    .mtt .mtt-group{background:color-mix(in srgb,var(--mt-canvas) 35%,var(--mt-surface));border:.5px solid var(--mt-line);border-radius:11px;padding:9px}
+    .mtt .mtt-group>h2{margin:-9px -9px 9px;padding:9px 11px;background:var(--mt-surface);border-bottom:.5px solid var(--mt-line);color:var(--dsw-alias-label-primary);font-size:13px;font-weight:600}
+    .mtt .mtt-group>h2 .mtt-count{margin-left:auto;background:none;color:var(--mt-muted);font-size:12px;font-weight:500}
     .mtt-view-board .mtt-head>.mtt-icon,.mtt-view-board .mtt-add-task{color:var(--mt-board-accent)!important}
-    .mtt .mtt-columns:not(.mtt-matrix)>.mtt-group{background:var(--mt-surface);border:1px solid var(--mt-line);padding:10px}
-    .mtt .mtt-columns:not(.mtt-matrix)>.mtt-group>h2{color:light-dark(#283443,#d3dce6);font-weight:650;margin-bottom:10px;padding:3px 4px 9px;border-bottom:1px solid var(--mt-line)}
-    .mtt .mtt-group h2 .mtt-count{background:none;color:light-dark(#69747c,#aeb8c0);font-weight:400;padding:0 2px;font-variant-numeric:tabular-nums}
-    .mtt .mtt-columns:not(.mtt-matrix) h2:before{content:'';box-sizing:border-box;width:9px;height:9px;border:1.5px solid light-dark(#7a8493,#aab4bc);border-radius:50%}
-    .mtt .mtt-columns:not(.mtt-matrix)>.mtt-group:nth-child(2) h2:before{border-color:var(--mt-board-accent);background:linear-gradient(to right,var(--mt-board-accent) 50%,transparent 50%)}
-    .mtt .mtt-columns:not(.mtt-matrix)>.mtt-group:nth-child(3) h2:before{border-color:light-dark(#788493,#a7b4be)}
-    .mtt .mtt-matrix>.mtt-group:first-child{background:light-dark(#e8eef2,#2c3943)}
-    .mtt .mtt-matrix>.mtt-group:first-child h2{color:light-dark(#354f63,#d3e1ec)}
-    .mtt .mtt-matrix>.mtt-group:first-child h2:before{content:'';height:12px;width:3px;background:light-dark(#506e83,#a6c1d5);border-radius:2px}
+    .mtt-subtask-progress{height:2px;width:22px;display:block;flex:none;overflow:hidden;border-radius:1px;background:var(--mt-chart-track)}
+    .mtt-subtask-progress>i{height:100%;display:block;background:var(--mt-bucket,var(--mt-accent))}
+    @container task-card (max-width:380px){.mtt-subtask-progress{display:none}}
+    @container task-main (max-width:560px){.mtt-overview{grid-template-columns:1fr}.mtt .mtt-content:has(>.mtt-overview)>.mtt-matrix{min-height:0}}
     .mtt .mtt-chip[data-quadrant],.mtt .mtt-chip[data-status],.mtt .mtt-priority{color:light-dark(#626b74,#b0bac2)}
     .mtt .mtt-chip[data-status=doing]{color:light-dark(#48647a,#b5cddf)}
     .mtt .mtt-due[data-overdue=true]{color:light-dark(#92595b,#e4a3a5)!important}
@@ -931,6 +964,16 @@ window.__ModuleLoader__.load({
         if (!menu?.matches(":popover-open")) trigger.click();
         requestAnimationFrame(() => menu?.querySelector("button:not(:disabled),select:not(:disabled)")?.focus());
       }
+      function completionCheck(item, label) {
+        return h("label", { className: "mtt-task-check" },
+          h("input", {
+            type: "checkbox", checked: item.status === "done", disabled: operationBusy || archived,
+            "aria-label": label,
+            onChange: (e) => change("task.update", { id: item.id, status: e.target.checked ? "done" : "todo" }),
+          }),
+          h("span", { "aria-hidden": true }),
+        );
+      }
       function card(item, group = {}) {
         const subs = children(item.id),
           completed = subs.filter((s) => s.status === "done").length,
@@ -954,11 +997,7 @@ window.__ModuleLoader__.load({
           onDrop: (e) => drop(e, group, item.id),
         },
           h("div", { className: "mtt-card-top" },
-            h("input", {
-              type: "checkbox", checked: item.status === "done", disabled: operationBusy || archived,
-              "aria-label": t(item.status === "done" ? "reopen" : "complete"),
-              onChange: (e) => change("task.update", { id: item.id, status: e.target.checked ? "done" : "todo" }),
-            }),
+            completionCheck(item, t(item.status === "done" ? "reopen" : "complete")),
             h(Button, { className: "mtt-task-title", title: item.title, onClick: () => open(item.id) }, item.title),
             item.notes || item.description ? h(Button, { className: "mtt-note-trigger", "aria-label": t("notes") + ": " + item.title, title: t("notes"), onClick: () => open(item.id) }, h(Icon, { name: "note" })) : null,
             taskMenu(item),
@@ -982,17 +1021,16 @@ window.__ModuleLoader__.load({
             h("summary", { "aria-label": t("subtasks") + ` ${completed}/${subs.length}`, title: t("subtasks") + ` ${completed}/${subs.length}` },
               h(Icon, { name: "chevron" }),
               h("span", null, `${completed}/${subs.length}`),
+              h("span", { className: "mtt-subtask-progress", "aria-hidden": true },
+                h("i", { style: { width: `${100 * completed / subs.length}%` } }),
+              ),
             ),
             subs.map((s) => h("div", {
               key: s.id, className: "mtt-child mtt-row " + (s.status === "done" ? "mtt-done" : ""),
               "data-selected": selected === s.id, onContextMenu: contextMenu,
               onKeyDown: (e) => { if (e.shiftKey && e.key === "F10") contextMenu(e); },
             },
-              h("input", {
-                type: "checkbox", checked: s.status === "done", disabled: operationBusy || archived,
-                "aria-label": s.title,
-                onChange: (e) => change("task.update", { id: s.id, status: e.target.checked ? "done" : "todo" }),
-              }),
+              completionCheck(s, s.title),
               h(Button, { className: "mtt-task-title", onClick: () => open(s.id) }, s.title),
               view === "list" ? h(Button, { className: "mtt-parent-ref", title: t("parentTask") + ": " + item.title, onClick: () => open(item.id) }, t("parentTask") + " · " + item.title) : null,
               view === "list" ? completionTime(s) : null,
@@ -1019,13 +1057,15 @@ window.__ModuleLoader__.load({
           ) : null,
         );
       }
-      function group(label, items, changes) {
+      function group(bucket, items, changes) {
+        const label = t(bucket);
         const key = view === "board" ? "boardOrder" : "matrixOrder";
         return h(
           "section",
           {
-            key: label,
+            key: bucket,
             className: "mtt-group",
+            "data-bucket": bucket,
             "data-drop": dragTarget === "group-" + label,
             onDragOver: (e) => {
               e.preventDefault();
@@ -1041,6 +1081,65 @@ window.__ModuleLoader__.load({
             (x) => card(x, changes),
           ),
           !items.length ? h("p", { className: "mtt-empty" }, t("empty")) : null,
+        );
+      }
+      function groupedView() {
+        const matrix = view === "matrix";
+        const groups = matrix
+          ? quads.map(([important, urgent, bucket]) => ({ bucket, changes: { important, urgent }, items: [] }))
+          : statuses.map((bucket) => ({ bucket, changes: { status: bucket }, items: [] }));
+        const byBucket = new Map(groups.map((entry) => [entry.bucket, entry.items]));
+        let completed = 0;
+        for (const task of roots) {
+          byBucket.get(matrix ? qkey(task) : task.status).push(task);
+          if (task.status === "done") completed++;
+        }
+        const populated = groups.filter(({ items }) => items.length);
+        // Resolve the ring colors from the same CSS tokens used by the bars and headings.
+        const colors = {
+          q1: "var(--mt-chart-urgent)",
+          q2: "var(--mt-chart-active)",
+          q3: "var(--mt-chart-time-sensitive)",
+          q4: "var(--mt-chart-neutral)",
+          todo: "var(--mt-chart-neutral)",
+          doing: "var(--mt-chart-active)",
+          done: "var(--mt-chart-done)",
+        };
+        let boundary = 0;
+        const segments = populated.map(({ bucket, items }) => {
+          const start = boundary;
+          boundary += items.length;
+          return `${colors[bucket]} ${100 * start / roots.length}% ${100 * boundary / roots.length}%`;
+        });
+        const distribution = t(matrix ? "priorityDistribution" : "statusDistribution");
+        return h(React.Fragment, null,
+          h("section", { className: "mtt-overview", "aria-label": distribution },
+            h("div", { className: "mtt-overview-summary" },
+              h("div", { className: "mtt-overview-ring",
+                style: segments.length ? { "--mt-ring": `conic-gradient(${segments.join(", ")})` } : undefined },
+                h("strong", null, roots.length),
+              ),
+              h("div", null, h("h2", null, t("totalTasks")),
+                h("p", null, t("completedCount").replace("{count}", String(completed))),
+              ),
+            ),
+            h("div", null,
+              h("h2", null, distribution),
+              h("div", { className: "mtt-overview-track", "aria-hidden": true },
+                populated.map(({ bucket, items }) =>
+                  h("span", { key: bucket, "data-bucket": bucket, style: { flexGrow: items.length } })),
+              ),
+              h("div", { className: "mtt-overview-legend" },
+                groups.map(({ bucket, items }) => h("span", { key: bucket, "data-bucket": bucket },
+                  t(bucket), h("strong", null, items.length),
+                )),
+              ),
+            ),
+          ),
+          h("div", { className: matrix ? "mtt-columns mtt-matrix" : "mtt-columns" },
+            groups.map(({ bucket, items, changes }) =>
+              group(bucket, matrix && !showDone ? items.filter((task) => task.status !== "done") : items, changes)),
+          ),
         );
       }
       function detail(item) {
@@ -1074,8 +1173,7 @@ window.__ModuleLoader__.load({
           parent ? h(Button, { className: "mtt-detail-parent", onClick: () => open(parent.id) }, h(Icon, { name: "list" }), t("parentTask") + " · " + parent.title) : null,
           item.parentId === null ? section("subtasks", "list", h(React.Fragment, null,
             children(item.id).map((child) => h("div", { className: "mtt-detail-child", key: child.id },
-              h("input", { type: "checkbox", checked: child.status === "done", disabled: operationBusy || archived, "aria-label": child.title,
-                onChange: (e) => change("task.update", { id: child.id, status: e.target.checked ? "done" : "todo" }) }),
+              completionCheck(child, child.title),
               h(Button, { className: child.status === "done" ? "mtt-strike" : "", onClick: () => open(child.id) }, child.title),
             )),
             h("form", { className: "mtt-detail-child-create", "aria-label": t("addChild"), onSubmit: async (e) => {
@@ -1528,33 +1626,7 @@ window.__ModuleLoader__.load({
                         h("p", null, t(query || status !== "all" ? "noResults" : "empty")),
                         query || status !== "all" ? h(Button, { onClick: () => { setQuery(""); setStatus("all"); } }, t("clearFilters")) : !archived ? h(Button, { onClick: showComposer }, h(Icon, { name: "plus" }), t("newTask")) : null,
                       )
-                  : view === "board"
-                    ? h(
-                        "div",
-                        { className: "mtt-columns" },
-                        statuses.map((s) =>
-                          group(
-                            t(s),
-                            roots.filter((x) => x.status === s),
-                            { status: s },
-                          ),
-                        ),
-                      )
-                    : h(
-                        "div",
-                        { className: "mtt-columns mtt-matrix" },
-                        quads.map((q) =>
-                          group(
-                            t(q[2]),
-                            roots.filter(
-                              (x) =>
-                                (showDone || x.status !== "done") &&
-                                qkey(x) === q[2],
-                            ),
-                            { important: q[0], urgent: q[1] },
-                          ),
-                        ),
-                      ),
+                  : groupedView(),
             ),
           ),
           task ? detail(task) : null,
