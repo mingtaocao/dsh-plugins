@@ -50,6 +50,12 @@ window.__ModuleLoader__.load({
       'actions.closeFinder': '关闭查找面板',
       'tabs.label': '已打开的文档',
       'tabs.close': '关闭 {title}',
+      'tabs.actions': '标签页操作',
+      'tabs.closeCurrent': '关闭此标签页',
+      'tabs.closeOthers': '关闭其他标签页',
+      'tabs.closeRight': '关闭右侧标签页',
+      'tabs.closeAll': '关闭所有标签页',
+      'roots.close': '关闭目录管理',
       'actions.details': '文档详情',
       'list.rows': '紧凑行',
       'list.cards': '卡片',
@@ -133,8 +139,6 @@ window.__ModuleLoader__.load({
       'time.days': '{n} 天前',
       'notice.copied': '路径已复制',
       'notice.copyFailed': '复制失败，请手动选择路径',
-      'notice.favoriteAdded': '已收藏',
-      'notice.favoriteRemoved': '已取消收藏',
       'notice.rescanned': '索引已更新',
       'notice.tagsSaved': '标签已保存',
       'notice.rootAdded': '已添加目录，正在建立索引…',
@@ -170,6 +174,12 @@ window.__ModuleLoader__.load({
       'actions.closeFinder': 'Close document finder',
       'tabs.label': 'Open documents',
       'tabs.close': 'Close {title}',
+      'tabs.actions': 'Tab actions',
+      'tabs.closeCurrent': 'Close this tab',
+      'tabs.closeOthers': 'Close other tabs',
+      'tabs.closeRight': 'Close tabs to the right',
+      'tabs.closeAll': 'Close all tabs',
+      'roots.close': 'Close folder management',
       'actions.details': 'Document details',
       'list.rows': 'Rows',
       'list.cards': 'Cards',
@@ -253,8 +263,6 @@ window.__ModuleLoader__.load({
       'time.days': '{n} d ago',
       'notice.copied': 'Path copied',
       'notice.copyFailed': 'Copy failed; select the path manually',
-      'notice.favoriteAdded': 'Added to favorites',
-      'notice.favoriteRemoved': 'Removed from favorites',
       'notice.rescanned': 'Index updated',
       'notice.tagsSaved': 'Tags saved',
       'notice.rootAdded': 'Folder added; indexing…',
@@ -470,15 +478,16 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function NavRow({ label, count, active, icon, depth = 0, title, onClick }) {
+    function NavRow({ label, count, active, icon, documentRow = false, depth = 0, title, onClick }) {
       return h(
         'button',
         {
           type: 'button',
-          className: `dshl-navrow${active ? ' is-active' : ''}`,
-          style: depth > 0 ? { paddingLeft: `${8 + depth * 12}px` } : undefined,
+          className: `dshl-navrow${documentRow ? ' is-document' : ''}${active ? ' is-active' : ''}`,
+          style: depth > 0 ? { paddingInlineStart: `${7 + depth * 10}px` } : undefined,
           title: title ?? label,
-          'aria-current': active ? 'true' : undefined,
+          'aria-current': documentRow && active ? 'page' : undefined,
+          'aria-pressed': documentRow ? undefined : Boolean(active),
           onClick,
         },
         icon === undefined ? null : h('span', { className: 'dshl-navrow-icon' }, h(Icon, { name: icon, size: 14 })),
@@ -488,21 +497,32 @@ window.__ModuleLoader__.load({
     }
 
     const NAV_WIDTH_BASIS = 800;
+    const NAV_DIVIDER_WIDTH = 7;
+    const MIN_READING_WIDTH = 480;
 
     function SplitHandle({ t, width, onResize }) {
-      const clamp = value => Math.min(65, Math.max(18, value));
+      const resize = (handle, position) => {
+        const available = handle.parentElement.clientWidth;
+        const basis = Math.min(available, NAV_WIDTH_BASIS);
+        if (!basis) return;
+        const max = Math.floor((available - NAV_DIVIDER_WIDTH - MIN_READING_WIDTH) * 100 / basis);
+        onResize(Math.max(18, Math.min(65, max, Math.round(position * 100 / basis))));
+      };
       return h('div', { className: 'dshl-split', role: 'separator', tabIndex: 0, 'aria-orientation': 'vertical',
         'aria-label': t('ui.resize'), 'aria-valuemin': 18, 'aria-valuemax': 65, 'aria-valuenow': width,
         onPointerDown: event => { if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId); },
         onPointerMove: event => {
           if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
           const bounds = event.currentTarget.parentElement.getBoundingClientRect();
-          if (bounds.width) onResize(clamp(Math.round((event.clientX - bounds.left) * 100 / Math.min(bounds.width, NAV_WIDTH_BASIS))));
+          resize(event.currentTarget, event.clientX - bounds.left);
         },
         onKeyDown: event => {
           if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
           event.preventDefault();
-          onResize(clamp(({ ArrowLeft: width - 2, ArrowRight: width + 2, Home: 18, End: 65 })[event.key]));
+          const handle = event.currentTarget;
+          const step = Math.min(handle.parentElement.clientWidth, NAV_WIDTH_BASIS) * 0.02;
+          const position = { ArrowLeft: handle.offsetLeft - step, ArrowRight: handle.offsetLeft + step, Home: 0, End: Infinity };
+          resize(handle, position[event.key]);
         } });
     }
 
@@ -604,7 +624,7 @@ window.__ModuleLoader__.load({
         return h('div', { key, className: 'dshl-tree-folder' },
           h('div', { className: 'dshl-navline' },
             h('button', { type: 'button', className: `dshl-navcaret${folded ? ' is-collapsed' : ''}`,
-              style: { marginLeft: `${depth * 12}px` }, 'aria-label': relDir || root.label,
+              style: { marginInlineStart: `${depth * 10}px` }, 'aria-label': relDir || root.label,
               'aria-expanded': !folded, onClick: () => toggleFolder(root.id, relDir) }, h(Icon, { name: 'chevron', size: 12 })),
             h(NavRow, { label: relDir ? relDir.split('/').pop() : root.label, icon: 'folder',
               count,
@@ -615,7 +635,7 @@ window.__ModuleLoader__.load({
               const actions = controls(root.id, doc.relPath, 'file');
               return h('div', { key: doc.id },
                 h('div', { className: 'dshl-navline' },
-                  h(NavRow, { label: doc.name, icon: 'file', depth: depth + 1,
+                  h(NavRow, { label: doc.name, icon: 'file', documentRow: true, depth: depth + 1,
                     title: doc.relPath, active: selectedId === doc.id, onClick: () => onOpen(doc) }),
                   actions.toggle), actions.panel);
             })));
@@ -856,6 +876,27 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function placePopover(panel, { x, y, right = false, above = y }) {
+      const padding = 8;
+      const viewport = document.documentElement;
+      panel.style.maxHeight = '';
+      const rect = panel.getBoundingClientRect();
+      const scale = rect.width / panel.offsetWidth || 1;
+      const spaceBelow = viewport.clientHeight - y - padding;
+      const spaceAbove = above - padding;
+      const flip = rect.height > spaceBelow && spaceAbove > spaceBelow;
+      const height = Math.min(rect.height, flip ? spaceAbove : spaceBelow);
+      const left = Math.max(padding, Math.min(right ? x - rect.width : x, viewport.clientWidth - rect.width - padding));
+      panel.style.maxHeight = Math.max(0, (flip ? spaceAbove : spaceBelow) / scale) + 'px';
+      panel.style.left = left / scale + 'px';
+      panel.style.top = Math.max(padding, flip ? above - height : y) / scale + 'px';
+    }
+
+    function popoverAnchor(button) {
+      const bounds = button.getBoundingClientRect();
+      return { x: bounds.right, y: bounds.bottom + 6, right: true, above: bounds.top - 6 };
+    }
+
     function Reader({ t, doc, terms, active, onRetry, onToggleFavorite, onSaveTags, onRename, onNavigate, immersive, onToggleImmersive }) {
       const [iframeNonce, setIframeNonce] = React.useState(0);
       const [tagsOpen, setTagsOpen] = React.useState(false);
@@ -916,7 +957,11 @@ window.__ModuleLoader__.load({
       }, h(Icon, { name, size: 15 }));
       const closeMore = () => {
         moreRef.current.hidePopover();
-        moreTrigger.current.focus();
+        moreTrigger.current.focus({ preventScroll: true });
+      };
+      const positionMore = () => {
+        const panel = moreRef.current;
+        if (panel?.matches(':popover-open')) placePopover(panel, popoverAnchor(moreTrigger.current));
       };
       const actionButton = (name, label, run) => h('button', {
         type: 'button', className: 'dshl-reader-command', onClick: () => { closeMore(); run(); },
@@ -929,26 +974,33 @@ window.__ModuleLoader__.load({
               title: t(immersive ? 'actions.exitFocus' : 'actions.focus'),
               'aria-label': t('actions.focus'), 'aria-pressed': immersive, onClick: onToggleImmersive },
               h(Icon, { name: immersive ? 'shrink' : 'focus', size: 15 })),
-            iconButton('star', doc.favorite ? t('actions.unfavorite') : t('actions.favorite'), () => onToggleFavorite(doc), false, doc.favorite),
+            iconButton('star', doc.favorite ? t('actions.unfavorite') : t('actions.favorite'), async () => {
+              setNotice(null);
+              try { await onToggleFavorite(doc); }
+              catch (error) { setNotice(t('error.action', { message: error.message })); }
+            }, false, doc.favorite),
             iconButton('external', t('actions.openExternal'), openExternal, opening || doc.status !== 'ok'),
             h('button', { type: 'button', ref: moreTrigger, className: 'dshl-iconbtn',
-              title: t('ui.more'), 'aria-label': t('ui.more'), popoverTarget: moreId },
+              title: t('ui.more'), 'aria-label': t('ui.more'), popoverTarget: moreId,
+              onClick: event => {
+                event.preventDefault();
+                const panel = moreRef.current;
+                if (panel.matches(':popover-open')) closeMore();
+                else {
+                  event.currentTarget.focus({ preventScroll: true });
+                  panel.showPopover();
+                  positionMore();
+                }
+              } },
               h(Icon, { name: 'more', size: 17, strokeWidth: 2.6 }))),
-          h('div', { id: moreId, ref: moreRef, popover: 'auto', className: 'dshl-reader-more',
-            role: 'group', 'aria-label': t('ui.more'),
-            onToggle: event => {
-              if (event.newState !== 'open') return;
-              const anchor = moreTrigger.current.getBoundingClientRect();
-              const panel = event.currentTarget;
-              panel.style.left = Math.max(8, anchor.right - panel.offsetWidth) + 'px';
-              panel.style.top = Math.max(8, Math.min(anchor.bottom + 6, window.innerHeight - panel.offsetHeight - 8)) + 'px';
-            } },
+          h('div', { id: moreId, ref: moreRef, popover: 'auto', className: 'dshl-popover dshl-reader-more',
+            role: 'group', 'aria-label': t('ui.more') },
             actionButton('tag', t('actions.tags'), () => setTagsOpen(value => !value)),
             actionButton('refresh', t('actions.refresh'), () => setIframeNonce(value => value + 1)),
             actionButton('copy', t('actions.copyPath'), async () => {
               try { await navigator.clipboard.writeText(doc.absolutePath); } catch (error) { setNotice(error.message); }
             }),
-            h('details', { className: 'dshl-details' }, h('summary', null, t('actions.details')),
+            h('details', { className: 'dshl-details', onToggle: positionMore }, h('summary', null, t('actions.details')),
               h('div', { className: 'dshl-details-body' }, doc.absolutePath),
               h('form', { className: 'dshl-rename', onSubmit: async event => {
                 event.preventDefault(); setRenaming(true);
@@ -1036,9 +1088,12 @@ window.__ModuleLoader__.load({
       const finderId = React.useId();
       const finderTrigger = React.useRef(null);
       const manageTrigger = React.useRef(null);
+      const manageId = React.useId();
+      const manageDialog = React.useRef(null);
       const searchInput = React.useRef(null);
-      const closeFinderButton = React.useRef(null);
       const tabButtons = React.useRef(new Map());
+      const tabPopover = React.useRef(null);
+      const [tabMenu, setTabMenu] = React.useState(null);
       const focusTab = React.useRef(false);
       const pendingFavorites = React.useRef(new Set());
       const [notice, setNotice] = React.useState(null);
@@ -1192,22 +1247,53 @@ window.__ModuleLoader__.load({
         });
       }, []);
 
-      const drawerVisible = finderOpen && snapshot.status === 'ready' && (rootsOpen || snapshot.data.roots.length > 0);
+      const drawerVisible = finderOpen && snapshot.status === 'ready' && snapshot.data.roots.length > 0;
+      const manageVisible = rootsOpen && snapshot.status === 'ready';
       React.useEffect(() => {
-        if (drawerVisible) (rootsOpen ? closeFinderButton.current : searchInput.current)?.focus({ preventScroll: true });
-      }, [drawerVisible, rootsOpen]);
+        if (drawerVisible) searchInput.current?.focus({ preventScroll: true });
+      }, [drawerVisible]);
+
+      React.useLayoutEffect(() => {
+        const dialog = manageDialog.current;
+        if (manageVisible && !dialog.open) dialog.showModal();
+        if (!manageVisible && dialog.open) dialog.close();
+      }, [manageVisible]);
+
+      React.useLayoutEffect(() => {
+        const menu = tabPopover.current;
+        if (!menu) return;
+        if (tabMenu === null) {
+          if (menu.matches(':popover-open')) menu.hidePopover();
+          return;
+        }
+        tabButtons.current.get(tabMenu.id)?.focus({ preventScroll: true });
+        menu.showPopover();
+        placePopover(menu, tabMenu.anchor);
+        menu.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
+      }, [tabMenu]);
 
       const closeFinder = React.useCallback(() => {
         openRequest.current++;
         setFinderOpen(false);
+        finderTrigger.current?.focus({ preventScroll: true });
+      }, []);
+
+      const closeRoots = () => {
         setRootsOpen(false);
-        const trigger = rootsOpen || finderTrigger.current?.disabled ? manageTrigger.current : finderTrigger.current;
-        trigger?.focus({ preventScroll: true });
-      }, [rootsOpen]);
+        manageDialog.current?.close();
+        manageTrigger.current?.focus({ preventScroll: true });
+      };
+
+      const closeTabs = (remove) => {
+        openRequest.current++;
+        focusTab.current = true;
+        setTabMenu(null);
+        removeTabs(remove);
+      };
 
       const selectView = React.useCallback((next) => {
         setView(next);
-        setRootsOpen(false);
+        setTabMenu(null);
         setFinderOpen(true);
         setSort((current) => {
           if (next.mode === 'recent') return 'opened';
@@ -1221,7 +1307,7 @@ window.__ModuleLoader__.load({
         if (typeof picker !== 'function') {
           flash(t('error.action', { message: 'directory picker unavailable' }), true);
           setRootsOpen(true);
-          setFinderOpen(true);
+          setFinderOpen(false);
           return;
         }
         setBusy(true);
@@ -1302,15 +1388,12 @@ window.__ModuleLoader__.load({
             await post('/favorite', { id: doc.id, enabled: next });
             updateTab(doc.id, entry => ({ ...entry, favorite: next }));
             refreshList();
-            flash(next ? t('notice.favoriteAdded') : t('notice.favoriteRemoved'));
             loadSnapshot();
-          } catch (error) {
-            flash(t('error.action', { message: String(error?.message ?? error) }), true);
           } finally {
             pendingFavorites.current.delete(doc.id);
           }
         },
-        [flash, loadSnapshot, t, updateTab],
+        [loadSnapshot, updateTab],
       );
 
       const saveTags = React.useCallback(
@@ -1375,28 +1458,29 @@ window.__ModuleLoader__.load({
         ),
         h('button', { type: 'button', ref: finderTrigger, className: 'dshl-ghost dshl-find',
           disabled: snapshot.status !== 'ready' || snapshot.data.roots.length === 0,
-          'aria-expanded': drawerVisible && !rootsOpen, 'aria-controls': finderId,
+          'aria-expanded': drawerVisible, 'aria-controls': finderId,
           onClick: () => {
-            if (drawerVisible && !rootsOpen) closeFinder();
-            else { setRootsOpen(false); setFinderOpen(true); }
+            if (drawerVisible) closeFinder();
+            else {
+              setTabMenu(null);
+              setFinderOpen(true);
+            }
           } }, h(Icon, { name: 'search', size: 14 }), t('actions.findDocuments')),
         h(
           'div',
           { className: 'dshl-actions' },
           h('button', { type: 'button', className: 'dshl-iconbtn', title: t('actions.rescan'),
             'aria-label': t('actions.rescan'), disabled: busy, onClick: rescan }, h(Icon, { name: 'refresh', size: 15 })),
-          h('button', { type: 'button', ref: manageTrigger, className: 'dshl-ghost', 'aria-expanded': drawerVisible && rootsOpen,
-            'aria-controls': finderId,
+          h('button', { type: 'button', ref: manageTrigger, className: 'dshl-ghost',
+            'aria-haspopup': 'dialog', 'aria-expanded': manageVisible, 'aria-controls': manageId,
             onClick: () => {
-              if (drawerVisible && rootsOpen) closeFinder();
-              else {
-                openRequest.current++;
-                setRootsOpen(true);
-                setFinderOpen(true);
-                if (snapshot.status === 'failed') {
-                  setSnapshot({ status: 'loading' });
-                  loadSnapshot();
-                }
+              openRequest.current++;
+              setTabMenu(null);
+              setFinderOpen(false);
+              setRootsOpen(true);
+              if (snapshot.status === 'failed') {
+                setSnapshot({ status: 'loading' });
+                loadSnapshot();
               }
             } }, h(Icon, { name: 'folder', size: 14 }), t('actions.manageRoots')),
         ),
@@ -1404,21 +1488,47 @@ window.__ModuleLoader__.load({
 
       const tabBar = tabs.length === 0 ? null : h('nav', { className: 'dshl-tabs', ref: node => { if (node) node.inert = drawerVisible; },
         'aria-label': t('tabs.label') },
-        tabs.map(doc => h('div', { key: doc.id, className: `dshl-tab${selectedId === doc.id ? ' is-active' : ''}` },
+        tabs.map(doc => h('div', { key: doc.id, className: `dshl-tab${selectedId === doc.id ? ' is-active' : ''}`,
+          onContextMenu: event => {
+            event.preventDefault();
+            event.stopPropagation();
+            const button = tabButtons.current.get(doc.id);
+            const anchor = event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : popoverAnchor(button);
+            setTabMenu({ id: doc.id, anchor });
+          } },
           h('button', { type: 'button', className: 'dshl-tab-select', title: doc.title,
             ref: button => { if (button) tabButtons.current.set(doc.id, button); else tabButtons.current.delete(doc.id); },
             'aria-current': selectedId === doc.id ? 'true' : undefined,
+            onKeyDown: event => {
+              if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+              event.preventDefault();
+              setTabMenu({ id: doc.id, anchor: popoverAnchor(event.currentTarget) });
+            },
             onClick: () => {
               openRequest.current++;
               setReading(current => ({ ...current, selectedId: doc.id }));
             } }, doc.title),
           h('button', { type: 'button', className: 'dshl-iconbtn dshl-tab-close',
             'aria-label': t('tabs.close', { title: doc.title }), title: t('tabs.close', { title: doc.title }),
-            onClick: () => {
-              openRequest.current++;
-              focusTab.current = true;
-              removeTabs(entry => entry.id === doc.id);
-            } }, h(Icon, { name: 'close', size: 12 })))));
+            onClick: () => closeTabs(entry => entry.id === doc.id) }, h(Icon, { name: 'close', size: 12 })))));
+
+      const menuIndex = tabs.findIndex(doc => doc.id === tabMenu?.id);
+      const rightTabs = new Set(tabs.slice(menuIndex + 1).map(doc => doc.id));
+      const tabCommand = (label, remove, disabled = false) => h('button', {
+        type: 'button', key: label, className: 'dshl-reader-command', disabled,
+        onClick: () => {
+          tabPopover.current.hidePopover();
+          closeTabs(remove);
+        },
+      }, t(label));
+      const tabActions = h('div', { ref: tabPopover, popover: 'auto', className: 'dshl-popover dshl-tab-actions',
+        role: 'group', 'aria-label': t('tabs.actions') },
+        menuIndex < 0 ? null : [
+          tabCommand('tabs.closeCurrent', doc => doc.id === tabMenu.id),
+          tabCommand('tabs.closeOthers', doc => doc.id !== tabMenu.id, tabs.length < 2),
+          tabCommand('tabs.closeRight', doc => rightTabs.has(doc.id), rightTabs.size === 0),
+          tabCommand('tabs.closeAll', () => true),
+        ]);
 
       let content;
       if (snapshot.status === 'loading') {
@@ -1427,18 +1537,17 @@ window.__ModuleLoader__.load({
         content = h(
           'div',
           { className: 'dshl-center-note' },
-          rootsOpen ? h('strong', null, t('actions.manageRoots')) : null,
           h('div', { role: 'alert' }, t('error.load', { message:
             snapshot.httpStatus === 401 ? t('error.session') :
             snapshot.httpStatus === 403 ? t('error.access') : snapshot.error ?? '' })),
           h('button', { type: 'button', className: 'dshl-ghost', onClick: loadSnapshot }, t('actions.retry')),
         );
-      } else if (snapshot.data.roots.length === 0 && !rootsOpen) {
+      } else if (snapshot.data.roots.length === 0) {
         content = h(FirstRun, { t, busy, onPick: pickRoot, onAddManual: addRootManual });
       } else {
         content = h(
           'div',
-          { className: `dshl-workspace${drawerVisible && !rootsOpen ? ' is-finding' : ''}`,
+          { className: `dshl-workspace${drawerVisible ? ' is-finding' : ''}`,
             style: { '--nav-width': `min(${navWidth}%, ${navWidth * NAV_WIDTH_BASIS / 100}px)` },
             onKeyDown: event => {
               if (!drawerVisible || event.key !== 'Escape' || event.nativeEvent.isComposing || event.defaultPrevented) return;
@@ -1465,6 +1574,7 @@ window.__ModuleLoader__.load({
           h(SplitHandle, { t, width: navWidth, onResize: setNavWidth }),
           h('div', { className: 'dshl-main' },
             tabBar,
+            tabActions,
             h('div', { className: 'dshl-reading-space', ref: node => { if (node) node.inert = drawerVisible; } },
               tabs.length === 0
                 ? h('div', { className: 'dshl-reader-empty' }, t('reader.empty'))
@@ -1483,36 +1593,33 @@ window.__ModuleLoader__.load({
                   })),
             drawerVisible ? h('div', { className: 'dshl-drawer-scrim', 'aria-hidden': true, onClick: closeFinder }) : null,
             h('aside', { id: finderId, className: 'dshl-drawer', hidden: !drawerVisible,
-              'aria-label': t(rootsOpen ? 'actions.manageRoots' : 'actions.findDocuments') },
+              'aria-label': t('actions.findDocuments') },
               h('div', { className: 'dshl-drawer-head' },
-                rootsOpen ? h('strong', { className: 'dshl-drawer-title' }, t('actions.manageRoots')) :
-                  h('div', { className: 'dshl-search' },
-                    h(Icon, { name: 'search', size: 14 }),
-                    h('input', { ref: searchInput, className: 'dshl-search-input', type: 'search', value: query,
-                      placeholder: t('search.placeholder'), 'aria-label': t('search.placeholder'),
-                      onChange: event => setQuery(event.target.value),
-                      onKeyDown: event => {
-                        if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
-                        event.preventDefault();
-                        if (list.status === 'ready' && list.search === query.trim() &&
-                          list.view === view && list.sort === sort && list.page === page && list.items.length > 0) {
-                          openDocument(list.items[0], true);
-                        }
-                      } }),
-                    query ? h('button', { type: 'button', className: 'dshl-search-clear', 'aria-label': t('search.clear'),
-                      onClick: () => { setQuery(''); setSearch(''); searchInput.current?.focus(); } },
-                      h(Icon, { name: 'close', size: 12 })) : null),
-                h('button', { type: 'button', ref: closeFinderButton, className: 'dshl-iconbtn',
+                h('div', { className: 'dshl-search' },
+                  h(Icon, { name: 'search', size: 14 }),
+                  h('input', { ref: searchInput, className: 'dshl-search-input', type: 'search', value: query,
+                    placeholder: t('search.placeholder'), 'aria-label': t('search.placeholder'),
+                    onChange: event => setQuery(event.target.value),
+                    onKeyDown: event => {
+                      if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                      event.preventDefault();
+                      if (list.status === 'ready' && list.search === query.trim() &&
+                        list.view === view && list.sort === sort && list.page === page && list.items.length > 0) {
+                        openDocument(list.items[0], true);
+                      }
+                    } }),
+                  query ? h('button', { type: 'button', className: 'dshl-search-clear', 'aria-label': t('search.clear'),
+                    onClick: () => { setQuery(''); setSearch(''); searchInput.current?.focus(); } },
+                    h(Icon, { name: 'close', size: 12 })) : null),
+                h('button', { type: 'button', className: 'dshl-iconbtn',
                   'aria-label': t('actions.closeFinder'), title: t('actions.closeFinder'), onClick: closeFinder },
                   h(Icon, { name: 'close', size: 15 }))),
-              h('div', { className: 'dshl-finder-body', hidden: rootsOpen },
+              h('div', { className: 'dshl-finder-body' },
                 h('section', { className: 'dshl-mid' }, h(ListPane, {
                   t, snapshot: snapshot.data, view, list, sort, onSort: setSort, selectedId,
                   onSelect: doc => openDocument(doc, true),
                   query: search, presentation, onPresentation: setPresentation, page, onPage: setPage,
-                }))),
-              rootsOpen ? h('section', { className: 'dshl-mid dshl-manage' },
-                h(RootsPanel, { t, snapshot: snapshot.data, busy, onPick: pickRoot, onAddManual: addRootManual, onRemove: removeRoot })) : null),
+                })))),
           ),
         );
       }
@@ -1542,6 +1649,17 @@ window.__ModuleLoader__.load({
 
       );
 
+      const noticeRole = notice?.error ? 'alert' : 'status';
+      const rootsDialog = h('dialog', { id: manageId, ref: manageDialog, className: 'dshl-roots-dialog',
+        'aria-labelledby': manageId + '-title',
+        onCancel: event => { event.preventDefault(); closeRoots(); } },
+        h('div', { className: 'dshl-roots-dialog-head' },
+          h('h2', { id: manageId + '-title' }, t('actions.manageRoots')),
+          h('button', { type: 'button', className: 'dshl-iconbtn', 'aria-label': t('roots.close'), autoFocus: true,
+            onClick: closeRoots }, h(Icon, { name: 'close', size: 15 }))),
+        manageVisible ? h(RootsPanel, { t, snapshot: snapshot.data, busy, onPick: pickRoot, onAddManual: addRootManual, onRemove: removeRoot }) : null,
+        manageVisible && notice ? h('div', { role: noticeRole, className: 'dshl-roots-feedback' }, notice.message) : null);
+
       const readingClass = immersive && selectedId !== null ? ' is-immersive' : '';
       return h(
         'div',
@@ -1549,7 +1667,8 @@ window.__ModuleLoader__.load({
         h('style', { key: 'dshl-style' }, CSS),
         header,
         content,
-        notice === null ? null : h('div', { role: notice.error ? 'alert' : 'status', className: `dshl-notice${notice.error ? ' is-error' : ''}` }, notice.message),
+        rootsDialog,
+        notice === null || manageVisible ? null : h('div', { role: noticeRole, className: `dshl-notice${notice.error ? ' is-error' : ''}` }, notice.message),
         status,
       );
     }
@@ -1557,7 +1676,7 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------- 样式
 
     const CSS = `
-.dshl-root{--dshl-tertiary:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));--dshl-hover:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2));--dshl-active:var(--dsw-alias-interactive-bg-active,var(--dsw-alias-bg-layer-2));--dshl-accent:var(--dsw-alias-state-success-primary,var(--dsw-alias-brand-primary));--dshl-paper:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 3%,var(--dsw-alias-bg-base));--dshl-rail:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 4%,var(--dsw-alias-bg-layer-1));--dshl-selected:color-mix(in srgb,var(--dshl-accent) 13%,var(--dshl-paper));container-type:inline-size;position:relative;display:flex;flex-direction:column;height:100%;min-height:0;box-sizing:border-box;color:var(--dsw-alias-label-primary);background:var(--dshl-paper);font-size:13px;line-height:20px}
+.dshl-root{--dshl-tertiary:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));--dshl-hover:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2));--dshl-active:var(--dsw-alias-interactive-bg-active,var(--dsw-alias-bg-layer-2));--dshl-accent:var(--dsw-alias-brand-primary);--dshl-paper:var(--dsw-alias-bg-base);--dshl-rail:color-mix(in srgb,var(--dshl-accent) 5%,var(--dsw-alias-bg-layer-1));--dshl-selected:color-mix(in srgb,var(--dsw-alias-label-primary) 9%,var(--dshl-paper));container-type:inline-size;position:relative;display:flex;flex-direction:column;height:100%;min-height:0;box-sizing:border-box;color:var(--dsw-alias-label-primary);background:var(--dshl-paper);font-size:13px;line-height:20px}
 .dshl-root *{box-sizing:border-box}
 .dshl-root [hidden]{display:none!important}
 .dshl-root :is(button,input,select,[role=separator]):focus-visible{outline:2px solid var(--dshl-accent);outline-offset:-2px}
@@ -1600,16 +1719,15 @@ window.__ModuleLoader__.load({
 .dshl-drawer-head{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--dsw-alias-border-l1)}
 .dshl-drawer-head .dshl-search{max-width:none;min-width:0}
 .dshl-drawer-head .dshl-iconbtn{flex-shrink:0}
-.dshl-drawer-title{flex:1}
 .dshl-finder-body{flex:1 1 auto;display:flex;min-width:0;min-height:0}
-.dshl-drawer .dshl-manage{overflow:auto}
-.dshl-nav{flex:0 0 var(--nav-width);min-width:0;display:flex;flex-direction:column;gap:1px;padding:9px;overflow:auto;background:var(--dshl-rail)}
+.dshl-nav{flex:0 0 min(var(--nav-width),calc(100% - ${MIN_READING_WIDTH + NAV_DIVIDER_WIDTH}px));min-width:0;display:flex;flex-direction:column;gap:1px;padding:8px;overflow:auto;background:var(--dshl-rail)}
 .dshl-group{margin:12px 8px 4px;color:var(--dshl-tertiary);font-size:11px;line-height:16px}
-.dshl-navrow{display:flex;align-items:center;gap:8px;flex:0 0 auto;width:100%;height:30px;padding:0 8px;border:0;border-radius:6px;background:0 0;color:var(--dsw-alias-label-secondary);text-align:left;cursor:pointer}
+.dshl-navrow{display:flex;align-items:center;gap:6px;flex:0 0 auto;width:100%;min-height:28px;padding:0 7px;border:0;border-radius:6px;background:0 0;color:var(--dsw-alias-label-secondary);text-align:left;cursor:pointer}
 .dshl-navrow:hover{background:var(--dshl-hover);color:var(--dsw-alias-label-primary)}
-.dshl-navrow.is-active{background:var(--dshl-selected);color:var(--dsw-alias-label-primary);font-weight:600}
+.dshl-navrow.is-active{color:var(--dsw-alias-label-primary);font-weight:600}
+.dshl-navrow.is-document.is-active{background:var(--dshl-selected)}
 .dshl-navrow-icon{display:inline-flex;flex:0 0 auto;color:var(--dshl-tertiary)}
-.dshl-navrow.is-active .dshl-navrow-icon{color:color-mix(in srgb,var(--dshl-accent) 68%,var(--dsw-alias-label-primary))}
+.dshl-navrow.is-document.is-active .dshl-navrow-icon{color:var(--dsw-alias-label-secondary)}
 .dshl-navrow-label{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dshl-navline{display:flex;align-items:center;min-width:0}
 .dshl-navline .dshl-navrow{flex:1 1 auto;width:auto}
@@ -1628,7 +1746,7 @@ window.__ModuleLoader__.load({
 .dshl-list-note{max-width:52ch;padding:14px 10px;color:var(--dshl-tertiary);line-height:20px}
 .dshl-doc{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:3px 12px;width:100%;padding:10px 12px;border:.5px solid transparent;border-radius:8px;background:0 0;color:inherit;text-align:left;cursor:pointer}
 .dshl-doc:hover{background:var(--dshl-hover)}
-.dshl-doc.is-active{background:var(--dshl-selected);border-color:color-mix(in srgb,var(--dshl-accent) 30%,var(--dsw-alias-border-l1))}
+.dshl-doc.is-active{background:var(--dshl-selected);border-color:var(--dsw-alias-border-l1)}
 .dshl-doc.is-missing .dshl-doc-title{color:var(--dshl-tertiary)}
 .dshl-doc-title{font-weight:600;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
 .dshl-doc-snippet{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden;grid-column:1/-1}
@@ -1646,9 +1764,12 @@ window.__ModuleLoader__.load({
 .dshl-reader-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
 .dshl-reader-actions>.dshl-iconbtn[aria-pressed=true]{background:var(--dshl-active);color:var(--dsw-alias-label-primary)}
 .dshl-reader-actions>.dshl-iconbtn:not(.dshl-reading-toggle)[aria-pressed=true]{color:var(--dsw-alias-state-warn-primary)}
-.dshl-reader-more{position:fixed;inset:0 auto auto 0;margin:0;width:min(290px,calc(100vw - 16px));max-height:calc(100dvh - 16px);overflow:auto;padding:5px;border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);box-shadow:var(--dsw-shadow-lv3,0 6px 18px rgba(0,0,0,.15));font-size:13px}
+.dshl-reader-actions>.dshl-iconbtn:not(.dshl-reading-toggle)[aria-pressed=true] svg{fill:currentColor}
+.dshl-popover{position:fixed;inset:0 auto auto 0;margin:0;width:min(290px,calc(100vw - 16px));max-height:calc(100dvh - 16px);overflow:auto;padding:5px;border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);box-shadow:var(--dsw-shadow-lv3,0 6px 18px rgba(0,0,0,.15));font-size:13px}
 .dshl-reader-command{display:flex;align-items:center;gap:8px;width:100%;min-height:30px;padding:5px 8px;border:0;border-radius:6px;background:transparent;text-align:left;cursor:pointer}
-.dshl-reader-command:hover,.dshl-reader-command:focus-visible{background:var(--dshl-hover)}
+.dshl-tab-actions{width:min(180px,calc(100vw - 16px))}
+.dshl-reader-command:not(:disabled):is(:hover,:focus-visible){background:var(--dshl-hover)}
+.dshl-reader-command:disabled{color:var(--dshl-tertiary);opacity:.65;cursor:default}
 .dshl-open-browser{gap:6px;margin:0 4px;text-decoration:none;white-space:nowrap}
 .dshl-open-browser.is-disabled{opacity:.5;cursor:default}
 .dshl-debug{flex:0 0 auto;display:flex;align-items:center;gap:14px;padding:3px 14px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dshl-tertiary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:16px;overflow:hidden}
@@ -1692,6 +1813,13 @@ window.__ModuleLoader__.load({
 .dshl-input{flex:1 1 auto;min-width:0;height:30px;padding:0 9px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;outline:none}
 .dshl-input:focus{border-color:var(--dsw-alias-brand-primary)}
 .dshl-input::placeholder{color:var(--dshl-tertiary)}
+.dshl-roots-dialog{position:fixed;inset:0;margin:auto;width:min(460px,calc(100vw - 32px));max-height:min(80dvh,560px);padding:0;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dshl-paper);color:var(--dsw-alias-label-primary);box-shadow:var(--dsw-shadow-lv3,0 10px 40px rgba(0,0,0,.22));overflow:hidden}
+.dshl-roots-dialog[open]{display:flex;flex-direction:column}
+.dshl-roots-dialog::backdrop{background:color-mix(in srgb,var(--dsw-alias-label-primary) 14%,transparent)}
+.dshl-roots-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex:0 0 auto;padding:9px 12px;border-bottom:1px solid var(--dsw-alias-border-l1)}
+.dshl-roots-dialog-head h2{margin:0;font-size:14px;font-weight:600}
+.dshl-roots-feedback{padding:8px 12px;border-top:1px solid var(--dsw-alias-border-l1);overflow-wrap:anywhere}
+.dshl-roots-feedback[role=alert]{color:var(--dsw-alias-state-error-primary)}
 .dshl-roots{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:10px;padding:12px;overflow:auto}
 .dshl-roots-head{display:flex;align-items:center;gap:8px}
 .dshl-roots-title{flex:1 1 auto;font-weight:600}
@@ -1719,7 +1847,7 @@ window.__ModuleLoader__.load({
 .dshl-details-body{padding-top:6px;overflow-wrap:anywhere}
 .dshl-details .dshl-rename{flex-wrap:wrap}
 .dshl-details .dshl-input{min-width:0;max-width:100%}
-@container (max-width:560px){
+@container (max-width:640px){
   .dshl-workspace>:is(.dshl-nav,.dshl-split){display:none}
   .dshl-workspace.is-finding{display:grid;grid-template-rows:auto minmax(0,30%) minmax(0,1fr)}
   .dshl-workspace.is-finding>.dshl-nav{display:flex;grid-row:2;border-bottom:1px solid var(--dsw-alias-border-l1)}
@@ -1733,7 +1861,7 @@ window.__ModuleLoader__.load({
   .dshl-brand-count{display:none}
   .dshl-status{overflow:auto;white-space:nowrap}
 }
-.dshl-split{flex:0 0 7px;cursor:col-resize;touch-action:none;user-select:none;border-inline-start:.5px solid var(--dsw-alias-border-l1)}
+.dshl-split{flex:0 0 ${NAV_DIVIDER_WIDTH}px;cursor:col-resize;touch-action:none;user-select:none;border-inline-start:.5px solid var(--dsw-alias-border-l1)}
 .dshl-split:hover,.dshl-split:focus-visible{background:var(--dshl-accent)}
 .dshl-tree-more{flex:0 0 22px;min-height:26px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--dshl-tertiary);cursor:pointer}
 .dshl-tree-more:hover,.dshl-tree-more[aria-expanded=true]{background:var(--dshl-hover);color:var(--dsw-alias-label-primary)}

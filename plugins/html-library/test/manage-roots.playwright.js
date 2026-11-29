@@ -5,7 +5,8 @@ async page => {
   const snapshot = '**/api/dsh-html-library/snapshot';
   const deny = route => route.fulfill({ status: 403, body: 'forbidden' });
   await library.waitFor();
-  if (await manage.getAttribute('aria-expanded') === 'true') await manage.click();
+  const dialog = library.getByRole('dialog');
+  if (await manage.getAttribute('aria-expanded') === 'true') await page.keyboard.press('Escape');
 
   await page.route(snapshot, deny);
   try {
@@ -15,5 +16,9 @@ async page => {
     await page.unroute(snapshot, deny);
   }
   await manage.click();
-  await library.locator('.dshl-roots').waitFor();
+  await dialog.locator('.dshl-roots').waitFor();
+  if (await library.locator('.dshl-drawer-head').isVisible()) throw new Error('Folder management opened the finder drawer');
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  if (!await manage.evaluate(button => button === document.activeElement)) throw new Error('Folder management did not restore focus');
 };
