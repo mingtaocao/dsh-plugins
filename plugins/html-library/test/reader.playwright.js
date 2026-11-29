@@ -8,10 +8,9 @@ async page => {
   await page.keyboard.press('Escape');
   await more.waitFor({ state: 'hidden' });
   const finder = page.locator('.dshl-find');
-  await finder.click();
   const drag = page.locator('.dshl-split');
   const box = await drag.boundingBox();
-  const nav = page.locator('.dshl-drawer .dshl-nav');
+  const nav = page.locator('.dshl-workspace > .dshl-nav');
   const before = await nav.boundingBox();
   await drag.hover({ position: { x: box.width / 2, y: 10 } });
   await page.mouse.down();
@@ -28,6 +27,7 @@ async page => {
   if (await output.innerText() !== 'Clicked') throw new Error('Document control did not respond');
 
   await finder.click();
+  if (!await nav.isVisible()) throw new Error('The pinned tree disappeared when searching');
   const search = page.locator('.dshl-search-input');
   await search.fill('Controls');
   await search.press('Escape');
