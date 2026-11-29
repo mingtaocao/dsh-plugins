@@ -493,8 +493,10 @@ window.__ModuleLoader__.load({
     .mtt-overview-summary{display:flex;align-items:center;gap:12px}
     .mtt-overview h2{font-size:14px;font-weight:600}
     .mtt-overview-summary p{margin:2px 0 0;color:var(--mt-muted);font-size:12px}
-    .mtt-overview-ring{width:65px;height:65px;border-radius:50%;flex:none;display:grid;place-items:center;background:var(--mt-ring,var(--mt-chart-track))}
-    .mtt-overview-ring strong{width:55px;height:55px;border-radius:50%;display:grid;place-items:center;background:var(--mt-surface);font-size:23px;font-weight:650;font-variant-numeric:tabular-nums}
+    .mtt-overview-ring{width:65px;height:65px;flex:none;position:relative;display:grid;place-items:center}
+    .mtt-overview-ring>svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+    .mtt-overview-ring circle{fill:none;stroke:var(--mt-bucket,var(--mt-chart-track));stroke-width:5}
+    .mtt-overview-ring strong{font-size:23px;line-height:1;font-weight:650;font-variant-numeric:tabular-nums}
     .mtt-overview-track{height:3px;margin:9px 0;display:flex;gap:2px;border-radius:2px;overflow:hidden;background:var(--mt-chart-track)}
     .mtt-overview-track>span{background:var(--mt-bucket);border-radius:2px}
     .mtt-overview-legend{display:flex;flex-wrap:wrap;gap:4px 13px;color:var(--mt-muted);font-size:13px}
@@ -1098,29 +1100,27 @@ window.__ModuleLoader__.load({
           if (task.status === "done") completed++;
         }
         const populated = groups.filter(({ items }) => items.length);
-        // Resolve the ring colors from the same CSS tokens used by the bars and headings.
-        const colors = {
-          q1: "var(--mt-chart-urgent)",
-          q2: "var(--mt-chart-active)",
-          q3: "var(--mt-chart-time-sensitive)",
-          q4: "var(--mt-chart-neutral)",
-          todo: "var(--mt-chart-neutral)",
-          doing: "var(--mt-chart-active)",
-          done: "var(--mt-chart-done)",
-        };
+        const ringCircle = { cx: 32.5, cy: 32.5, r: 30 };
         let boundary = 0;
         const segments = populated.map(({ bucket, items }) => {
-          const start = boundary;
+          const start = 100 * boundary / roots.length;
           boundary += items.length;
-          return `${colors[bucket]} ${100 * start / roots.length}% ${100 * boundary / roots.length}%`;
+          const length = 100 * boundary / roots.length - start;
+          return h("circle", {
+            ...ringCircle, key: bucket, "data-bucket": bucket, pathLength: 100,
+            strokeDasharray: `${length} 100`, strokeDashoffset: -start,
+          });
         });
         const distribution = t(matrix ? "priorityDistribution" : "statusDistribution");
         return h(React.Fragment, null,
           h("section", { className: "mtt-overview", "aria-label": distribution },
             h("div", { className: "mtt-overview-summary" },
-              h("div", { className: "mtt-overview-ring",
-                style: segments.length ? { "--mt-ring": `conic-gradient(${segments.join(", ")})` } : undefined },
+              h("div", { className: "mtt-overview-ring" },
                 h("strong", null, roots.length),
+                h("svg", { viewBox: "0 0 65 65", preserveAspectRatio: "xMidYMid meet", "aria-hidden": true },
+                  h("circle", ringCircle),
+                  h("g", { transform: "rotate(-90 32.5 32.5)" }, segments),
+                ),
               ),
               h("div", null, h("h2", null, t("totalTasks")),
                 h("p", null, t("completedCount").replace("{count}", String(completed))),
