@@ -46,10 +46,10 @@ window.__ModuleLoader__.load({
       'reader.renameHint': '只修改文件名，不改网页标题；其他页面的链接不会自动改写。',
       'reader.resourcesFailed': '{n} 个资源未载入，查看原因',
       'reader.externalHint': '请在系统浏览器中访问外部链接。',
-      'mode.browse': '浏览',
-      'mode.read': '阅读',
-      'actions.backToList': '返回列表',
-      'actions.toggleNav': '分类导航',
+      'actions.findDocuments': '找文档',
+      'actions.closeFinder': '关闭查找面板',
+      'tabs.label': '已打开的文档',
+      'tabs.close': '关闭 {title}',
       'actions.details': '文档详情',
       'list.rows': '紧凑行',
       'list.cards': '卡片',
@@ -105,7 +105,7 @@ window.__ModuleLoader__.load({
       'first.body': '选择一个存放 HTML 的目录，知识库会递归发现 .html / .htm 文件，并按原样在 DSH 里阅读。扫描和阅读只会读取文件。',
       'first.action': '选择知识目录',
       'first.hint': '支持多个目录；索引保存在 DSH 数据目录，不写入你的文件夹。',
-      'reader.empty': '从左侧选择一篇文档开始阅读。',
+      'reader.empty': '打开「找文档」，选择一篇文档开始阅读。',
       'reader.emptyTitle': '原样阅读',
       'reader.emptyBody': 'HTML 会放进沙箱 iframe 渲染：内联样式、相对 CSS、图片与字体都按原文件加载，不转成 Markdown。',
       'reader.missingTitle': '文件已不在原路径',
@@ -166,10 +166,10 @@ window.__ModuleLoader__.load({
       'reader.resourcesFailed': '{n} resources failed to load',
       'reader.externalHint': 'Use the system browser for external links.',
       'error.openUnavailable': 'The browser action is unavailable. Re-enable the library in Plugins.',
-      'mode.browse': 'Browse',
-      'mode.read': 'Read',
-      'actions.backToList': 'Back to list',
-      'actions.toggleNav': 'Categories',
+      'actions.findDocuments': 'Find documents',
+      'actions.closeFinder': 'Close document finder',
+      'tabs.label': 'Open documents',
+      'tabs.close': 'Close {title}',
       'actions.details': 'Document details',
       'list.rows': 'Rows',
       'list.cards': 'Cards',
@@ -225,7 +225,7 @@ window.__ModuleLoader__.load({
       'first.body': 'Pick a folder that holds your HTML pages. The library finds .html / .htm files recursively and renders them as-is inside DSH. Scanning and reading leave your files unchanged.',
       'first.action': 'Choose knowledge folder',
       'first.hint': 'Multiple folders are supported; the index lives in the DSH data directory, not in your folders.',
-      'reader.empty': 'Pick a document to start reading.',
+      'reader.empty': 'Use Find documents to start reading.',
       'reader.emptyTitle': 'Read as-is',
       'reader.emptyBody': 'HTML renders in a sandboxed iframe: inline styles, relative CSS, images and fonts load from the original file. Nothing is converted to Markdown.',
       'reader.missingTitle': 'File is no longer at its path',
@@ -661,7 +661,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function DocRow({ doc, active, terms, onSelect, onOpen, t }) {
+    function DocRow({ doc, active, terms, onSelect, t }) {
       const meta = [];
       if (doc.status === 'missing') meta.push(h('span', { key: 'missing', className: 'dshl-badge is-missing' }, t('badge.missing')));
       if (doc.status === 'failed') meta.push(h('span', { key: 'failed', className: 'dshl-badge is-failed' }, t('badge.failed')));
@@ -677,7 +677,7 @@ window.__ModuleLoader__.load({
           type: 'button',
           className: `dshl-doc${active ? ' is-active' : ''}${doc.status === 'missing' ? ' is-missing' : ''}`,
           onClick: () => onSelect(doc),
-          onDoubleClick: () => onOpen(doc),
+          'aria-current': active ? 'true' : undefined,
           title: doc.title,
         },
         h('span', { className: 'dshl-doc-title' }, highlight(doc.title, terms, `t-${doc.id}`)),
@@ -689,7 +689,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function ListPane({ t, snapshot, view, list, sort, onSort, selectedId, onSelect, onOpen, query, presentation, onPresentation, page, onPage }) {
+    function ListPane({ t, snapshot, view, list, sort, onSort, selectedId, onSelect, query, presentation, onPresentation, page, onPage }) {
       const title = (() => {
         if (view.mode === 'all') return t('nav.all');
         if (view.mode === 'recent') return t('nav.recent');
@@ -759,7 +759,6 @@ window.__ModuleLoader__.load({
                     active: doc.id === selectedId,
                     terms: list.terms,
                     onSelect,
-                    onOpen,
                     t,
                   }),
                 ),
@@ -855,7 +854,9 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function Reader({ t, doc, terms, iframeNonce, onRetry, onToggleFavorite, onSaveTags, onReload, tagsOpen, onToggleTags, onRename, onNavigate, immersive, onToggleImmersive }) {
+    function Reader({ t, doc, terms, active, onRetry, onToggleFavorite, onSaveTags, onRename, onNavigate, immersive, onToggleImmersive }) {
+      const [iframeNonce, setIframeNonce] = React.useState(0);
+      const [tagsOpen, setTagsOpen] = React.useState(false);
       const [preview, setPreview] = React.useState({ state: 'loading' });
       const [notice, setNotice] = React.useState(null);
       const [opening, setOpening] = React.useState(false);
@@ -873,13 +874,14 @@ window.__ModuleLoader__.load({
         else setNotice(t('reader.externalHint'));
       };
       React.useEffect(() => {
+        if (!active) return undefined;
         const receive = event => {
           if (event.origin === 'null' && event.source === frameRef.current?.contentWindow &&
               event.data?.type === 'dsh-library-link') follow(event.data.path, event.data.href);
         };
         window.addEventListener('message', receive);
         return () => window.removeEventListener('message', receive);
-      }, [onNavigate]);
+      }, [active, onNavigate]);
       React.useEffect(() => {
         let alive = true;
         setName(doc?.name ?? '');
@@ -939,8 +941,8 @@ window.__ModuleLoader__.load({
               panel.style.left = Math.max(8, anchor.right - panel.offsetWidth) + 'px';
               panel.style.top = Math.max(8, Math.min(anchor.bottom + 6, window.innerHeight - panel.offsetHeight - 8)) + 'px';
             } },
-            actionButton('tag', t('actions.tags'), onToggleTags),
-            actionButton('refresh', t('actions.refresh'), onReload),
+            actionButton('tag', t('actions.tags'), () => setTagsOpen(value => !value)),
+            actionButton('refresh', t('actions.refresh'), () => setIframeNonce(value => value + 1)),
             actionButton('copy', t('actions.copyPath'), async () => {
               try { await navigator.clipboard.writeText(doc.absolutePath); } catch (error) { setNotice(error.message); }
             }),
@@ -1025,10 +1027,20 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = React.useState('');
       const [search, setSearch] = React.useState('');
       const [list, setList] = React.useState({ status: 'loading', items: [], total: 0, terms: [] });
-      const [selectedId, setSelectedId] = React.useState(null);
-      const [openedDoc, setOpenedDoc] = React.useState(null);
+      const [listRevision, refreshList] = React.useReducer(value => value + 1, 0);
+      const [{ tabs, selectedId }, setReading] = React.useState({ tabs: [], selectedId: null });
+      const initialDocument = React.useRef(false);
+      const openRequest = React.useRef(0);
+      const finderId = React.useId();
+      const finderTrigger = React.useRef(null);
+      const manageTrigger = React.useRef(null);
+      const searchInput = React.useRef(null);
+      const closeFinderButton = React.useRef(null);
+      const tabButtons = React.useRef(new Map());
+      const focusTab = React.useRef(false);
+      const pendingFavorites = React.useRef(new Set());
       const [notice, setNotice] = React.useState(null);
-      const [focus, setFocus] = React.useState(true);
+      const [finderOpen, setFinderOpen] = React.useState(false);
       const [immersive, setImmersive] = React.useState(false);
       const [rootsOpen, setRootsOpen] = React.useState(false);
       const [busy, setBusy] = React.useState(false);
@@ -1037,8 +1049,6 @@ window.__ModuleLoader__.load({
         return 26;
       });
       React.useEffect(() => { try { localStorage.setItem('dsh-html-library:nav-width', String(navWidth)); } catch {} }, [navWidth]);
-      const [iframeNonce, setIframeNonce] = React.useState(0);
-      const [tagsOpen, setTagsOpen] = React.useState(false);
       const [presentation, setPresentation] = React.useState('rows');
       const [page, setPage] = React.useState(0);
       React.useEffect(() => setPage(0), [search, view, sort]);
@@ -1120,7 +1130,12 @@ window.__ModuleLoader__.load({
           try {
             const value = await request(`/documents?${params.toString()}`);
             if (!alive) return;
-            setList({ status: 'ready', items: value.items, total: value.total, terms: value.terms });
+            setList({ status: 'ready', items: value.items, total: value.total, terms: value.terms, search, view, sort, page });
+            setReading(current => {
+              const matches = new Map(value.items.map(doc => [doc.id, doc]));
+              if (!current.tabs.some(doc => matches.has(doc.id))) return current;
+              return { ...current, tabs: current.tabs.map(doc => matches.get(doc.id) ?? doc) };
+            });
           } catch (error) {
             if (!alive) return;
             setList({ status: 'failed', items: [], total: 0, terms: [], error: String(error?.message ?? error) });
@@ -1129,38 +1144,67 @@ window.__ModuleLoader__.load({
         return () => {
           alive = false;
         };
-      }, [search, view, sort, indexStamp, page]);
+      }, [search, view, sort, indexStamp, page, listRevision]);
 
       React.useEffect(() => {
         if (list.status === 'ready' && page > Math.max(0, Math.ceil(list.total / 100) - 1)) setPage(Math.max(0, Math.ceil(list.total / 100) - 1));
       }, [list.status, list.total, page]);
 
       React.useEffect(() => {
-        if (focus && selectedId !== null) return;
-        if (list.status === 'ready' && list.items.length === 0) {
-          setSelectedId(null);
-          return;
-        }
-        if (list.items.length === 0) return;
-        if (selectedId !== null && list.items.some((doc) => doc.id === selectedId)) return;
-        setSelectedId(list.items[0].id);
-      }, [list, selectedId, focus]);
+        if (initialDocument.current || list.status !== 'ready' || list.items.length === 0) return;
+        initialDocument.current = true;
+        const doc = list.items[0];
+        setReading({ tabs: [doc], selectedId: doc.id });
+      }, [list.status, list.items]);
 
       React.useEffect(() => {
-        if (selectedId === null || !focus) return;
-        post('/read', { id: selectedId, scrollRatio: 0 }).catch(() => {});
-      }, [selectedId, focus]);
+        if (selectedId !== null) post('/read', { id: selectedId, scrollRatio: 0 }).catch(() => {});
+      }, [selectedId]);
 
-      const selected = React.useMemo(
-        () => list.items.find((doc) => doc.id === selectedId) ?? (openedDoc?.id === selectedId ? openedDoc : null),
-        [list.items, selectedId, openedDoc],
-      );
+      React.useEffect(() => {
+        const activeTab = tabButtons.current.get(selectedId);
+        activeTab?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        if (!focusTab.current) return;
+        focusTab.current = false;
+        (activeTab ?? finderTrigger.current)?.focus({ preventScroll: true });
+      }, [selectedId, tabs.length]);
+
+      const updateTab = React.useCallback((id, update) => {
+        setReading(current => ({
+          ...current,
+          tabs: current.tabs.map(doc => doc.id === id ? update(doc) : doc),
+        }));
+      }, []);
+
+      const removeTabs = React.useCallback((remove) => {
+        setReading(current => {
+          const remaining = current.tabs.filter(doc => !remove(doc));
+          if (remaining.length === current.tabs.length) return current;
+          const activeStillOpen = remaining.some(doc => doc.id === current.selectedId);
+          const previousIndex = current.tabs.findIndex(doc => doc.id === current.selectedId);
+          const fallbackIndex = current.tabs.slice(0, previousIndex).filter(doc => !remove(doc)).length;
+          return {
+            tabs: remaining,
+            selectedId: activeStillOpen ? current.selectedId : (remaining[fallbackIndex] ?? remaining.at(-1))?.id ?? null,
+          };
+        });
+      }, []);
+
+      const drawerVisible = finderOpen && snapshot.status === 'ready' && (rootsOpen || snapshot.data.roots.length > 0);
+      React.useEffect(() => {
+        if (drawerVisible) (rootsOpen ? closeFinderButton.current : searchInput.current)?.focus({ preventScroll: true });
+      }, [drawerVisible, rootsOpen]);
+
+      const closeFinder = React.useCallback(() => {
+        openRequest.current++;
+        setFinderOpen(false);
+        setRootsOpen(false);
+        const trigger = rootsOpen || finderTrigger.current?.disabled ? manageTrigger.current : finderTrigger.current;
+        trigger?.focus({ preventScroll: true });
+      }, [rootsOpen]);
 
       const selectView = React.useCallback((next) => {
         setView(next);
-        setFocus(!['all', 'recent', 'favorites', 'tag', 'missing'].includes(next.mode));
-        setRootsOpen(false);
-        setTagsOpen(false);
         setSort((current) => {
           if (next.mode === 'recent') return 'opened';
           if (current === 'opened') return 'relevance';
@@ -1173,6 +1217,7 @@ window.__ModuleLoader__.load({
         if (typeof picker !== 'function') {
           flash(t('error.action', { message: 'directory picker unavailable' }), true);
           setRootsOpen(true);
+          setFinderOpen(true);
           return;
         }
         setBusy(true);
@@ -1215,6 +1260,11 @@ window.__ModuleLoader__.load({
           setBusy(true);
           try {
             await post('/roots/remove', { id });
+            openRequest.current++;
+            removeTabs(doc => doc.rootId === id);
+            setList(previous => ({ ...previous, items: previous.items.filter(doc => doc.rootId !== id) }));
+            setView(current => current.rootId === id ? { mode: 'all' } : current);
+            refreshList();
             flash(t('notice.rootRemoved'));
             await loadSnapshot();
           } catch (error) {
@@ -1223,7 +1273,7 @@ window.__ModuleLoader__.load({
             setBusy(false);
           }
         },
-        [flash, loadSnapshot, t],
+        [flash, loadSnapshot, removeTabs, t],
       );
 
       const rescan = React.useCallback(async () => {
@@ -1241,55 +1291,71 @@ window.__ModuleLoader__.load({
 
       const toggleFavorite = React.useCallback(
         async (doc) => {
+          if (pendingFavorites.current.has(doc.id)) return;
+          pendingFavorites.current.add(doc.id);
           const next = !doc.favorite;
-          setList((previous) => ({
-            ...previous,
-            items: previous.items.map((entry) => (entry.id === doc.id ? { ...entry, favorite: next } : entry)),
-          }));
           try {
             await post('/favorite', { id: doc.id, enabled: next });
-            setOpenedDoc(previous => previous?.id === doc.id ? { ...previous, favorite: next } : previous);
+            updateTab(doc.id, entry => ({ ...entry, favorite: next }));
+            refreshList();
             flash(next ? t('notice.favoriteAdded') : t('notice.favoriteRemoved'));
             loadSnapshot();
           } catch (error) {
-            setList((previous) => ({
-              ...previous,
-              items: previous.items.map((entry) => (entry.id === doc.id ? { ...entry, favorite: doc.favorite } : entry)),
-            }));
             flash(t('error.action', { message: String(error?.message ?? error) }), true);
+          } finally {
+            pendingFavorites.current.delete(doc.id);
           }
         },
-        [flash, loadSnapshot, t],
+        [flash, loadSnapshot, t, updateTab],
       );
 
       const saveTags = React.useCallback(
         async (doc, tags) => {
           try {
             const value = await post('/tags', { id: doc.id, tags });
-            setOpenedDoc(previous => previous?.id === doc.id ? { ...previous, tags: value.tags } : previous);
-            setList((previous) => ({
-              ...previous,
-              items: previous.items.map((entry) => (entry.id === doc.id ? { ...entry, tags: value.tags } : entry)),
-            }));
+            updateTab(doc.id, entry => ({ ...entry, tags: value.tags }));
+            refreshList();
             flash(t('notice.tagsSaved'));
             loadSnapshot();
           } catch (error) {
             flash(t('error.action', { message: String(error?.message ?? error) }), true);
           }
         },
-        [flash, loadSnapshot, t],
+        [flash, loadSnapshot, t, updateTab],
       );
 
-      const openFocus = React.useCallback(async (doc) => {
+      const openDocument = React.useCallback(async (doc, fromFinder = false) => {
+        initialDocument.current = true;
+        const requestId = ++openRequest.current;
         try {
           const full = await request(`/document?id=${encodeURIComponent(doc.id)}`);
-          setOpenedDoc(full);
-          setSelectedId(full.id);
-          setFocus(true);
-          setRootsOpen(false);
-          setTagsOpen(false);
-        } catch (error) { flash(String(error?.message ?? error), true); }
-      }, [flash]);
+          if (requestId !== openRequest.current) return;
+          setReading(current => ({
+            tabs: current.tabs.some(entry => entry.id === full.id)
+              ? current.tabs.map(entry => entry.id === full.id ? full : entry)
+              : [...current.tabs, full],
+            selectedId: full.id,
+          }));
+          if (fromFinder) closeFinder();
+        } catch (error) {
+          if (requestId === openRequest.current) flash(String(error?.message ?? error), true);
+        }
+      }, [closeFinder, flash]);
+
+      const renameDocument = async (doc, name) => {
+        const updated = await post('/rename', { id: doc.id, name });
+        setReading(current => {
+          if (!current.tabs.some(entry => entry.id === doc.id)) return current;
+          return {
+            tabs: current.tabs.filter(entry => entry.id !== updated.id || entry.id === doc.id)
+              .map(entry => entry.id === doc.id ? updated : entry),
+            selectedId: current.selectedId === doc.id ? updated.id : current.selectedId,
+          };
+        });
+        setList(previous => ({ ...previous, items: previous.items.map(entry => entry.id === doc.id ? updated : entry) }));
+        refreshList();
+        await loadSnapshot();
+      };
 
       const header = h(
         'header',
@@ -1303,89 +1369,52 @@ window.__ModuleLoader__.load({
             ? h('span', { className: 'dshl-brand-count' }, String(snapshot.data.counts.documents))
             : null,
         ),
-        h(
-          'div',
-          { className: 'dshl-search' },
-          h(Icon, { name: 'search', size: 14 }),
-          h('input', {
-            className: 'dshl-search-input',
-            type: 'search',
-            value: query,
-            placeholder: t('search.placeholder'),
-            'aria-label': t('search.placeholder'),
-            onChange: (event) => { setQuery(event.target.value); setFocus(false); },
-            onKeyDown: (event) => {
-              if (event.key === 'Escape') {
-                setQuery('');
-                setSearch('');
-              }
-            },
-          }),
-          query === ''
-            ? null
-            : h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dshl-search-clear',
-                  title: t('search.clear'),
-                  'aria-label': t('search.clear'),
-                  onClick: () => {
-                    setQuery('');
-                    setSearch('');
-                  },
-                },
-                h(Icon, { name: 'close', size: 12 }),
-              ),
-        ),
+        h('button', { type: 'button', ref: finderTrigger, className: 'dshl-ghost dshl-find',
+          disabled: snapshot.status !== 'ready' || snapshot.data.roots.length === 0,
+          'aria-expanded': drawerVisible && !rootsOpen, 'aria-controls': finderId,
+          onClick: () => {
+            if (drawerVisible && !rootsOpen) closeFinder();
+            else { setRootsOpen(false); setFinderOpen(true); }
+          } }, h(Icon, { name: 'search', size: 14 }), t('actions.findDocuments')),
         h(
           'div',
           { className: 'dshl-actions' },
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dshl-iconbtn',
-              title: t('actions.rescan'),
-              'aria-label': t('actions.rescan'),
-              disabled: busy,
-              onClick: rescan,
-            },
-            h(Icon, { name: 'refresh', size: 15 }),
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: `dshl-ghost${rootsOpen ? ' is-active' : ''}`,
-              'aria-expanded': rootsOpen,
-              onClick: () => {
-                setRootsOpen(!rootsOpen);
-                setFocus(false);
-                if (!rootsOpen && snapshot.status === 'failed') {
+          h('button', { type: 'button', className: 'dshl-iconbtn', title: t('actions.rescan'),
+            'aria-label': t('actions.rescan'), disabled: busy, onClick: rescan }, h(Icon, { name: 'refresh', size: 15 })),
+          h('button', { type: 'button', ref: manageTrigger, className: 'dshl-ghost', 'aria-expanded': drawerVisible && rootsOpen,
+            'aria-controls': finderId,
+            onClick: () => {
+              if (drawerVisible && rootsOpen) closeFinder();
+              else {
+                openRequest.current++;
+                setRootsOpen(true);
+                setFinderOpen(true);
+                if (snapshot.status === 'failed') {
                   setSnapshot({ status: 'loading' });
                   loadSnapshot();
                 }
-              },
-            },
-            h(Icon, { name: 'folder', size: 14 }),
-            t('actions.manageRoots'),
-          ),
-          focus ? h(
-            'button',
-            {
-              type: 'button',
-              className: 'dshl-ghost',
-              disabled: !focus && selected === null,
-              title: focus ? t('actions.backToList') : t('mode.read'),
-              'aria-label': focus ? t('actions.backToList') : t('mode.read'),
-              onClick: () => setFocus((value) => !value),
-            },
-            h(Icon, { name: focus ? 'shrink' : 'focus', size: 15 }),
-            t('actions.backToList'),
-          ) : null,
+              }
+            } }, h(Icon, { name: 'folder', size: 14 }), t('actions.manageRoots')),
         ),
       );
+
+      const tabBar = tabs.length === 0 ? null : h('nav', { className: 'dshl-tabs', ref: node => { if (node) node.inert = drawerVisible; },
+        'aria-label': t('tabs.label') },
+        tabs.map(doc => h('div', { key: doc.id, className: `dshl-tab${selectedId === doc.id ? ' is-active' : ''}` },
+          h('button', { type: 'button', className: 'dshl-tab-select', title: doc.title,
+            ref: button => { if (button) tabButtons.current.set(doc.id, button); else tabButtons.current.delete(doc.id); },
+            'aria-current': selectedId === doc.id ? 'true' : undefined,
+            onClick: () => {
+              openRequest.current++;
+              setReading(current => ({ ...current, selectedId: doc.id }));
+            } }, doc.title),
+          h('button', { type: 'button', className: 'dshl-iconbtn dshl-tab-close',
+            'aria-label': t('tabs.close', { title: doc.title }), title: t('tabs.close', { title: doc.title }),
+            onClick: () => {
+              openRequest.current++;
+              focusTab.current = true;
+              removeTabs(entry => entry.id === doc.id);
+            } }, h(Icon, { name: 'close', size: 12 })))));
 
       let content;
       if (snapshot.status === 'loading') {
@@ -1406,66 +1435,78 @@ window.__ModuleLoader__.load({
         content = h(
           'div',
           { className: 'dshl-main', style: { '--nav-width': navWidth + '%' } },
-          h(NavColumn, { t, snapshot: snapshot.data, view, onSelect: selectView, selectedId, onOpen: openFocus,
-            onEdit: async entry => {
-              const result = await post('/entries', entry);
-              if (entry.action === 'delete') {
-                const removed = doc => doc?.rootId === entry.rootId && (doc.relPath === result.relPath || doc.relPath.startsWith(result.relPath + '/'));
-                if (removed(selected)) { setSelectedId(null); setOpenedDoc(null); }
-                setList(previous => ({ ...previous, items: previous.items.filter(doc => !removed(doc)) }));
-                if (view.rootId === entry.rootId && (view.folder === result.relPath || view.folder?.startsWith(result.relPath + '/'))) setView({ mode: 'root', rootId: entry.rootId });
-              }
-              await loadSnapshot();
-            } }),
-          h(SplitHandle, { t, width: navWidth, onResize: setNavWidth }),
-          h(
-            'section',
-            { className: 'dshl-mid' },
-            rootsOpen
-              ? h(RootsPanel, { t, snapshot: snapshot.data, busy, onPick: pickRoot, onAddManual: addRootManual, onRemove: removeRoot })
-              : h(ListPane, {
-                  t,
-                  snapshot: snapshot.data,
-                  view,
-                  list,
-                  sort,
-                  onSort: setSort,
-                  selectedId,
-                  onSelect: openFocus,
-                  onOpen: openFocus,
-                  query: search, presentation, onPresentation: setPresentation, page, onPage: setPage,
-                }),
-          ),
-          h(
-            'section',
-            { className: 'dshl-reader' },
-            h(Reader, { key: selected?.id,
-              t,
-              doc: selected,
-              terms: list.terms,
-              immersive,
-              onToggleImmersive: () => setImmersive(value => !value),
-              iframeNonce,
-              tagsOpen,
-              onToggleTags: () => setTagsOpen((value) => !value),
-              onToggleFavorite: toggleFavorite,
-              onSaveTags: saveTags,
-              onRename: async (doc, name) => {
-                const updated = await post('/rename', { id: doc.id, name });
-                setOpenedDoc(updated); setSelectedId(updated.id);
-                setList(previous => ({ ...previous, items: previous.items.map(entry => entry.id === doc.id ? updated : entry) }));
-                await loadSnapshot();
-              },
-              onNavigate: (rootId, relPath) => {
-                const target = snapshot.data.treeDocuments.find(entry => entry.rootId === rootId && entry.relPath === relPath);
-                if (target) openFocus(target); else flash(t('reader.missingTitle'), true);
-              },
-              onRetry: rescan,
-              onReload: () => {
-                setIframeNonce((value) => value + 1);
-              },
-            }),
-          ),
+          tabBar,
+          h('div', { className: 'dshl-reading-space', ref: node => { if (node) node.inert = drawerVisible; } },
+            tabs.length === 0
+              ? h('div', { className: 'dshl-reader-empty' }, t('reader.empty'))
+              : tabs.map(doc => {
+                  const active = selectedId === doc.id;
+                  return h('section', { key: doc.id, className: 'dshl-reader', hidden: !active },
+                    h(Reader, {
+                      t, doc, active: active && !drawerVisible, terms: list.terms, immersive, onToggleImmersive: () => setImmersive(value => !value),
+                      onToggleFavorite: toggleFavorite, onSaveTags: saveTags, onRename: renameDocument,
+                      onNavigate: (rootId, relPath) => {
+                        const target = snapshot.data.treeDocuments.find(entry => entry.rootId === rootId && entry.relPath === relPath);
+                        if (target) openDocument(target); else flash(t('reader.missingTitle'), true);
+                      },
+                      onRetry: rescan,
+                    }));
+                })),
+          drawerVisible ? h('div', { className: 'dshl-drawer-scrim', 'aria-hidden': true, onClick: closeFinder }) : null,
+          h('aside', { id: finderId, className: 'dshl-drawer', hidden: !drawerVisible,
+            'aria-label': t(rootsOpen ? 'actions.manageRoots' : 'actions.findDocuments'),
+            onKeyDown: event => {
+              if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              event.stopPropagation();
+              closeFinder();
+            } },
+            h('div', { className: 'dshl-drawer-head' },
+              rootsOpen ? h('strong', { className: 'dshl-drawer-title' }, t('actions.manageRoots')) :
+                h('div', { className: 'dshl-search' },
+                  h(Icon, { name: 'search', size: 14 }),
+                  h('input', { ref: searchInput, className: 'dshl-search-input', type: 'search', value: query,
+                    placeholder: t('search.placeholder'), 'aria-label': t('search.placeholder'),
+                    onChange: event => setQuery(event.target.value),
+                    onKeyDown: event => {
+                      if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                      event.preventDefault();
+                      if (list.status === 'ready' && list.search === query.trim() &&
+                        list.view === view && list.sort === sort && list.page === page && list.items.length > 0) {
+                        openDocument(list.items[0], true);
+                      }
+                    } }),
+                  query ? h('button', { type: 'button', className: 'dshl-search-clear', 'aria-label': t('search.clear'),
+                    onClick: () => { setQuery(''); setSearch(''); searchInput.current?.focus(); } },
+                    h(Icon, { name: 'close', size: 12 })) : null),
+              h('button', { type: 'button', ref: closeFinderButton, className: 'dshl-iconbtn',
+                'aria-label': t('actions.closeFinder'), title: t('actions.closeFinder'), onClick: closeFinder },
+                h(Icon, { name: 'close', size: 15 }))),
+            h('div', { className: 'dshl-finder-body', hidden: rootsOpen },
+              h(NavColumn, { t, snapshot: snapshot.data, view, onSelect: selectView, selectedId,
+                onOpen: doc => openDocument(doc, true),
+                onEdit: async entry => {
+                  const result = await post('/entries', entry);
+                  if (entry.action === 'delete') {
+                    openRequest.current++;
+                    const removed = doc => doc.rootId === entry.rootId && (doc.relPath === result.relPath || doc.relPath.startsWith(result.relPath + '/'));
+                    removeTabs(removed);
+                    setList(previous => ({ ...previous, items: previous.items.filter(doc => !removed(doc)) }));
+                    setView(current => current.rootId === entry.rootId &&
+                      (current.folder === result.relPath || current.folder?.startsWith(result.relPath + '/'))
+                      ? { mode: 'root', rootId: entry.rootId } : current);
+                  }
+                  refreshList();
+                  await loadSnapshot();
+                } }),
+              h(SplitHandle, { t, width: navWidth, onResize: setNavWidth }),
+              h('section', { className: 'dshl-mid' }, h(ListPane, {
+                t, snapshot: snapshot.data, view, list, sort, onSort: setSort, selectedId,
+                onSelect: doc => openDocument(doc, true),
+                query: search, presentation, onPresentation: setPresentation, page, onPage: setPage,
+              }))),
+            rootsOpen ? h('section', { className: 'dshl-mid dshl-manage' },
+              h(RootsPanel, { t, snapshot: snapshot.data, busy, onPick: pickRoot, onAddManual: addRootManual, onRemove: removeRoot })) : null),
         );
       }
 
@@ -1494,10 +1535,10 @@ window.__ModuleLoader__.load({
 
       );
 
-      const readingClass = focus ? (immersive && selected ? 'is-focus is-immersive' : 'is-focus') : 'is-browsing';
+      const readingClass = immersive && selectedId !== null ? ' is-immersive' : '';
       return h(
         'div',
-        { className: `dshl-root ${readingClass}` },
+        { className: `dshl-root${readingClass}` },
         h('style', { key: 'dshl-style' }, CSS),
         header,
         content,
@@ -1509,14 +1550,17 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------- 样式
 
     const CSS = `
-.dshl-root{--dshl-tertiary:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));--dshl-hover:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2));--dshl-active:var(--dsw-alias-interactive-bg-active,var(--dsw-alias-bg-layer-2));position:relative;display:flex;flex-direction:column;height:100%;min-height:0;box-sizing:border-box;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);font-size:13px;line-height:20px}
+.dshl-root{--dshl-tertiary:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));--dshl-hover:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2));--dshl-active:var(--dsw-alias-interactive-bg-active,var(--dsw-alias-bg-layer-2));--dshl-accent:var(--dsw-alias-state-success-primary,var(--dsw-alias-brand-primary));--dshl-paper:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 3%,var(--dsw-alias-bg-base));--dshl-rail:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 4%,var(--dsw-alias-bg-layer-1));--dshl-selected:color-mix(in srgb,var(--dshl-accent) 13%,var(--dshl-paper));container-type:inline-size;position:relative;display:flex;flex-direction:column;height:100%;min-height:0;box-sizing:border-box;color:var(--dsw-alias-label-primary);background:var(--dshl-paper);font-size:13px;line-height:20px}
 .dshl-root *{box-sizing:border-box}
+.dshl-root [hidden]{display:none!important}
+.dshl-root :is(button,input,select,[role=separator]):focus-visible{outline:2px solid var(--dshl-accent);outline-offset:-2px}
 .dshl-root :where(button){font:inherit;color:inherit}
-.dshl-header{flex:0 0 auto;display:flex;align-items:center;gap:10px;height:46px;padding:0 12px;border-bottom:1px solid var(--dsw-alias-border-l1)}
+.dshl-header{flex:0 0 auto;display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-height:46px;padding:7px 12px;border-bottom:1px solid var(--dsw-alias-border-l1)}
 .dshl-brand{display:flex;align-items:center;gap:7px;flex:0 0 auto;font-size:14px;font-weight:600}
 .dshl-brand-count{min-width:18px;padding:0 6px;border-radius:9px;background:var(--dshl-hover);color:var(--dshl-tertiary);font-size:11px;font-weight:500;text-align:center}
 .dshl-search{flex:1 1 auto;display:flex;align-items:center;gap:6px;min-width:120px;max-width:560px;height:30px;padding:0 9px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dshl-tertiary)}
-.dshl-search:focus-within{border-color:var(--dsw-alias-brand-primary)}
+.dshl-search:focus-within{border-color:var(--dshl-accent);box-shadow:inset 0 0 0 1px var(--dshl-accent)}
+.dshl-root .dshl-search-input:focus-visible{outline:none}
 .dshl-search-input{flex:1 1 auto;min-width:0;border:0;background:0 0;color:var(--dsw-alias-label-primary);font:inherit;outline:none;-webkit-appearance:none;appearance:none}
 .dshl-search-input::-webkit-search-cancel-button{display:none}
 .dshl-search-input::placeholder{color:var(--dshl-tertiary)}
@@ -1535,14 +1579,31 @@ window.__ModuleLoader__.load({
 .dshl-primary{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 13px;border:0;border-radius:7px;background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary-foreground,var(--dsw-alias-bg-base));font-weight:500;cursor:pointer}
 .dshl-primary:hover:not(:disabled){filter:brightness(.94)}
 .dshl-primary:disabled{background:var(--dshl-hover);color:var(--dshl-tertiary);cursor:default}
-.dshl-main{flex:1 1 auto;display:flex;min-height:0}
-.dshl-nav{flex:0 0 216px;min-width:0;display:flex;flex-direction:column;gap:1px;padding:9px;overflow:auto;background:color-mix(in srgb,var(--dsw-alias-brand-primary) 3%,var(--dsw-alias-bg-base));border-right:.5px solid var(--dsw-alias-border-l1)}
+.dshl-main,.dshl-reading-space{position:relative;flex:1 1 auto;display:flex;min-width:0;min-height:0}
+.dshl-tabs{position:absolute;z-index:1;inset:0 136px auto 0;height:39px;display:flex;align-items:center;gap:4px;overflow:auto;scrollbar-width:thin;padding:2px 8px;background:var(--dshl-paper)}
+.dshl-tab{display:flex;align-items:center;flex:0 0 auto;max-width:min(250px,85%);border-radius:6px}
+.dshl-tab:hover{background:var(--dshl-hover)}
+.dshl-tab.is-active,.dshl-find[aria-expanded=true]{background:var(--dshl-selected)}
+.dshl-tab.is-active .dshl-tab-select{font-weight:600}
+.dshl-tab-select{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-height:30px;padding:3px 8px;border:0;border-radius:6px;background:transparent;cursor:pointer}
+.dshl-tab .dshl-tab-close{flex:0 0 24px;width:24px;height:24px;margin-right:3px}
+.dshl-tab:not(.is-active) .dshl-tab-select{color:var(--dsw-alias-label-secondary)}
+.dshl-drawer-scrim{position:absolute;inset:0;z-index:1;background:color-mix(in srgb,var(--dsw-alias-label-primary) 12%,transparent)}
+.dshl-drawer{position:absolute;z-index:2;inset:0 auto 0 0;display:flex;flex-direction:column;width:min(660px,100%);min-height:0;background:var(--dshl-paper);border-inline-end:1px solid var(--dsw-alias-border-l2);box-shadow:var(--dsw-shadow-lv3,0 6px 18px rgba(0,0,0,.18))}
+.dshl-drawer-head{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--dsw-alias-border-l1)}
+.dshl-drawer-head .dshl-search{max-width:none;min-width:0}
+.dshl-drawer-head .dshl-iconbtn{flex-shrink:0}
+.dshl-drawer-title{flex:1}
+.dshl-finder-body{flex:1 1 auto;display:flex;min-width:0;min-height:0}
+.dshl-finder-body>.dshl-nav{flex:0 0 var(--nav-width);border:0}
+.dshl-drawer .dshl-manage{overflow:auto}
+.dshl-nav{flex:0 0 216px;min-width:0;display:flex;flex-direction:column;gap:1px;padding:9px;overflow:auto;background:var(--dshl-rail);border-right:.5px solid var(--dsw-alias-border-l1)}
 .dshl-group{margin:12px 8px 4px;color:var(--dshl-tertiary);font-size:11px;line-height:16px}
 .dshl-navrow{display:flex;align-items:center;gap:8px;flex:0 0 auto;width:100%;height:30px;padding:0 8px;border:0;border-radius:6px;background:0 0;color:var(--dsw-alias-label-secondary);text-align:left;cursor:pointer}
 .dshl-navrow:hover{background:var(--dshl-hover);color:var(--dsw-alias-label-primary)}
-.dshl-navrow.is-active{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 10%,var(--dsw-alias-bg-layer-1));color:var(--dsw-alias-label-primary);font-weight:600}
+.dshl-navrow.is-active{background:var(--dshl-selected);color:var(--dsw-alias-label-primary);font-weight:600}
 .dshl-navrow-icon{display:inline-flex;flex:0 0 auto;color:var(--dshl-tertiary)}
-.dshl-navrow.is-active .dshl-navrow-icon{color:var(--dsw-alias-brand-primary)}
+.dshl-navrow.is-active .dshl-navrow-icon{color:color-mix(in srgb,var(--dshl-accent) 68%,var(--dsw-alias-label-primary))}
 .dshl-navrow-label{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dshl-navline{display:flex;align-items:center;min-width:0}
 .dshl-navline .dshl-navrow{flex:1 1 auto;width:auto}
@@ -1551,7 +1612,7 @@ window.__ModuleLoader__.load({
 .dshl-navcaret.is-collapsed{transform:rotate(0)}
 .dshl-navcaret.is-empty{visibility:hidden}
 .dshl-navrow-count{flex:0 0 auto;font-size:11px;font-variant-numeric:tabular-nums;color:var(--dshl-tertiary)}
-.dshl-mid{flex:0 0 330px;min-width:0;display:flex;flex-direction:column;border-right:1px solid var(--dsw-alias-border-l1)}
+.dshl-mid{flex:1 1 auto;min-width:0;min-height:0;display:flex;flex-direction:column}
 .dshl-midhead{flex:0 0 auto;display:flex;align-items:center;gap:8px;height:38px;padding:0 10px 0 14px;border-bottom:1px solid var(--dsw-alias-border-l1)}
 .dshl-midtitle{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
 .dshl-count{flex:0 0 auto;font-size:11px;color:var(--dshl-tertiary);font-variant-numeric:tabular-nums}
@@ -1561,7 +1622,7 @@ window.__ModuleLoader__.load({
 .dshl-list-note{max-width:52ch;padding:14px 10px;color:var(--dshl-tertiary);line-height:20px}
 .dshl-doc{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:3px 12px;width:100%;padding:10px 12px;border:.5px solid transparent;border-radius:8px;background:0 0;color:inherit;text-align:left;cursor:pointer}
 .dshl-doc:hover{background:var(--dshl-hover)}
-.dshl-doc.is-active{background:var(--dshl-active);border-color:var(--dsw-alias-border-l2)}
+.dshl-doc.is-active{background:var(--dshl-selected);border-color:color-mix(in srgb,var(--dshl-accent) 30%,var(--dsw-alias-border-l1))}
 .dshl-doc.is-missing .dshl-doc-title{color:var(--dshl-tertiary)}
 .dshl-doc-title{font-weight:600;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
 .dshl-doc-snippet{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden;grid-column:1/-1}
@@ -1574,8 +1635,8 @@ window.__ModuleLoader__.load({
 .dshl-badge.is-failed{color:var(--dsw-alias-state-error-primary);border:1px solid var(--dsw-alias-state-error-primary)}
 .dshl-mark{padding:0 1px;border-radius:2px;background:var(--dsw-alias-state-warn-primary);color:var(--dsw-alias-label-primary-foreground,var(--dsw-alias-bg-base))}
 .dshl-reader{position:relative;flex:1 1 auto;min-width:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-layer-1)}
-.dshl-reader-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:48px;padding:6px 12px 6px 16px;border-bottom:.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base)}
-.dshl-reader-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:16px;line-height:22px;font-weight:600}
+.dshl-reader-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:40px;padding:5px 10px 5px 12px;border-bottom:.5px solid var(--dsw-alias-border-l1);background:var(--dshl-paper)}
+.dshl-reader-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:20px;font-weight:600}
 .dshl-reader-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
 .dshl-reader-actions>.dshl-iconbtn[aria-pressed=true]{background:var(--dshl-active);color:var(--dsw-alias-label-primary)}
 .dshl-reader-actions>.dshl-iconbtn:not(.dshl-reading-toggle)[aria-pressed=true]{color:var(--dsw-alias-state-warn-primary)}
@@ -1597,7 +1658,7 @@ window.__ModuleLoader__.load({
 .dshl-memory-frame{flex:1 1 auto;min-height:0}
 .dshl-rename{display:flex;gap:6px;padding-top:6px}
 .dshl-resource-warnings{padding:6px 12px;color:var(--dsw-alias-state-warn-primary);font-size:12px}
-.dshl-frame{display:block;width:100%;height:100%;border:0;background:var(--dsw-alias-bg-layer-2)}
+.dshl-frame{display:block;width:100%;height:100%;border:0;background:var(--dshl-paper)}
 .dshl-frame-overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;color:var(--dshl-tertiary);background:var(--dsw-alias-bg-layer-2);font-size:12px;text-align:center}
 .dshl-frame-slow{display:flex;flex-direction:column;align-items:center;gap:8px;max-width:46ch}
 .dshl-frame-slow-title{color:var(--dsw-alias-label-primary);font-size:14px;font-weight:600}
@@ -1640,12 +1701,8 @@ window.__ModuleLoader__.load({
 .dshl-notice.is-error{border-color:var(--dsw-alias-state-error-primary)}
 .dshl-status{flex:0 0 auto;display:flex;align-items:center;gap:12px;height:26px;padding:0 12px;border-top:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base);color:var(--dshl-tertiary);font-size:11px;font-variant-numeric:tabular-nums}
 .dshl-status-path{margin-left:auto;max-width:52%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-.dshl-root.is-focus .dshl-mid{display:none}
-.dshl-root.is-immersive .dshl-main>:is(.dshl-nav,.dshl-split){display:none}
-.dshl-root.is-browsing .dshl-reader{display:none}
-.dshl-root.is-browsing .dshl-mid{flex:1 1 auto;border-right:0}
-.dshl-modebar{display:flex;align-items:center;gap:12px;min-height:36px;padding:4px 12px;border-bottom:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);font-size:12px}
-.dshl-mode-title{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--dsw-alias-label-primary)}
+.dshl-root.is-immersive>:is(.dshl-header,.dshl-status),.dshl-root.is-immersive .dshl-tabs{display:none}
+.dshl-root:not(.is-immersive) .dshl-reader-title{visibility:hidden}
 .dshl-pagination{display:flex;align-items:center;justify-content:center;gap:16px;padding:8px;border-top:1px solid var(--dsw-alias-border-l1)}
 .dshl-list.is-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr));align-content:start;gap:10px;padding:12px}
 .dshl-list.is-cards .dshl-doc{border-color:var(--dsw-alias-border-l1);padding:14px;gap:8px;align-self:start}
@@ -1655,12 +1712,16 @@ window.__ModuleLoader__.load({
 .dshl-details-body{padding-top:6px;overflow-wrap:anywhere}
 .dshl-details .dshl-rename{flex-wrap:wrap}
 .dshl-details .dshl-input{min-width:0;max-width:100%}
-@media (max-width:1080px){.dshl-nav{flex-basis:190px}.dshl-mid{flex-basis:290px}}
-
-@media (max-width:760px){.dshl-mid{flex-basis:250px}}
-.dshl-main>.dshl-nav{flex:0 0 var(--nav-width);border-right:0}
+@container (max-width:480px){
+  .dshl-finder-body{flex-direction:column}
+  .dshl-finder-body>.dshl-nav{flex:0 1 auto;max-height:37%;border-bottom:1px solid var(--dsw-alias-border-l1)}
+  .dshl-finder-body>.dshl-split{display:none}
+  .dshl-header{column-gap:6px;padding-inline:8px}
+  .dshl-brand-count{display:none}
+  .dshl-status{overflow:auto;white-space:nowrap}
+}
 .dshl-split{flex:0 0 7px;cursor:col-resize;touch-action:none;user-select:none;border-inline-start:.5px solid var(--dsw-alias-border-l1)}
-.dshl-split:hover,.dshl-split:focus-visible{background:var(--dsw-alias-brand-primary)}
+.dshl-split:hover,.dshl-split:focus-visible{background:var(--dshl-accent)}
 .dshl-tree-more{flex:0 0 22px;min-height:26px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--dshl-tertiary);cursor:pointer}
 .dshl-tree-more:hover,.dshl-tree-more[aria-expanded=true]{background:var(--dshl-hover);color:var(--dsw-alias-label-primary)}
 .dshl-entry-options,.dshl-entry-options form{display:flex;align-items:center;flex-wrap:wrap;gap:4px;overflow-wrap:anywhere}
