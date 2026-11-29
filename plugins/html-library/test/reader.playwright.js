@@ -1,10 +1,12 @@
 // Run on an authenticated library panel with a document open and a controls.html fixture
 // titled Controls whose button changes its output from Idle to Clicked.
 async page => {
-  await page.locator('.dshl-details summary').click();
-  const detailsBox = await page.locator('.dshl-details').boundingBox();
-  const frameBox = await page.locator('.dshl-memory-frame').boundingBox();
-  if (detailsBox.y + detailsBox.height > frameBox.y + 1) throw new Error('Details overlap the document');
+  await page.locator('.dshl-reader-actions [popovertarget]').click();
+  const more = page.locator('.dshl-reader-more:popover-open');
+  await more.locator('.dshl-details summary').click();
+  if (!await more.locator('.dshl-details-body').isVisible()) throw new Error('Document details did not open');
+  await page.keyboard.press('Escape');
+  await more.waitFor({ state: 'hidden' });
   const drag = page.locator('.dshl-split');
   const box = await drag.boundingBox();
   const nav = page.locator('.dshl-nav');

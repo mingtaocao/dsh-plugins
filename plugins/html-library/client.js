@@ -4,7 +4,7 @@
  * 结构：
  *  - `sidebar.panellist`：左侧栏全局图标，id 与下面 `main` 的 key 相同，
  *    shell 才能把点击接到这个面板上；
- *  - `main`：root 作用域的 keyed slot，渲染浏览 / 阅读工作区（目录树常驻）。
+ *  - `main`：root 作用域的 keyed slot，渲染浏览 / 阅读工作区。
  *
  * 约束（官方 cordis-plugin-development skill 的 UI 规则）：
  *  - 只从平台冻结模块表 require（react），不 import 任何 Harness Client 包；
@@ -349,6 +349,8 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------- 图标
 
     const PATHS = {
+      file: ['M6 3h8l4 4v14H6z', 'M14 3v5h4', 'M9 12h6', 'M9 16h6'],
+      more: ['M5 12h.01', 'M12 12h.01', 'M19 12h.01'],
       search: ['M10.5 10.5a6 6 0 1 0 0-12 6 6 0 0 0 0 12z', 'M15.2 15.2l4 4'],
       refresh: ['M20 12a8 8 0 1 1-2.3-5.6', 'M20 4.5V10h-5.5'],
       folder: ['M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z'],
@@ -476,6 +478,7 @@ window.__ModuleLoader__.load({
           className: `dshl-navrow${active ? ' is-active' : ''}`,
           style: depth > 0 ? { paddingLeft: `${8 + depth * 12}px` } : undefined,
           title: title ?? label,
+          'aria-current': active ? 'true' : undefined,
           onClick,
         },
         icon === undefined ? null : h('span', { className: 'dshl-navrow-icon' }, h(Icon, { name: icon, size: 14 })),
@@ -516,7 +519,7 @@ window.__ModuleLoader__.load({
       function controls(rootId, rel, kind) {
         const key = JSON.stringify([rootId, rel, kind]);
         const toggle = h('button', { type: 'button', className: 'dshl-tree-more', disabled: pending,
-          title: t('ui.more'), 'aria-label': t('ui.more') + ' · ' + (rel || snapshot.roots.find(r => r.id === rootId)?.label),
+          title: t('ui.more'), 'aria-label': t('ui.more') + ' / ' + (rel || snapshot.roots.find(r => r.id === rootId)?.label),
           'aria-expanded': menu === key, onClick: () => {
             setMenu(menu === key ? null : key); setAction(null); setError('');
           } }, '⋯');
@@ -610,8 +613,8 @@ window.__ModuleLoader__.load({
               const actions = controls(root.id, doc.relPath, 'file');
               return h('div', { key: doc.id },
                 h('div', { className: 'dshl-navline' },
-                  h(NavRow, { label: doc.name, icon: 'book', depth: depth + 1,
-                    title: `${doc.title} · ${doc.relPath}`, active: selectedId === doc.id, onClick: () => onOpen(doc) }),
+                  h(NavRow, { label: doc.name, icon: 'file', depth: depth + 1,
+                    title: doc.relPath, active: selectedId === doc.id, onClick: () => onOpen(doc) }),
                   actions.toggle), actions.panel);
             })));
 
@@ -678,15 +681,11 @@ window.__ModuleLoader__.load({
           title: doc.title,
         },
         h('span', { className: 'dshl-doc-title' }, highlight(doc.title, terms, `t-${doc.id}`)),
+        h('span', { className: 'dshl-doc-date' }, metaRight),
         doc.snippet || doc.excerpt
           ? h('span', { className: 'dshl-doc-snippet' }, highlight(doc.snippet || doc.excerpt, terms, `s-${doc.id}`))
           : null,
-        h(
-          'span',
-          { className: 'dshl-doc-meta' },
-          h('span', { className: 'dshl-doc-meta-left' }, meta),
-          h('span', { className: 'dshl-doc-date' }, metaRight),
-        ),
+        meta.length ? h('span', { className: 'dshl-doc-meta-left' }, meta) : null,
       );
     }
 
@@ -748,7 +747,7 @@ window.__ModuleLoader__.load({
         ),
         h(
           'div',
-          { className: `dshl-list is-${presentation}`, role: 'list' },
+          { className: `dshl-list is-${presentation}${query ? ' is-searching' : ''}`, role: 'list' },
           list.status === 'loading'
             ? h('div', { className: 'dshl-list-note' }, t('status.scanning'))
             : list.items.length === 0
@@ -856,13 +855,16 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function Reader({ t, doc, terms, iframeNonce, onRetry, onToggleFavorite, onSaveTags, onReload, tagsOpen, onToggleTags, onRename, onNavigate }) {
+    function Reader({ t, doc, terms, iframeNonce, onRetry, onToggleFavorite, onSaveTags, onReload, tagsOpen, onToggleTags, onRename, onNavigate, immersive, onToggleImmersive }) {
       const [preview, setPreview] = React.useState({ state: 'loading' });
       const [notice, setNotice] = React.useState(null);
       const [opening, setOpening] = React.useState(false);
       const [name, setName] = React.useState('');
       const [renaming, setRenaming] = React.useState(false);
       const frameRef = React.useRef(null);
+      const moreId = React.useId();
+      const moreRef = React.useRef(null);
+      const moreTrigger = React.useRef(null);
       const [externalLink, setExternalLink] = React.useState(null);
       const [browserAddress, setBrowserAddress] = React.useState('');
       const follow = (path, href) => {
@@ -904,12 +906,45 @@ window.__ModuleLoader__.load({
       if (!doc) return h('div', { className: 'dshl-reader-empty' }, t('reader.empty'));
       const ready = preview.state === 'ready' && preview.id === doc.id;
       const fail = doc.status !== 'ok' ? doc.error || t('reader.missingBody') : preview.id === doc.id && preview.state === 'failed' ? preview.error : null;
-      const iconButton = (name, label, click, disabled = false) => h('button', { type: 'button', className: 'dshl-iconbtn', title: label, 'aria-label': label, onClick: click, disabled }, h(Icon, { name, size: 15 }));
+      const iconButton = (name, label, click, disabled = false, pressed) => h('button', {
+        type: 'button', className: 'dshl-iconbtn', title: label, 'aria-label': label,
+        'aria-pressed': pressed, onClick: click, disabled,
+      }, h(Icon, { name, size: 15 }));
+      const closeMore = () => {
+        moreRef.current.hidePopover();
+        moreTrigger.current.focus();
+      };
+      const actionButton = (name, label, run) => h('button', {
+        type: 'button', className: 'dshl-reader-command', onClick: () => { closeMore(); run(); },
+      }, h(Icon, { name, size: 15 }), label);
       return h(React.Fragment, null,
         h('div', { className: 'dshl-reader-head' },
-          h('div', { className: 'dshl-reader-heading' },
-            h('div', { className: 'dshl-reader-title' }, highlight(doc.title, terms, 'reader')),
-            h('details', { className: 'dshl-details', key: doc.id }, h('summary', null, t('actions.details')),
+          h('div', { className: 'dshl-reader-title', title: doc.title }, highlight(doc.title, terms, 'reader')),
+          h('div', { className: 'dshl-reader-actions' },
+            h('button', { type: 'button', className: 'dshl-iconbtn dshl-reading-toggle',
+              title: t(immersive ? 'actions.exitFocus' : 'actions.focus'),
+              'aria-label': t('actions.focus'), 'aria-pressed': immersive, onClick: onToggleImmersive },
+              h(Icon, { name: immersive ? 'shrink' : 'focus', size: 15 })),
+            iconButton('star', doc.favorite ? t('actions.unfavorite') : t('actions.favorite'), () => onToggleFavorite(doc), false, doc.favorite),
+            iconButton('external', t('actions.openExternal'), openExternal, opening || doc.status !== 'ok'),
+            h('button', { type: 'button', ref: moreTrigger, className: 'dshl-iconbtn',
+              title: t('ui.more'), 'aria-label': t('ui.more'), popoverTarget: moreId },
+              h(Icon, { name: 'more', size: 17, strokeWidth: 2.6 }))),
+          h('div', { id: moreId, ref: moreRef, popover: 'auto', className: 'dshl-reader-more',
+            role: 'group', 'aria-label': t('ui.more'),
+            onToggle: event => {
+              if (event.newState !== 'open') return;
+              const anchor = moreTrigger.current.getBoundingClientRect();
+              const panel = event.currentTarget;
+              panel.style.left = Math.max(8, anchor.right - panel.offsetWidth) + 'px';
+              panel.style.top = Math.max(8, Math.min(anchor.bottom + 6, window.innerHeight - panel.offsetHeight - 8)) + 'px';
+            } },
+            actionButton('tag', t('actions.tags'), onToggleTags),
+            actionButton('refresh', t('actions.refresh'), onReload),
+            actionButton('copy', t('actions.copyPath'), async () => {
+              try { await navigator.clipboard.writeText(doc.absolutePath); } catch (error) { setNotice(error.message); }
+            }),
+            h('details', { className: 'dshl-details' }, h('summary', null, t('actions.details')),
               h('div', { className: 'dshl-details-body' }, doc.absolutePath),
               h('form', { className: 'dshl-rename', onSubmit: async event => {
                 event.preventDefault(); setRenaming(true);
@@ -919,15 +954,7 @@ window.__ModuleLoader__.load({
               } },
                 h('input', { className: 'dshl-input', value: name, 'aria-label': t('actions.filename'), onChange: event => setName(event.target.value), disabled: renaming }),
                 h('button', { type: 'submit', className: 'dshl-ghost', disabled: renaming || name === doc.name }, t('actions.rename'))),
-              h('p', { className: 'dshl-root-path' }, t('reader.renameHint')))),
-          h('div', { className: 'dshl-reader-actions' },
-            iconButton('star', doc.favorite ? t('actions.unfavorite') : t('actions.favorite'), () => onToggleFavorite(doc)),
-            iconButton('tag', t('actions.tags'), onToggleTags),
-            iconButton('refresh', t('actions.refresh'), onReload),
-            iconButton('external', t('actions.openExternal'), openExternal, opening || doc.status !== 'ok'),
-            iconButton('copy', t('actions.copyPath'), async () => {
-              try { await navigator.clipboard.writeText(doc.absolutePath); } catch (error) { setNotice(error.message); }
-            }))),
+              h('p', { className: 'dshl-root-path' }, t('reader.renameHint'))))),
         tagsOpen ? h(TagEditor, { t, tags: doc.tags, onSave: tags => onSaveTags(doc, tags) }) : null,
         notice ? h('div', { className: 'dshl-reader-error-body', role: 'alert' }, notice) : null,
         browserAddress ? h('input', { className: 'dshl-input', readOnly: true, value: browserAddress, 'aria-label': t('actions.copyPath'), onFocus: e => e.target.select() }) : null,
@@ -1002,6 +1029,7 @@ window.__ModuleLoader__.load({
       const [openedDoc, setOpenedDoc] = React.useState(null);
       const [notice, setNotice] = React.useState(null);
       const [focus, setFocus] = React.useState(true);
+      const [immersive, setImmersive] = React.useState(false);
       const [rootsOpen, setRootsOpen] = React.useState(false);
       const [busy, setBusy] = React.useState(false);
       const [navWidth, setNavWidth] = React.useState(() => {
@@ -1415,6 +1443,8 @@ window.__ModuleLoader__.load({
               t,
               doc: selected,
               terms: list.terms,
+              immersive,
+              onToggleImmersive: () => setImmersive(value => !value),
               iframeNonce,
               tagsOpen,
               onToggleTags: () => setTagsOpen((value) => !value),
@@ -1464,9 +1494,10 @@ window.__ModuleLoader__.load({
 
       );
 
+      const readingClass = focus ? (immersive && selected ? 'is-focus is-immersive' : 'is-focus') : 'is-browsing';
       return h(
         'div',
-        { className: `dshl-root${focus ? ' is-focus' : ' is-browsing'}` },
+        { className: `dshl-root ${readingClass}` },
         h('style', { key: 'dshl-style' }, CSS),
         header,
         content,
@@ -1505,11 +1536,11 @@ window.__ModuleLoader__.load({
 .dshl-primary:hover:not(:disabled){filter:brightness(.94)}
 .dshl-primary:disabled{background:var(--dshl-hover);color:var(--dshl-tertiary);cursor:default}
 .dshl-main{flex:1 1 auto;display:flex;min-height:0}
-.dshl-nav{flex:0 0 216px;min-width:0;display:flex;flex-direction:column;gap:1px;padding:8px;overflow:auto;border-right:1px solid var(--dsw-alias-border-l1)}
+.dshl-nav{flex:0 0 216px;min-width:0;display:flex;flex-direction:column;gap:1px;padding:9px;overflow:auto;background:color-mix(in srgb,var(--dsw-alias-brand-primary) 3%,var(--dsw-alias-bg-base));border-right:.5px solid var(--dsw-alias-border-l1)}
 .dshl-group{margin:12px 8px 4px;color:var(--dshl-tertiary);font-size:11px;line-height:16px}
 .dshl-navrow{display:flex;align-items:center;gap:8px;flex:0 0 auto;width:100%;height:30px;padding:0 8px;border:0;border-radius:6px;background:0 0;color:var(--dsw-alias-label-secondary);text-align:left;cursor:pointer}
 .dshl-navrow:hover{background:var(--dshl-hover);color:var(--dsw-alias-label-primary)}
-.dshl-navrow.is-active{background:var(--dshl-active);color:var(--dsw-alias-label-primary);font-weight:600}
+.dshl-navrow.is-active{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 10%,var(--dsw-alias-bg-layer-1));color:var(--dsw-alias-label-primary);font-weight:600}
 .dshl-navrow-icon{display:inline-flex;flex:0 0 auto;color:var(--dshl-tertiary)}
 .dshl-navrow.is-active .dshl-navrow-icon{color:var(--dsw-alias-brand-primary)}
 .dshl-navrow-label{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1528,26 +1559,29 @@ window.__ModuleLoader__.load({
 .dshl-select:focus{border-color:var(--dsw-alias-brand-primary)}
 .dshl-list{flex:1 1 auto;min-height:0;overflow:auto;padding:6px 6px 20px}
 .dshl-list-note{max-width:52ch;padding:14px 10px;color:var(--dshl-tertiary);line-height:20px}
-.dshl-doc{display:flex;flex-direction:column;gap:3px;width:100%;padding:8px 10px;border:1px solid transparent;border-radius:8px;background:0 0;color:inherit;text-align:left;cursor:pointer}
+.dshl-doc{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:3px 12px;width:100%;padding:10px 12px;border:.5px solid transparent;border-radius:8px;background:0 0;color:inherit;text-align:left;cursor:pointer}
 .dshl-doc:hover{background:var(--dshl-hover)}
 .dshl-doc.is-active{background:var(--dshl-active);border-color:var(--dsw-alias-border-l2)}
 .dshl-doc.is-missing .dshl-doc-title{color:var(--dshl-tertiary)}
 .dshl-doc-title{font-weight:600;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
-.dshl-doc-snippet{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
-.dshl-doc-meta{display:flex;align-items:center;gap:6px;min-width:0;color:var(--dshl-tertiary);font-size:11px;line-height:16px}
-.dshl-doc-meta-left{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden}
+.dshl-doc-snippet{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden;grid-column:1/-1}
+.dshl-list.is-searching .dshl-doc-snippet{-webkit-line-clamp:2}
+.dshl-doc-meta-left{grid-column:1/-1;display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;color:var(--dshl-tertiary);font-size:11px;line-height:16px}
 .dshl-doc-tag{flex:0 0 auto;max-width:74px;padding:0 5px;border-radius:4px;background:var(--dshl-hover);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dshl-doc-date{flex:0 0 auto;margin-left:auto;font-variant-numeric:tabular-nums}
+.dshl-doc-date{justify-self:end;color:var(--dshl-tertiary);font-size:11px;font-variant-numeric:tabular-nums}
 .dshl-badge{flex:0 0 auto;padding:0 5px;border-radius:4px;font-size:10px;line-height:15px}
 .dshl-badge.is-missing{color:var(--dsw-alias-state-warn-primary);border:1px solid var(--dsw-alias-state-warn-primary)}
 .dshl-badge.is-failed{color:var(--dsw-alias-state-error-primary);border:1px solid var(--dsw-alias-state-error-primary)}
 .dshl-mark{padding:0 1px;border-radius:2px;background:var(--dsw-alias-state-warn-primary);color:var(--dsw-alias-label-primary-foreground,var(--dsw-alias-bg-base))}
 .dshl-reader{position:relative;flex:1 1 auto;min-width:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-layer-1)}
-.dshl-reader-head{flex:0 0 auto;display:flex;align-items:center;gap:8px;min-height:44px;max-height:50%;overflow:auto;flex-wrap:wrap;padding:5px 8px 5px 14px;border-bottom:1px solid var(--dsw-alias-border-l1)}
-.dshl-reader-heading{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:0;line-height:18px}
-.dshl-reader-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
-.dshl-reader-path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dshl-tertiary);font-size:11px;line-height:15px}
-.dshl-reader-actions{display:flex;align-items:center;gap:1px;flex:0 0 auto}
+.dshl-reader-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:48px;padding:6px 12px 6px 16px;border-bottom:.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base)}
+.dshl-reader-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:16px;line-height:22px;font-weight:600}
+.dshl-reader-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
+.dshl-reader-actions>.dshl-iconbtn[aria-pressed=true]{background:var(--dshl-active);color:var(--dsw-alias-label-primary)}
+.dshl-reader-actions>.dshl-iconbtn:not(.dshl-reading-toggle)[aria-pressed=true]{color:var(--dsw-alias-state-warn-primary)}
+.dshl-reader-more{position:fixed;inset:0 auto auto 0;margin:0;width:min(290px,calc(100vw - 16px));max-height:calc(100dvh - 16px);overflow:auto;padding:5px;border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);box-shadow:var(--dsw-shadow-lv3,0 6px 18px rgba(0,0,0,.15));font-size:13px}
+.dshl-reader-command{display:flex;align-items:center;gap:8px;width:100%;min-height:30px;padding:5px 8px;border:0;border-radius:6px;background:transparent;text-align:left;cursor:pointer}
+.dshl-reader-command:hover,.dshl-reader-command:focus-visible{background:var(--dshl-hover)}
 .dshl-open-browser{gap:6px;margin:0 4px;text-decoration:none;white-space:nowrap}
 .dshl-open-browser.is-disabled{opacity:.5;cursor:default}
 .dshl-debug{flex:0 0 auto;display:flex;align-items:center;gap:14px;padding:3px 14px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dshl-tertiary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:16px;overflow:hidden}
@@ -1607,6 +1641,7 @@ window.__ModuleLoader__.load({
 .dshl-status{flex:0 0 auto;display:flex;align-items:center;gap:12px;height:26px;padding:0 12px;border-top:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base);color:var(--dshl-tertiary);font-size:11px;font-variant-numeric:tabular-nums}
 .dshl-status-path{margin-left:auto;max-width:52%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .dshl-root.is-focus .dshl-mid{display:none}
+.dshl-root.is-immersive .dshl-main>:is(.dshl-nav,.dshl-split){display:none}
 .dshl-root.is-browsing .dshl-reader{display:none}
 .dshl-root.is-browsing .dshl-mid{flex:1 1 auto;border-right:0}
 .dshl-modebar{display:flex;align-items:center;gap:12px;min-height:36px;padding:4px 12px;border-bottom:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);font-size:12px}
@@ -1614,27 +1649,22 @@ window.__ModuleLoader__.load({
 .dshl-pagination{display:flex;align-items:center;justify-content:center;gap:16px;padding:8px;border-top:1px solid var(--dsw-alias-border-l1)}
 .dshl-list.is-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr));align-content:start;gap:10px;padding:12px}
 .dshl-list.is-cards .dshl-doc{border-color:var(--dsw-alias-border-l1);padding:14px;gap:8px;align-self:start}
-.dshl-list.is-rows .dshl-doc{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) 92px;align-items:center;gap:16px;border-radius:4px;padding:10px 12px}
-.dshl-list.is-rows .dshl-doc-title{-webkit-line-clamp:2}
-.dshl-list.is-rows .dshl-doc-snippet{-webkit-line-clamp:1}
-.dshl-list.is-rows .dshl-doc-meta{grid-column:3}
-.dshl-details{font-size:11px;color:var(--dshl-tertiary)}
+.dshl-list.is-rows .dshl-doc + .dshl-doc{margin-top:2px}
+.dshl-details{margin-top:4px;padding:6px 8px 3px;border-top:.5px solid var(--dsw-alias-border-l1);font-size:12px;color:var(--dsw-alias-label-secondary)}
 .dshl-details summary{cursor:pointer}
-.dshl-details-body{padding:8px 0;overflow-wrap:anywhere}
-@media (max-width:900px){.dshl-list.is-rows .dshl-doc{display:flex;align-items:stretch;gap:3px}}
+.dshl-details-body{padding-top:6px;overflow-wrap:anywhere}
+.dshl-details .dshl-rename{flex-wrap:wrap}
+.dshl-details .dshl-input{min-width:0;max-width:100%}
 @media (max-width:1080px){.dshl-nav{flex-basis:190px}.dshl-mid{flex-basis:290px}}
 
 @media (max-width:760px){.dshl-mid{flex-basis:250px}}
 .dshl-main>.dshl-nav{flex:0 0 var(--nav-width);border-right:0}
-.dshl-split{flex:0 0 7px;cursor:col-resize;touch-action:none;user-select:none;border-inline:1px solid var(--dsw-alias-border-l1)}
+.dshl-split{flex:0 0 7px;cursor:col-resize;touch-action:none;user-select:none;border-inline-start:.5px solid var(--dsw-alias-border-l1)}
 .dshl-split:hover,.dshl-split:focus-visible{background:var(--dsw-alias-brand-primary)}
-.dshl-tree-more{flex:none;border:0;background:transparent;cursor:pointer;padding:2px 6px}
+.dshl-tree-more{flex:0 0 22px;min-height:26px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--dshl-tertiary);cursor:pointer}
+.dshl-tree-more:hover,.dshl-tree-more[aria-expanded=true]{background:var(--dshl-hover);color:var(--dsw-alias-label-primary)}
 .dshl-entry-options,.dshl-entry-options form{display:flex;align-items:center;flex-wrap:wrap;gap:4px;overflow-wrap:anywhere}
 .dshl-entry-options{padding:6px;background:var(--dsw-alias-bg-layer-1)}
-.dshl-reader-actions{max-width:100%;flex-wrap:wrap}
-.dshl-reader-heading{min-width:min(180px,100%)}
-.dshl-reader-head .dshl-rename{flex-wrap:wrap}
-.dshl-reader-head .dshl-input{min-width:0;max-width:100%}
 
 `;
 
