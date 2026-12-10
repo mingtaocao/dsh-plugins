@@ -768,6 +768,17 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         api.refresh().catch((e) => setError(e.message));
       }, [api]);
+      React.useEffect(() => {
+        const sync = () => {
+          if (!document.hidden) api.sync().catch(() => {});
+        };
+        const timer = window.setInterval(sync, 2000);
+        document.addEventListener("visibilitychange", sync);
+        return () => {
+          window.clearInterval(timer);
+          document.removeEventListener("visibilitychange", sync);
+        };
+      }, [api]);
       async function run(action, saved = false) {
         if (lock.current) return false;
         lock.current = true;
@@ -1681,8 +1692,20 @@ window.__ModuleLoader__.load({
             });
           return result.value;
         };
+        let syncing = false;
         const api = {
           call,
+          sync: async () => {
+            if (!active || syncing) return;
+            syncing = true;
+            try {
+              const revision = snapshot.state?.revision;
+              const state = await call("snapshot", { revision });
+              if (state) publish(state);
+            } finally {
+              syncing = false;
+            }
+          },
           refresh: async () => {
             const request = ++sequence;
             try {

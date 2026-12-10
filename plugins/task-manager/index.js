@@ -1,5 +1,6 @@
 /** Atomic Host state exposed through DSH's authenticated owner-only Fetch registry. */
 import { z } from "zod";
+import { taskSessionTools } from "./src/session-tools.js";
 import {
   emptyState,
   migrateLegacyState,
@@ -32,6 +33,9 @@ export async function apply(ctx) {
     () => domain.global.get(),
     (value) => domain.global.set(value),
   );
+  ctx.inject(["tools"], (sub) => {
+    for (const tool of taskSessionTools(service)) sub.tools.register(tool);
+  });
   ctx.effect(() =>
     ctx.connection.fetch.register({
       path: "/api/mt-tasks",
@@ -41,7 +45,8 @@ export async function apply(ctx) {
         try {
           const { endpoint, payload } = await request.json();
           let value;
-          if (endpoint === "snapshot") value = service.snapshot();
+          if (endpoint === "snapshot")
+            value = payload?.revision === domain.global.get().revision ? null : service.snapshot();
           else if (endpoint === "mutate") value = await service.mutate(payload);
           else if (endpoint === "export")
             value = exportData(service.snapshot());

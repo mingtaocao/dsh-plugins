@@ -547,13 +547,13 @@ export function reduce(
         projectId: p.id,
         parentId: parent?.id ?? null,
         title: title(a.title),
-        description: "",
+        description: a.description === undefined ? "" : a.description,
         notes: "",
         status: "todo",
         priority: "normal",
         important: false,
         urgent: false,
-        dueDate: null,
+        dueDate: a.dueDate === undefined ? null : a.dueDate,
         listOrder: order,
         boardOrder: order,
         matrixOrder: order,
@@ -732,8 +732,9 @@ export class TaskService {
   snapshot() {
     return structuredClone(validateState(this.load()));
   }
-  mutate(command) {
+  mutate(command, signal) {
     const run = this.queue.then(async () => {
+      signal?.throwIfAborted();
       const current = this.snapshot();
       const next = reduce(current, command);
       if (!next.duplicate) await this.save(next.state);
