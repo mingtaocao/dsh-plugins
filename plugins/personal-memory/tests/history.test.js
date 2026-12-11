@@ -73,3 +73,39 @@ test("batch import can keep valid conversations alongside malformed ones", () =>
   assert.equal(result.sessions[0].id, "claude:good");
   assert.equal(result.skipped, 1);
 });
+
+test("Codex imports visible conversation text without runtime, tool, or child-thread data", () => {
+  const row = (type, payload) => ({ type, timestamp: "2026-12-10T12:00:00Z", payload });
+  const rows = [
+    row("session_meta", { id: "test-rollout", cwd: "/work/demo" }),
+    row("response_item", { type: "message", id: "u1", role: "user", content: [
+      { type: "input_text", text: "<environment_context>runtime details</environment_context>" },
+      { type: "input_text", text: "保存一份验收清单" },
+    ] }),
+    row("response_item", { type: "message", role: "assistant", phase: "commentary",
+      content: [{ type: "output_text", text: "我正在检查" }] }),
+    row("response_item", { type: "function_call_output", output: "tool output" }),
+    row("response_item", { type: "message", id: "a1", role: "assistant", phase: "final_answer",
+      content: [{ type: "output_text", text: "逐项验收后再发布。" }] }),
+  ];
+  const encode = rows => rows.map(item => JSON.stringify(item)).join("\n");
+  const { sessions } = parseImport("codex", encode([...rows, rows.at(-1)]), "");
+  assert.equal(sessions[0].id, "codex:test-rollout");
+  assert.equal(sessions[0].project, "/work/demo");
+  assert.deepEqual(sessions[0].messages.map(message => message.text), ["保存一份验收清单", "逐项验收后再发布。"]);
+  rows[0].payload.parent_thread_id = "parent";
+  assert.equal(parseImport("codex", encode(rows), "", { allowEmpty: true }).sessions.length, 0);
+});
+
+test("DeepSeek import retains its active branch and visible request/reply fragments", () => {
+  const fragment = (type, content) => ({ type, content });
+  const node = (id, parent_id, role, fragments, status = "FINISHED") => ({ id, parent_id, role, fragments, status });
+  const raw = JSON.stringify({ id: "deepseek-test", title: "交互评审", current_message_id: 2, messages: [
+    node(1, null, "USER", [fragment("REQUEST", "收起原文")]),
+    node(2, 1, "ASSISTANT", [fragment("THINK", "internal reasoning"), fragment("RESPONSE", "默认只展示摘要")]),
+    node(3, 1, "ASSISTANT", [fragment("RESPONSE", "discarded branch")]),
+  ] });
+  const { sessions } = parseImport("deepseek", raw, "UI");
+  assert.equal(sessions[0].id, "deepseek:deepseek-test");
+  assert.deepEqual(sessions[0].messages.map(m => [m.position, m.text]), [[1, "收起原文"], [2, "默认只展示摘要"]]);
+});

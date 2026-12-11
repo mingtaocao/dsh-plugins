@@ -75,3 +75,10 @@ test("generation consumes a structured model response without running a tool", a
   assert.equal(card.title, "Use SQLite");
   assert.deepEqual(card.evidence, [message]);
 });
+
+test("personal extraction accepts durable categories and rejects project status entries", () => {
+  assert.throws(() => parseProposals(modelOutput(item()), [], refs, "memory"), /格式无效/);
+  const [memory] = parseProposals(modelOutput(item({ category: "reusable" })), [], refs, "memory");
+  assert.equal(memory.category, "reusable");
+  assert.deepEqual(memory.evidence, [message]);
+});

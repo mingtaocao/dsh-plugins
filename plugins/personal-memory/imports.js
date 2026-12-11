@@ -6,6 +6,7 @@ const maxExpandedBytes = 96 * 1024 * 1024;
 const exportNames = {
   chatgpt: /^conversations(?:[-_][0-9]+)?\.json$/i,
   claude: /^conversations(?:[-_][0-9]+)?\.json$/i,
+  deepseek: /(?:^|\/)chat_sessions\/[^/]+\.json$/i,
 };
 
 async function readArchive(file, source, remaining, signal) {
@@ -13,13 +14,14 @@ async function readArchive(file, source, remaining, signal) {
   if (!pattern) throw Error("Claude Code 请使用会话 JSONL 文件。");
   const zip = await fromBufferPromise(Buffer.from(await file.arrayBuffer()), { lazyEntries: true });
   const documents = [];
+  const maxDocuments = source === "deepseek" ? 3000 : 128;
   try {
     for await (const entry of zip.eachEntry()) {
       signal?.throwIfAborted();
-      const leaf = entry.fileName.split("/").at(-1);
-      if (!pattern.test(leaf) || entry.fileName.startsWith("__MACOSX/")) continue;
+      const path = source === "deepseek" ? entry.fileName : entry.fileName.split("/").at(-1);
+      if (!pattern.test(path) || entry.fileName.startsWith("__MACOSX/")) continue;
       remaining -= entry.uncompressedSize;
-      if (remaining < 0 || documents.length >= 128) throw Error("导出包中的会话文件过多或解压后超过 96 MiB。");
+      if (remaining < 0 || documents.length >= maxDocuments) throw Error("导出包中的会话文件过多或解压后超过 96 MiB。");
       const stream = await zip.openReadStreamPromise(entry);
       const chunks = [];
       let size = 0;
@@ -34,7 +36,8 @@ async function readArchive(file, source, remaining, signal) {
   } finally {
     zip.close();
   }
-  if (!documents.length) throw Error("导出包里没有找到 conversations.json 或分卷会话文件。");
+  if (!documents.length) throw Error(source === "deepseek" ? "导出包里没有找到 chat_sessions 下的会话 JSON。"
+    : "导出包里没有找到 conversations.json 或分卷会话文件。");
   return { documents, remaining };
 }
 
@@ -57,9 +60,14 @@ export async function parseFiles(files, source, project, signal) {
       documents = [await file.text()];
     }
     for (const raw of documents) {
-      const parsed = parseImport(source, raw, project, { allowEmpty: true });
-      sessions.push(...parsed.sessions);
-      skipped += parsed.skipped;
+      try {
+        const parsed = parseImport(source, raw, project, { allowEmpty: true });
+        sessions.push(...parsed.sessions);
+        skipped += parsed.skipped;
+      } catch (error) {
+        if (source !== "deepseek" || !(error instanceof SyntaxError)) throw error;
+        skipped++;
+      }
     }
   }
   if (!sessions.length) throw Error("没有识别到会话。请确认导出格式和所选来源。");

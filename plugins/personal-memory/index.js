@@ -1,20 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { dshTranscript, parseImport, searchSession, searchSessions, summary } from "./history.js";
+import { dshTranscript, imports, parseImport, searchSession, searchSessions, summary } from "./history.js";
 import { maxUploadBytes, parseFiles } from "./imports.js";
 
-import { approveRecap, collectChanges, emptyRecap, generateProposals, projectMatches, recapSchema, recapView, reviewSchema } from "./recap.js";
+import { approveRecap, collectChanges, emptyRecap, generateProposals, memoryEditSchema, memorySchema, projectMatches, recapSchema, recapView, reviewSchema } from "./recap.js";
 
 export const inject = ["storageDomain", "connection"];
 const route = "/api/dsh-personal-memory";
 const stateSchema = z.object({
   includeImports: z.boolean(),
+  memory: memorySchema.optional(),
   recaps: z.record(z.string(), recapSchema).optional(),
   saved: z.record(z.string(), z.object({ note: z.string() })).optional(),
   sessions: z.array(z.object({
-    id: z.string(), source: z.enum(["chatgpt", "claude", "claude-code"]),
+    id: z.string(), source: z.enum(imports),
     title: z.string(), project: z.string(), at: z.string(),
-    messages: z.array(z.object({ role: z.enum(["user", "assistant"]), text: z.string(), at: z.string() })),
+    messages: z.array(z.object({ role: z.enum(["user", "assistant"]), text: z.string(), at: z.string(), position: z.number().int().optional() })),
   })),
 });
 const pageSize = 30;
@@ -122,7 +123,7 @@ export async function apply(ctx) {
   ctx.inject(["tools"], sub => {
     const input = z.strictObject({
       query: z.string().describe("任务名、项目关键词或原话中的短语。空格分隔多个词。"),
-      source: z.enum(["dsh", "chatgpt", "claude", "claude-code"]).optional(),
+      source: z.enum(["dsh", ...imports]).optional(),
       project: z.string().optional().describe("可选，明确给出项目标签或工作区全名时才填。"),
     });
     const { $schema, ...parameters } = z.toJSONSchema(input);
@@ -146,10 +147,12 @@ export async function apply(ctx) {
   });
 
   function readRecap(data, project) {
+    if (project === null) return data.memory ?? emptyRecap();
     return Object.hasOwn(data.recaps ?? {}, project) ? data.recaps[project] : emptyRecap();
   }
 
   function saveRecap(data, project, recap) {
+    if (project === null) return domain.global.set({ ...data, memory: recap });
     return domain.global.set({ ...data, recaps: { ...data.recaps, [project]: recap } });
   }
 
@@ -158,8 +161,8 @@ export async function apply(ctx) {
     return selection?.provider && selection.model && ctx.get("llm") ? selection : null;
   }
 
-  async function generate(project, includeExternal, requestSignal) {
-    if (generating.has(project)) throw Error("这个项目正在生成回顾。");
+  async function generate(project, input, requestSignal) {
+    if (generating.has(project)) throw Error("提炼已在进行中。");
     generating.add(project);
     try {
       const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(110_000)]);
@@ -170,14 +173,15 @@ export async function apply(ctx) {
       if (recap.draft) throw Error("请先处理已有草稿。");
       const dsh = await catalog(signal);
       const paths = [...new Set(dsh.map(row => row.project).filter(Boolean))];
-      const external = includeExternal ? data.sessions : [];
-      const rows = [...dsh, ...external].filter(row => projectMatches(project, paths, row)).sort(byDate);
-      if (!rows.length) throw Error("该项目没有可用会话。检查项目标签，或勾选纳入导入会话。");
+      const external = input.includeExternal === true ? data.sessions : [];
+      const rows = [...dsh, ...external].filter(row => project !== null ? projectMatches(project, paths, row) :
+        (!input.sessionId || row.id === input.sessionId) && (!input.source || row.source === input.source)).sort(byDate);
+      if (!rows.length) throw Error("所选范围没有可用会话。可调整来源或纳入导入会话后重试。");
       const candidates = await titles(rows, signal);
       const { refs, remaining, unreadable } = await collectChanges(candidates, recap.seen,
         row => row.source === "dsh" ? readDsh(row) : row, signal);
       if (!refs.size) return { ...recapView(recap), noChanges: true, unreadable };
-      const proposals = await generateProposals(ctx.get("llm"), selection, recap.cards, refs, signal);
+      const proposals = await generateProposals(ctx.get("llm"), selection, recap.cards, refs, signal, project === null ? "memory" : "project");
       signal.throwIfAborted();
       return await write(async () => {
         const latest = domain.global.get();
@@ -197,24 +201,32 @@ export async function apply(ctx) {
   }
 
   async function recapRequest(input, signal) {
-    const project = typeof input.project === "string" ? input.project : "";
-    if (!project || project.length > 4096) throw Error("请选择项目。");
+    const personal = input.op.startsWith("memory-");
+    const project = personal ? null : typeof input.project === "string" ? input.project : "";
+    const op = input.op.slice(input.op.indexOf("-") + 1);
+    if (!personal && (!project || project.length > 4096)) throw Error("请选择项目。");
     const data = domain.global.get();
-    if (input.op === "recap-get") return { ...recapView(readRecap(data, project)), model: model()?.model ?? null };
-    if (input.op === "recap-generate") return generate(project, input.includeExternal === true, signal);
+    if (op === "get") return { ...recapView(readRecap(data, project)), model: model()?.model ?? null };
+    if (op === "generate") return generate(project, input, signal);
     return write(async () => {
       const latest = domain.global.get();
       const current = readRecap(latest, project);
       let next;
-      if (input.op === "recap-save") {
+      if (op === "save") {
         const review = reviewSchema.safeParse(input.review);
         if (!review.success) throw Error("每条回顾需要标题和正文，并须符合长度限制。");
-        next = approveRecap(current, review.data);
-      } else if (input.op === "recap-discard") {
+        next = approveRecap(current, review.data, undefined, personal ? 600 : 120);
+      } else if (op === "discard") {
         if (current.draft?.id !== input.id) throw Error("草稿已经变化，请重新打开项目回顾。");
         const { draft, ...saved } = current;
         next = saved;
-      } else if (input.op === "recap-remove") {
+      } else if (op === "edit" && personal) {
+        if (current.draft) throw Error("请先处理已有草稿。");
+        const edit = memoryEditSchema.safeParse(input.item);
+        if (!edit.success || !current.cards.some(card => card.id === edit.data.id)) throw Error("请检查记忆的标题和正文。");
+        next = { ...current, cards: current.cards.map(card => card.id === edit.data.id ? { ...card, ...edit.data } : card),
+          updatedAt: new Date().toISOString() };
+      } else if (op === "remove") {
         if (current.draft) throw Error("请先处理已有草稿。");
         next = { ...current, cards: current.cards.filter(card => card.id !== input.id),
           updatedAt: new Date().toISOString() };
@@ -242,7 +254,7 @@ export async function apply(ctx) {
         } else input = await request.json();
         op = input.op;
         let value;
-        if (typeof op === "string" && op.startsWith("recap-")) value = await recapRequest(input, request.signal);
+        if (typeof op === "string" && /^(?:memory|recap)-/.test(op)) value = await recapRequest(input, request.signal);
         else if (op === "list") {
           const data = domain.global.get();
           const rows = [...data.sessions.map(summary), ...await catalog(request.signal)].sort(byDate);
@@ -251,21 +263,21 @@ export async function apply(ctx) {
           const recapProjects = projects.filter(project => dshProjects.includes(project) || !dshProjects.some(path =>
             projectMatches(path, dshProjects, { project, source: "chatgpt" })));
           for (const project of Object.keys(data.recaps ?? {})) if (!recapProjects.includes(project)) recapProjects.push(project);
+          const processed = new Map();
+          for (const key of Object.keys(data.memory?.seen ?? {})) {
+            const id = key.slice(0, key.lastIndexOf(":"));
+            processed.set(id, (processed.get(id) ?? 0) + 1);
+          }
           const counts = {};
           for (const row of rows) counts[row.source] = (counts[row.source] ?? 0) + 1;
           const filtered = rows.filter(row => matches(row, input, data));
           const offset = pageOffset(input.offset);
-          const activityStart = new Date(Date.now() - 13 * 86_400_000).toISOString().slice(0, 10);
           value = {
-            rows: await titles(filtered.slice(offset, offset + pageSize), request.signal),
+            rows: (await titles(filtered.slice(offset, offset + pageSize), request.signal)).map(row =>
+              ({ ...row, processed: processed.get(row.id) ?? 0 })),
             total: filtered.length, counts, projects, recapProjects,
             defaultProject: rows.find(row => row.source === "dsh" && row.project)?.project ?? recapProjects[0],
             overall: rows.length, saved: rows.filter(row => Object.hasOwn(data.saved ?? {}, row.id)).map(row => row.id),
-            activity: rows.reduce((days, row) => {
-              const day = row.at.slice(0, 10);
-              if (day >= activityStart) days[day] = (days[day] ?? 0) + 1;
-              return days;
-            }, {}),
             includeImports: data.includeImports, dshAvailable: !!sessionQuery,
           };
         } else if (op === "open") {

@@ -1,4 +1,4 @@
-export const imports = ["chatgpt", "claude", "claude-code"];
+export const imports = ["chatgpt", "claude", "claude-code", "codex", "deepseek"];
 const MAX_TEXT = 120_000;
 
 function time(value, seconds = false) {
@@ -51,6 +51,40 @@ function chatgpt(row, project) {
   return makeSession("chatgpt", row.id ?? row.conversation_id, row.title, project, time(row.create_time, true), lineage.reverse());
 }
 
+function deepseek(row, project) {
+  if (!Array.isArray(row?.messages) || !row.messages.length) return null;
+  const byId = new Map();
+  let newest = -1;
+  for (const node of row.messages) {
+    if (!Number.isSafeInteger(node?.id) || node.id < 0 || byId.has(node.id))
+      throw Error("DeepSeek 会话的消息编号无效。");
+    byId.set(node.id, node);
+    newest = Math.max(newest, node.id);
+  }
+  const ordered = [];
+  const visited = new Set();
+  let id = byId.has(row.current_message_id) ? row.current_message_id : newest;
+  while (id != null) {
+    if (!byId.has(id) || visited.has(id)) throw Error("DeepSeek 会话的分支结构不完整。");
+    const node = byId.get(id);
+    ordered.push(node);
+    visited.add(id);
+    id = node.parent_id;
+  }
+  ordered.reverse();
+  const transcript = ordered.flatMap((node, i) => {
+    const user = node.role === "USER";
+    const fragments = Array.isArray(node.fragments) ? node.fragments : [];
+    if (user ? ordered[i + 1]?.status === "CONTENT_FILTER" :
+      node.role !== "ASSISTANT" || node.status !== "FINISHED" || fragments.some(fragment => fragment?.type === "TEMPLATE_RESPONSE")) return [];
+    const text = fragments.filter(fragment => fragment?.type === (user ? "REQUEST" : "RESPONSE"))
+      .map(fragment => fragment.content).filter(value => typeof value === "string");
+    const visible = message(user ? "user" : "assistant", text, time(node.inserted_at));
+    return visible ? [{ ...visible, position: node.id }] : [];
+  });
+  return makeSession("deepseek", row.id, row.title, project, time(row.inserted_at), transcript);
+}
+
 function claude(row, project) {
   if (!Array.isArray(row?.chat_messages)) return null;
   return makeSession("claude", row.uuid, row.name, project, time(row.created_at), row.chat_messages.map(m =>
@@ -85,6 +119,38 @@ function claudeCode(raw, project, allowEmpty) {
     makeSession("claude-code", id, "", row.project, "", row.messages)), skipped };
 }
 
+function codex(raw, project, allowEmpty) {
+  let metadata;
+  let skipped = 0;
+  const rows = [];
+  const ids = new Set();
+  for (const line of raw.split(/\r?\n/u)) {
+    if (!line.trim()) continue;
+    let event;
+    try { event = JSON.parse(line); }
+    catch (error) {
+      if (!allowEmpty) throw error;
+      skipped++;
+      continue;
+    }
+    const payload = event?.payload;
+    if (event?.type === "session_meta" && !metadata) metadata = payload;
+    if (event?.type !== "response_item" || payload?.type !== "message" ||
+        !["user", "assistant"].includes(payload.role) || payload.phase === "commentary") continue;
+    if (payload.id && ids.has(payload.id)) continue;
+    const content = Array.isArray(payload.content) ? payload.content.filter(block =>
+      ["input_text", "output_text", "text"].includes(block?.type) && typeof block.text === "string")
+      .map(block => block.text).filter(text => !/^\s*(?:<environment_context>|<permissions instructions>|<skills_instructions>|<user_instructions>|<turn_aborted>|<collaboration_mode>|# AGENTS\.md instructions)/u.test(text)) : [];
+    const parsed = message(payload.role, content, time(event.timestamp));
+    if (!parsed) continue;
+    if (payload.id) ids.add(payload.id);
+    rows.push(parsed);
+  }
+  const session = !metadata?.parent_thread_id && makeSession("codex", metadata?.id ?? metadata?.session_id,
+    metadata?.title, project || metadata?.cwd || "", time(metadata?.timestamp), rows);
+  return { sessions: session ? [session] : [], skipped: skipped + (session ? 0 : 1) };
+}
+
 export function parseImport(source, raw, project, { allowEmpty = false } = {}) {
   if (!imports.includes(source)) throw Error("请选择有效的数据源。");
   if (source === "claude-code") {
@@ -92,9 +158,14 @@ export function parseImport(source, raw, project, { allowEmpty = false } = {}) {
     if (!allowEmpty && !parsed.sessions.length) throw Error("没有识别到 Claude Code 会话。请选择会话 JSONL 文件。");
     return parsed;
   }
+  if (source === "codex") {
+    const parsed = codex(raw, project, allowEmpty);
+    if (!allowEmpty && !parsed.sessions.length) throw Error("没有识别到 Codex 会话。请选择 rollout JSONL。");
+    return parsed;
+  }
   const data = JSON.parse(raw.replace(/^\uFEFF/u, ""));
   const rows = Array.isArray(data) ? data : Array.isArray(data?.conversations) ? data.conversations : [data];
-  const parser = source === "chatgpt" ? chatgpt : claude;
+  const parser = { chatgpt, claude, deepseek }[source];
   const sessions = rows.flatMap(row => {
     try {
       const session = parser(row, project);

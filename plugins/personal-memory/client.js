@@ -6,14 +6,17 @@ window.__ModuleLoader__.load({
     const { useEffect, useRef, useState } = React;
     const sources = {
       dsh: { name: "DSH", color: "#5379d9" },
+      deepseek: { name: "DeepSeek 网页版", color: "#4973d0" },
       chatgpt: { name: "ChatGPT", color: "#168365" },
       claude: { name: "Claude", color: "#b75d3d" },
       "claude-code": { name: "Claude Code", color: "#835fc5" },
+      codex: { name: "Codex", color: "#475569" },
     };
     const projectName = path => path.split(/[\\/]/u).filter(Boolean).at(-1) || path;
     const day = value => value?.slice(0, 10) || "日期未知";
     const recent = days => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
     const externalId = row => row.id.slice(row.source.length + 1);
+    const evidenceSource = ref => ref.sessionId.slice(0, ref.sessionId.indexOf(":"));
 
     async function call(op, args = {}, signal) {
       const { files, ...input } = args;
@@ -80,13 +83,16 @@ window.__ModuleLoader__.load({
       const [problem, setProblem] = useState("");
       const [busy, setBusy] = useState(false);
       const [permission, setPermission] = useState(!!includeImports);
+      const local = source === "codex" || source === "claude-code";
       useEffect(() => { dialog.current.showModal(); }, []);
       useEffect(() => { setPermission(!!includeImports); }, [includeImports]);
 
       function choose(next) {
-        setFiles(next);
+        const eligible = local ? next.filter(file => source === "codex" ? /^rollout-.*\.jsonl$/i.test(file.name) :
+          /\.jsonl$/i.test(file.name) && !/(?:^|\/)(?:subagents|agent-[^/]*\.jsonl)(?:\/|$)/i.test(file.webkitRelativePath || file.name)) : next;
+        setFiles(eligible);
         setPreview(null);
-        setProblem("");
+        setProblem(next.length && !eligible.length ? "所选范围没有找到会话文件。" : "");
       }
 
       async function act(run) {
@@ -114,18 +120,22 @@ window.__ModuleLoader__.load({
         h("div", { className: "dpm-import-sources" }, Object.keys(sources).filter(id => id !== "dsh").map(id =>
           h("button", { key: id, type: "button", "aria-pressed": source === id, disabled: busy,
             onClick: () => { setSource(id); choose([]); } }, h(Source, { id }), h("small", null, counts[id] || 0, " 个会话")))),
-        h("p", null, source === "claude-code"
-          ? "选择本机 Claude Code 的会话 JSONL，可一次选择多个。文件通常在 ~/.claude/projects 下。"
-          : "直接选择官方导出 ZIP，或选择解压后的 conversations.json 和编号分卷。"),
+        h("p", null, local ? "选择会话文件或目录。默认目录为 " +
+          (source === "codex" ? "~/.codex/sessions" : "~/.claude/projects") + "。"
+          : source === "deepseek" ? "选择 DeepSeek 网页版导出的 deepseek_data ZIP，或 chat_sessions 里的会话 JSON。"
+            : "选择官方导出 ZIP，也可以直接选择会话 JSON。"),
         source === "chatgpt" && h("a", { href: "https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data",
           target: "_blank", rel: "noreferrer" }, "在 ChatGPT 中导出数据"),
         h("form", { onSubmit: event => { event.preventDefault(); if (files.length) upload(false); } },
           h("label", { className: "dpm-file", key: source, onDragOver: e => e.preventDefault(),
             onDrop: e => { e.preventDefault(); if (!busy) choose(Array.from(e.dataTransfer.files)); } },
             h("strong", null, files.length ? "已选 " + files.length + " 个文件" : "选择或拖入会话文件"),
-            h("input", { type: "file", accept: source === "claude-code" ? ".jsonl" : ".zip,.json", multiple: true,
+            h("input", { type: "file", accept: local ? ".jsonl" : ".zip,.json", multiple: true,
               "aria-label": "会话文件", disabled: busy, onChange: e => choose(Array.from(e.target.files)) }),
             h("small", null, files.length ? files.slice(0, 3).map(file => file.name).join("、") : "每批最多 48 MiB")),
+          local && h("label", { className: "dpm-directory" }, "或选择会话目录",
+            h("input", { key: source, type: "file", webkitdirectory: "", disabled: busy,
+              "aria-label": "选择会话目录", onChange: e => choose(Array.from(e.target.files)) })),
           h("div", { className: "dpm-row dpm-import-actions" },
             h("input", { "aria-label": "归入项目", placeholder: "项目标签（选填）", value: project, disabled: busy,
               onChange: e => { setProject(e.target.value); setPreview(null); } }),
@@ -160,27 +170,29 @@ window.__ModuleLoader__.load({
         h("summary", null, refs.length === 1 ? "查看出处" : "查看 " + refs.length + " 条出处"),
         refs.map(ref => h("div", { className: "dpm-citation", key: ref.sessionId + ":" + ref.position },
           h("button", { onClick: () => open(ref) }, ref.title, " · #", ref.position, " ↗"),
-          h("small", null, day(ref.at)), h("blockquote", null, ref.excerpt))));
+          h("small", { className: "dpm-row" },
+            sources[evidenceSource(ref)] && h(Source, { id: evidenceSource(ref) }), day(ref.at)),
+          h("blockquote", null, ref.excerpt))));
     }
 
-    function Draft({ draft, cards, open, busy, action }) {
+    function Draft({ draft, cards, open, busy, action, types = categories, personal = false }) {
       const [items, setItems] = useState(() => draft.proposals.map(row => ({ ...row, accepted: !row.replace })));
       const edit = (id, patch) => setItems(current => current.map(row => row.id === id ? { ...row, ...patch } : row));
       const chosen = items.filter(row => row.accepted);
       return h("section", { className: "dpm-draft", "aria-label": "回顾草稿" },
         h("div", { className: "dpm-recap-top dpm-row" },
-          h("div", null, h("h2", null, "核对回顾草稿"),
+          h("div", null, h("h2", null, personal ? "核对记忆草稿" : "核对回顾草稿"),
             h("small", null, draft.model, " · 检查了 ", draft.scanned, " 条消息",
               draft.remaining > 0 && " · 还有 " + draft.remaining + " 条可在下一批处理",
               draft.unreadable > 0 && " · " + draft.unreadable + " 个会话读取失败")),
           h("button", { disabled: busy, onClick: () => action("recap-discard", { id: draft.id }) }, "丢弃草稿")),
-        !items.length && h("p", null, "这批会话没有可补充的决定、进展或待跟进事项。"),
+        !items.length && h("p", null, personal ? "这批会话没有可长期保留的经验、规则或做法。" : "这批会话没有可补充的决定、进展或待跟进事项。"),
         items.map(row => {
           const previous = cards.find(card => card.id === row.replace);
           return h("article", { className: "dpm-draft-item", key: row.id },
             h("label", { className: "dpm-row dpm-draft-check" },
               h("input", { type: "checkbox", checked: row.accepted, disabled: busy, onChange: e => edit(row.id, { accepted: e.target.checked }) }),
-              h("strong", null, (previous ? "更新 · " : "") + categories[row.category].label)),
+              h("strong", null, (previous ? "更新 · " : "") + types[row.category].label)),
             previous && h("div", { className: "dpm-previous" },
               h("strong", null, "现有记录 · ", previous.title), h("p", null, previous.detail),
               h(Evidence, { refs: previous.evidence, open })),
@@ -195,7 +207,7 @@ window.__ModuleLoader__.load({
           h("button", { className: "dpm-primary", disabled: busy || chosen.some(row => !row.title.trim() || !row.detail.trim()),
             onClick: () => action("recap-save", { review: { id: draft.id,
               items: chosen.map(({ id, title, detail }) => ({ id, title, detail })) } }) },
-            chosen.length ? "保存 " + chosen.length + " 条回顾" : "标记这批已处理")));
+            chosen.length ? "保存 " + chosen.length + (personal ? " 条记忆" : " 条回顾") : "标记这批已处理")));
     }
 
     function Recap({ project, projects, chooseProject, open }) {
@@ -264,14 +276,172 @@ window.__ModuleLoader__.load({
         })));
     }
 
+    const memoryTypes = {
+      experience: { label: "经验", description: "实际用过、以后能借鉴的做法" },
+      rule: { label: "规则", description: "长期沿用的偏好和约束" },
+      reusable: { label: "可复用", description: "流程、清单、命令和提示词" },
+    };
+
+    function memoryMarkdown(cards) {
+      const text = ["# 个人记忆"];
+      for (const [id, type] of Object.entries(memoryTypes)) {
+        const lines = cards.filter(card => card.category === id).flatMap(card =>
+          ["### " + card.title, card.detail, "出处：" + card.evidence.map(ref => (sources[evidenceSource(ref)]?.name || "") + " " + ref.title + " #" + ref.position).join("；")]);
+        if (lines.length) text.push("## " + type.label, ...lines);
+      }
+      return text.join("\n\n") + "\n";
+    }
+
+    function Memory({ version, counts, target, clearTarget, open, changed }) {
+      const pending = useRequest("memory-get", { version });
+      const [current, setCurrent] = useState(null);
+      const [mode, setMode] = useState("library");
+      const [category, setCategory] = useState("");
+      const [visible, setVisible] = useState(12);
+      const [query, setQuery] = useState("");
+      const [editing, setEditing] = useState(null);
+      const [scope, setScope] = useState("");
+      const [includeExternal, setIncludeExternal] = useState(false);
+      const [running, setRunning] = useState("");
+      const [status, setStatus] = useState("");
+      const [problem, setProblem] = useState("");
+      const request = useRef(null);
+      useEffect(() => () => request.current?.abort(), []);
+      const memory = current ?? pending.value;
+      const cards = memory?.cards ?? [];
+      const shown = cards.filter(card => (!category || card.category === category) &&
+        (card.title + " " + card.detail).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+      const view = target && mode === "library" ? memory?.draft ? "review" : "prepare" : mode;
+      const origin = target?.source ?? scope;
+      const external = origin ? origin !== "dsh" : Object.keys(counts).some(key => key !== "dsh" && counts[key] > 0);
+      const modelName = memory?.model;
+      const modelsNotice = modelName ? "会话摘录将交给 DSH 默认模型 " + modelName + "。" : "请先在 DSH 设置中选择默认模型。";
+
+      async function act(op, input) {
+        const controller = new AbortController();
+        request.current = controller; setRunning(op); setProblem(""); setStatus("");
+        try {
+          const result = await call(op.replace("recap-", "memory-"), input, controller.signal);
+          setCurrent({ model: modelName, ...result });
+          if (op === "memory-generate" && result.draft) {
+            clearTarget(); setMode("review"); setIncludeExternal(false);
+          } else if (result.noChanges) {
+            setStatus(result.unreadable ? "没有新消息，另有 " + result.unreadable + " 个会话读取失败。" : "所选范围没有新的消息。");
+          } else if (op === "recap-save" || op === "recap-discard") {
+            setMode("library"); clearTarget();
+            if (op === "recap-save") setStatus("这批整理已完成。");
+          }
+          if (op === "memory-edit") setEditing(null);
+          if (op !== "memory-generate" || result.draft) changed();
+        } catch (error) {
+          if (!controller.signal.aborted) setProblem(error.message);
+        } finally {
+          if (request.current === controller) { request.current = null; setRunning(""); }
+        }
+      }
+
+      function closePrepare() {
+        clearTarget(); setMode("library"); setIncludeExternal(false); setProblem(""); setStatus("");
+      }
+
+      function exportCards() {
+        const url = URL.createObjectURL(new Blob([memoryMarkdown(cards)], { type: "text/markdown;charset=utf-8" }));
+        const link = document.createElement("a");
+        link.href = url; link.download = "personal-memory.md";
+        document.body.append(link); link.click(); link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+
+      return h("section", { className: "dpm-memory" },
+        h("div", { className: "dpm-memory-head dpm-row" },
+          h("h2", null, view === "review" ? "审核提炼结果" : view === "prepare" ? "提炼会话" : "已沉淀的记忆"),
+          h("div", { className: "dpm-row" },
+            view === "library" && cards.length > 0 && h("details", { className: "dpm-more" },
+              h("summary", { "aria-label": "记忆库操作" }, "更多"),
+              h("div", null, h("button", { onClick: event => {
+                event.currentTarget.closest("details").open = false; exportCards();
+              } }, "导出 Markdown"))),
+            view === "library" && h("button", { className: "dpm-primary", disabled: !memory,
+              onClick: () => setMode(memory?.draft ? "review" : "prepare") },
+              memory?.draft ? "审核草稿" : "提炼会话"),
+            view !== "library" && h("button", { onClick: closePrepare, disabled: !!running }, "返回记忆"))),
+        (problem || pending.error) && h("p", { className: "dpm-error", role: "alert" }, problem || pending.error),
+        status && h("p", { className: "dpm-status", role: "status" }, status),
+        view === "prepare" && h("form", { className: "dpm-prepare", onSubmit: event => {
+          event.preventDefault();
+          act("memory-generate", { source: origin, sessionId: target?.id, includeExternal });
+        } },
+          h("label", null, "会话范围", target ? h("strong", null, target.title) : h("select", {
+            value: scope, disabled: !!running, onChange: e => { setScope(e.target.value); setIncludeExternal(false); },
+          }, h("option", { value: "" }, "所有来源"),
+          h("option", { value: "dsh" }, "DSH（" + (counts.dsh ?? 0) + "）"),
+          Object.entries(sources).filter(([key]) => key !== "dsh" && counts[key]).map(([key, source]) =>
+            h("option", { key, value: key }, source.name + "（" + counts[key] + "）")))),
+          h("p", null, modelsNotice),
+          external && h("label", { className: "dpm-row" }, h("input", { type: "checkbox", checked: includeExternal,
+            disabled: !!running, onChange: event => setIncludeExternal(event.target.checked) }),
+            "允许将所选导入会话的摘录发送给本次使用的模型"),
+          h("div", { className: "dpm-row" },
+            h("button", { className: "dpm-primary", disabled: !!running || !modelName || (external && !includeExternal) },
+              running ? "正在提炼…" : "生成草稿"),
+            running && h("button", { type: "button", onClick: () => request.current?.abort() }, "取消"))),
+        view === "review" && memory?.draft && h(Draft, { key: memory.draft.id, draft: memory.draft, cards, open,
+          busy: !!running, action: act, types: memoryTypes, personal: true }),
+        view === "library" && h("div", { className: "dpm-memory-grid" },
+          h("nav", { className: "dpm-memory-types", "aria-label": "记忆分类" },
+            h("button", { "aria-pressed": !category, onClick: () => { setCategory(""); setVisible(12); } }, "全部", h("small", null, cards.length)),
+            ...Object.entries(memoryTypes).map(([key, type]) => h("button", {
+              key, "aria-pressed": category === key, title: type.description, onClick: () => { setCategory(key); setVisible(12); },
+            }, type.label, h("small", null, cards.filter(card => card.category === key).length)))),
+          h("div", { className: "dpm-memory-list" },
+            cards.length > 0 && h("input", { className: "dpm-memory-search", type: "search", value: query,
+              "aria-label": "搜索已保存记忆", placeholder: "搜索标题或正文", onChange: e => { setQuery(e.target.value); setVisible(12); } }),
+            shown.slice(0, visible).map(card => h("article", { key: card.id, className: "dpm-memory-card" },
+              editing?.id === card.id ? h("form", { className: "dpm-memory-edit", onSubmit: event => {
+                event.preventDefault(); act("memory-edit", { item: editing });
+              } },
+                h("select", { value: editing.category, "aria-label": "记忆类别", onChange: e => setEditing({ ...editing, category: e.target.value }) },
+                  Object.entries(memoryTypes).map(([key, type]) => h("option", { key, value: key }, type.label))),
+                h("input", { value: editing.title, "aria-label": "记忆标题", required: true, maxLength: 120,
+                  onChange: e => setEditing({ ...editing, title: e.target.value }) }),
+                h("textarea", { value: editing.detail, "aria-label": "记忆正文", required: true, rows: 4, maxLength: 600,
+                  onChange: e => setEditing({ ...editing, detail: e.target.value }) }),
+                h("div", { className: "dpm-row" }, h("button", { className: "dpm-primary", disabled: !!running }, "保存"),
+                  h("button", { type: "button", onClick: () => setEditing(null) }, "取消"))) :
+              h(React.Fragment, null,
+                h("div", { className: "dpm-row dpm-memory-card-head" },
+                  h("span", { className: "dpm-memory-kind", "data-kind": card.category }, memoryTypes[card.category].label),
+                  card.at && h("time", { className: "dpm-card-date", dateTime: card.at }, day(card.at))),
+                h("h3", null, card.title), h("p", null, card.detail),
+                h("div", { className: "dpm-memory-card-actions dpm-row" },
+                  h(Evidence, { refs: card.evidence, open }),
+                  h("button", { onClick: async () => {
+                    try { await navigator.clipboard.writeText(card.title + "\n\n" + card.detail); setStatus("已复制记忆。"); }
+                    catch { setProblem("无法访问剪贴板。"); }
+                  } }, "复制"),
+                  !memory.draft && h("details", { className: "dpm-more" },
+                    h("summary", { "aria-label": "记忆操作" }, "更多"),
+                    h("div", { className: "dpm-row" },
+                      h("button", { onClick: () => setEditing({ id: card.id, category: card.category,
+                        title: card.title, detail: card.detail }) }, "编辑"),
+                      h("button", { disabled: !!running, onClick: () => {
+                        if (window.confirm("移除这条个人记忆？")) act("memory-remove", { id: card.id });
+                      } }, "移除"))))))),
+            shown.length > visible && h("button", { className: "dpm-more-cards", onClick: () => setVisible(n => n + 12) },
+              "显示更多（" + (shown.length - visible) + "）"),
+            !shown.length && h("div", { className: "dpm-memory-empty" }, h("h3", null, pending.loading && !memory
+              ? "正在读取记忆…" : cards.length ? "没有符合条件的记忆" : "还没有已确认的记忆"),
+              !cards.length && !pending.loading && h("p", null, "提炼已结束的会话，挑出以后还用得上的经验、规则和做法。")))));
+    }
+
     function Panel({ openDsh }) {
-      const [view, setView] = useState("recap");
+      const [view, setView] = useState("memory");
+      const [memoryTarget, setMemoryTarget] = useState(null);
       const [recapProject, setRecapProject] = useState("");
       const [assignProject, setAssignProject] = useState(null);
       const [source, setSource] = useState("");
       const [project, setProject] = useState("");
       const [since, setSince] = useState("");
-      const [onDay, setOnDay] = useState("");
       const [saved, setSaved] = useState(false);
       const [query, setQuery] = useState("");
       const [submitted, setSubmitted] = useState("");
@@ -286,15 +456,15 @@ window.__ModuleLoader__.load({
       const reader = useRef(null);
       const hit = useRef(null);
       const list = useRef(null);
-      const filters = { source, project, since, day: onDay, saved, offset, version };
-      const baseView = !source && !project && !since && !onDay && !saved && !offset;
+      const filters = { source, project, since, saved, offset, version };
+      const baseView = !source && !project && !since && !saved && !offset;
       const listing = useRequest("list", view === "library" && !submitted && !baseView && filters);
       const library = useRequest("list", { version });
       const searching = useRequest("search", view === "library" && submitted && { ...filters, query: submitted });
       const active = submitted ? searching : baseView ? library : listing;
       const overview = library.value;
       const rows = active.value?.groups ?? active.value?.rows ?? [];
-      const selected = selection ?? (rows[0] && { id: rows[0].id, position: rows[0].hits?.[0]?.position });
+      const selected = selection;
       const reading = useRequest("open", view === "library" && selected && { ...selected, version });
       const detail = reading.value;
       const refresh = () => setVersion(n => n + 1);
@@ -305,13 +475,13 @@ window.__ModuleLoader__.load({
           hit.current?.scrollIntoView({ block: "nearest" });
         }
       }, [detail]);
-      useEffect(() => { if (list.current) list.current.scrollTop = 0; }, [source, project, since, onDay, saved, submitted, offset]);
+      useEffect(() => { if (list.current) list.current.scrollTop = 0; }, [source, project, since, saved, submitted, offset]);
 
       useEffect(() => { setAssignProject(null); }, [detail?.id]);
       function resetSelection() { setOffset(0); setSelection(null); setNote(null); }
       function openEvidence(ref) {
         setView("library"); setSubmitted(""); setQuery(""); setSource(""); setProject("");
-        setSince(""); setOnDay(""); setSaved(false); setOffset(0); setNote(null);
+        setSince(""); setSaved(false); setOffset(0); setNote(null);
         setSelection({ id: ref.sessionId, position: ref.position });
       }
       function filter(set, value) { set(value); resetSelection(); }
@@ -329,11 +499,10 @@ window.__ModuleLoader__.load({
       const count = active.value?.total;
       const savedIds = overview?.saved ?? [];
       const moment = value => since === value ? "" : value;
-      const activity = Array.from({ length: 14 }, (_, i) => recent(13 - i));
-      const activityMax = Math.max(1, ...Object.values(overview?.activity ?? {}));
       const sourceLink = detail && /^[a-z0-9-]{1,100}$/i.test(externalId(detail)) &&
         (detail.source === "chatgpt" ? "https://chatgpt.com/c/" + externalId(detail) :
-          detail.source === "claude" ? "https://claude.ai/chat/" + externalId(detail) : null);
+          detail.source === "claude" ? "https://claude.ai/chat/" + externalId(detail) :
+            detail.source === "deepseek" ? "https://chat.deepseek.com/a/chat/s/" + externalId(detail) : null);
 
       return h("section", { className: "dpm" },
         h("style", null, css),
@@ -342,11 +511,18 @@ window.__ModuleLoader__.load({
           h("div", { className: "dpm-row" },
             h("button", { className: "dpm-icon", "aria-label": "刷新会话库", title: "刷新会话库", onClick: refresh }, "↻"),
             h("button", { onClick: () => setImportSource("chatgpt") }, "会话来源"),
-            view === "library" && h("button", { className: "dpm-primary", onClick: () => setImportSource(source && source !== "dsh" ? source : "chatgpt") }, "导入会话"))),
+            h("details", { className: "dpm-more" }, h("summary", { "aria-label": "更多选项" }, "更多"),
+              h("div", null, h("button", { "aria-pressed": view === "recap", onClick: event => {
+                event.currentTarget.closest("details").open = false;
+                setView(view === "recap" ? "memory" : "recap");
+              } }, "项目回顾"))))),
         h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },
-          h("button", { "aria-pressed": view === "recap", onClick: () => setView("recap") }, "项目回顾"),
-          h("button", { "aria-pressed": view === "library", onClick: () => setView("library") }, "会话库",
+          h("button", { "aria-pressed": view === "memory", onClick: () => setView("memory") }, "记忆库"),
+          h("button", { "aria-pressed": view === "library", onClick: () => setView("library") }, "会话收件箱",
             overview && h("small", null, overview.overall))),
+        h("div", { hidden: view !== "memory" },
+          h(Memory, { version, counts: overview?.counts ?? {}, target: memoryTarget,
+            clearTarget: () => setMemoryTarget(null), open: openEvidence, changed: refresh })),
         h("div", { className: "dpm-recap-view", hidden: view !== "recap" },
           overview && h(Recap, { project: recapProject || overview.defaultProject || "",
             projects: overview.recapProjects ?? [], chooseProject: setRecapProject, open: openEvidence }),
@@ -360,35 +536,22 @@ window.__ModuleLoader__.load({
               setQuery(e.target.value); if (!e.target.value) filter(setSubmitted, "");
             } }),
           h("button", { className: "dpm-primary", disabled: !query.trim() }, active.loading && submitted ? "检索中…" : "搜索")),
-        overview && Object.keys(overview.activity ?? {}).length > 0 && h("div", { className: "dpm-activity dpm-row" },
-          h("div", null, h("strong", null, "近 14 天"), h("small", null, onDay ? onDay + " 的会话" : "按会话创建日期")),
-          h("div", { className: "dpm-bars", role: "group", "aria-label": "按日期查看会话" }, activity.map(date => {
-            const n = overview.activity[date] ?? 0;
-            const label = date + " · " + n + " 个会话";
-            return h("button", { key: date, title: label, "aria-label": label, "aria-pressed": onDay === date,
-              onClick: () => { setSince(""); filter(setOnDay, onDay === date ? "" : date); } },
-              h("span", { style: { height: (n ? 20 + n / activityMax * 80 : 12) + "%" }, "data-active": n > 0 }));
-          }))),
         h("div", { className: "dpm-controls" },
-          h("nav", { className: "dpm-row dpm-tabs", "aria-label": "会话来源筛选" },
-            h("button", { "aria-pressed": !source && !saved, onClick: () => { filter(setSource, ""); setSaved(false); } },
-              "全部", h("small", null, overview?.overall ?? "")),
-            ...Object.keys(sources).map(id => h("button", { key: id, "aria-pressed": source === id && !saved,
-              onClick: () => { filter(setSource, id); setSaved(false); } },
-              h(Source, { id }), h("small", null, overview?.counts[id] ?? 0))),
-            h("button", { "aria-pressed": saved, onClick: () => { filter(setSaved, !saved); setSource(""); } },
-              "★ 收藏", h("small", null, savedIds.length))),
           h("div", { className: "dpm-row dpm-filters" },
+            h("select", { value: source, "aria-label": "会话来源筛选", onChange: e => filter(setSource, e.target.value) },
+              h("option", { value: "" }, "全部来源"),
+              ...Object.entries(sources).map(([key, item]) => h("option", { key, value: key }, item.name))),
+            h("button", { "aria-pressed": saved, onClick: () => filter(setSaved, !saved) }, "收藏"),
             h("select", { value: project, "aria-label": "项目或工作区", onChange: e => filter(setProject, e.target.value) },
               h("option", { value: "" }, "全部项目"),
               (overview?.projects ?? []).map(path => h("option", { key: path, value: path, title: path }, projectName(path)))),
-            h("button", { "aria-pressed": !!since && since === recent(6), onClick: () => { setOnDay(""); filter(setSince, moment(recent(6))); } }, "近 7 天"),
-            h("button", { "aria-pressed": !!since && since === recent(29), onClick: () => { setOnDay(""); filter(setSince, moment(recent(29))); } }, "近 30 天"),
-            (since || project || onDay) && h("button", { onClick: () => { setSince(""); setOnDay(""); filter(setProject, ""); } }, "清除筛选"))),
+            h("button", { "aria-pressed": !!since && since === recent(6), onClick: () => filter(setSince, moment(recent(6))) }, "近 7 天"),
+            h("button", { "aria-pressed": !!since && since === recent(29), onClick: () => filter(setSince, moment(recent(29))) }, "近 30 天"),
+            (since || project) && h("button", { onClick: () => { setSince(""); filter(setProject, ""); } }, "清除筛选"))),
         (error || active.error || library.error) && h("p", { className: "dpm-error", role: "alert" }, error || active.error || library.error),
         status && h("p", { className: "dpm-status", role: "status" }, status),
         overview && !overview.dshAvailable && h("p", { className: "dpm-error" }, "当前配置未提供 DSH 会话查询服务。"),
-        h("div", { className: "dpm-grid" },
+        h("div", { className: "dpm-grid", "data-reading": !!selected },
           h("section", { className: "dpm-column", "aria-label": "会话列表" },
             h("div", { className: "dpm-column-head" },
               h("h2", null, submitted ? "搜索结果" : saved ? "收藏的会话" : currentSource || "最近会话"),
@@ -402,7 +565,8 @@ window.__ModuleLoader__.load({
                   "aria-pressed": selected?.id === row.id },
                   h("strong", null, h(Highlight, { text: row.title, query: submitted }), savedIds.includes(row.id) && h("span", { className: "dpm-star", title: "已收藏" }, " ★")),
                   h("span", { className: "dpm-row dpm-meta" }, h(Source, { id: row.source }),
-                    h("time", null, day(row.at)), row.project && h("span", { title: row.project }, projectName(row.project)))),
+                    h("time", null, day(row.at)), row.project && h("span", { title: row.project }, projectName(row.project)),
+                    !!row.processed && h("span", { className: "dpm-processed" }, "已处理 " + row.processed + " 条"))),
                 submitted && h("div", { className: "dpm-hits" }, row.hits.map(match =>
                   h("button", { key: match.position, onClick: () => select(row, match.position),
                     "aria-pressed": selected?.id === row.id && selected?.position === match.position },
@@ -415,13 +579,15 @@ window.__ModuleLoader__.load({
                     source && source !== "dsh" ? "导入导出包后，正文会出现在搜索中。" : "调整筛选条件，或导入其他来源的会话。"),
                 !submitted && !saved && source !== "dsh" && h("button", { onClick: () => setImportSource(source || "chatgpt") }, "导入会话"))),
             h(Pager, { offset, total: count ?? 0, move: next => { setSelection(null); setNote(null); setOffset(next); } })),
-          h("section", { className: "dpm-column dpm-reader", "aria-label": "会话详情" },
+          selected && h("section", { className: "dpm-column dpm-reader", "aria-label": "会话详情" },
             detail ? h(React.Fragment, null,
               h("div", { className: "dpm-column-head dpm-detail-head" },
                 h("h2", null, detail.title),
                 h("div", { className: "dpm-row dpm-meta" }, h(Source, { id: detail.source }), h("time", null, day(detail.at)),
                   detail.project && h("span", { title: detail.project }, projectName(detail.project)), h("span", null, detail.messages, " 条消息")),
                 h("div", { className: "dpm-row dpm-detail-actions" },
+                  h("button", { onClick: () => { setMemoryTarget(detail); setView("memory"); } }, "提炼此会话"),
+                  h("button", { onClick: () => setSelection(null) }, "收起原文"),
                   detail.source === "dsh" && h("button", { className: "dpm-primary", onClick: () => action(() => openDsh(externalId(detail))) }, "打开原会话 ↗"),
                   sourceLink && h("a", { className: "dpm-button", href: sourceLink, target: "_blank", rel: "noreferrer" }, "打开原会话 ↗"),
                   h("button", { disabled: busy, "aria-pressed": !!detail.saved,
@@ -472,7 +638,7 @@ window.__ModuleLoader__.load({
           includeImports: overview?.includeImports, close: () => setImportSource(""), changed: refresh,
           imported: (id, info) => {
             setImportSource(""); setStatus(importSummary(info));
-            setSaved(false); setProject(""); setSince(""); setOnDay(""); setQuery(""); setSubmitted(""); filter(setSource, id); refresh();
+            setView("library"); setSaved(false); setProject(""); setSince(""); setQuery(""); setSubmitted(""); filter(setSource, id); refresh();
           } }));
     }
 
@@ -535,10 +701,15 @@ window.__ModuleLoader__.load({
       .dpm-evidence {font-size:12px}
       .dpm-evidence summary {cursor:pointer;color:var(--pm-muted);padding-block:3px}
       .dpm-citation {padding:7px 0}
-      .dpm-citation small {display:block;margin:4px 0}
+      .dpm-citation small {display:flex;margin:4px 0}
       .dpm-citation blockquote {margin:4px 0;padding-left:8px;border-left:2px solid var(--pm-line);
         color:var(--pm-muted);white-space:pre-wrap;overflow-wrap:anywhere;max-height:124px;overflow:auto}
       .dpm .dpm-remove-card {padding:3px 0;background:none;border:0;color:var(--pm-muted);font-size:11px}
+      .dpm-more {position:relative}
+      .dpm-more summary {cursor:pointer;padding:7px 9px;color:var(--pm-muted)}
+      .dpm-more > div {position:absolute;right:0;top:100%;z-index:3;white-space:nowrap;padding:4px;
+        background:var(--pm-paper);border:1px solid var(--pm-line);border-radius:8px}
+      .dpm-more button {border-color:transparent}
       .dpm-header,.dpm-dialog-head {justify-content:space-between;gap:12px}
       .dpm button,.dpm input,.dpm select,.dpm textarea,.dpm-button {
         font:inherit;color:inherit;background:var(--pm-paper);border:1px solid var(--pm-line);border-radius:9px;padding:7px 11px;min-width:0;
@@ -554,20 +725,43 @@ window.__ModuleLoader__.load({
       .dpm-search {padding:7px;border:1px solid var(--pm-line);border-radius:13px;background:var(--pm-paper)}
       .dpm-search input {flex:1;min-height:36px;border-color:transparent;background:transparent}
       .dpm-search button {min-width:70px;min-height:36px}
-      .dpm-activity {padding:9px 12px;border:1px solid var(--pm-line);border-radius:12px;background:var(--pm-paper);gap:14px}
-      .dpm-activity strong,.dpm-activity small {display:block;font-size:12px}
-      .dpm-activity small {margin-top:2px}
-      .dpm-bars {display:grid;grid-template-columns:repeat(14,minmax(0,1fr));flex:1;min-width:160px;max-width:600px;gap:3px}
-      .dpm-bars button {height:32px;display:grid;align-items:end;justify-items:center;padding:2px;border-color:transparent;border-radius:5px}
-      .dpm-bars span {width:100%;max-width:15px;background:var(--pm-line);border-radius:3px}
-      .dpm-bars span[data-active=true] {background:var(--pm-accent)}
+      .dpm-memory {max-width:1050px;margin:0 auto;display:grid;gap:13px}
+      .dpm-memory-head {justify-content:space-between}
+      .dpm-memory-grid {display:grid;grid-template-columns:145px minmax(0,1fr);gap:14px;align-items:start}
+      .dpm-memory-types {display:grid;gap:4px;padding:5px;border:1px solid var(--pm-line);border-radius:9px}
+      .dpm-memory-types button {display:flex;justify-content:space-between;align-items:center;border-color:transparent;text-align:left}
+      .dpm-memory-list {display:grid;gap:8px;min-width:0}
+      .dpm-memory-search {width:100%}
+      .dpm-memory-card,.dpm-memory-empty,.dpm-prepare {border:1px solid var(--pm-line);border-radius:10px;
+        background:var(--pm-paper);padding:14px}
+      .dpm-memory-empty {padding:22px}
+      .dpm-memory-card h3,.dpm-memory-empty h3 {font-size:15px;margin:0 0 5px}
+      .dpm-memory-card p,.dpm-memory-empty p {margin:0 0 8px;white-space:pre-wrap;overflow-wrap:anywhere}
+      .dpm-memory-empty p {color:var(--pm-muted);margin:0}
+      .dpm-memory-card-head {justify-content:space-between;margin-bottom:6px}
+      .dpm-memory-kind {font-size:11px;font-weight:600;border-radius:5px;padding:1px 6px;background:var(--pm-wash)}
+      .dpm-memory-kind[data-kind=experience] {background:color-mix(in srgb,#5379d9 12%,var(--pm-paper))}
+      .dpm-memory-kind[data-kind=rule] {background:color-mix(in srgb,#ba7a3a 14%,var(--pm-paper))}
+      .dpm-memory-kind[data-kind=reusable] {background:color-mix(in srgb,#418c70 13%,var(--pm-paper))}
+      .dpm-memory-card-actions {align-items:flex-start}
+      .dpm-memory-card-actions > button {font-size:12px;padding:3px 6px}
+      .dpm-memory-card-actions > .dpm-evidence[open] {flex-basis:100%}
+      .dpm-memory-card-actions .dpm-more summary {padding:3px 4px;font-size:12px}
+      .dpm-more-cards {justify-self:start}
+      .dpm-memory-edit {display:grid;gap:8px}
+      .dpm-memory-edit textarea {resize:vertical}
+      .dpm-prepare {display:grid;gap:10px;max-width:680px}
+      .dpm-prepare > label:first-child {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+      .dpm-prepare p {margin:0;color:var(--pm-muted)}
+      .dpm-processed {color:var(--pm-accent)}
+      .dpm-directory {display:grid;gap:5px;margin:0 0 12px}
       .dpm-controls {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-      .dpm-tabs button,.dpm-filters button {display:flex;align-items:center;gap:6px;font-size:12px}
-      .dpm-tabs button small {font-variant-numeric:tabular-nums}
+      .dpm-filters button {display:flex;align-items:center;gap:6px;font-size:12px}
       .dpm-filters select {font-size:12px;max-width:190px}
       .dpm-source {display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
       .dpm-dot {width:7px;height:7px;border-radius:50%;display:inline-block;flex:none}
       .dpm-grid {display:grid;grid-template-columns:minmax(240px, 1fr) minmax(0, 1.75fr);flex:1;min-height:360px;gap:12px}
+      .dpm-grid[data-reading=false] {grid-template-columns:minmax(0,1fr)}
       .dpm-column {min-height:0;min-width:0;border:1px solid var(--pm-line);border-radius:13px;background:var(--pm-paper);
         display:flex;flex-direction:column;overflow:hidden}
       .dpm-column-head {padding:14px 15px;border-bottom:1px solid var(--pm-line);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -613,7 +807,7 @@ window.__ModuleLoader__.load({
       .dpm-dialog::backdrop {background:#13182c65}
       .dpm-dialog p,.dpm-dialog a {font-size:13px}
       .dpm-dialog a {color:var(--pm-accent)}
-      .dpm-import-sources {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin:14px 0}
+      .dpm-import-sources {display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:7px;margin:14px 0}
       .dpm-import-sources button {display:grid;justify-items:start;gap:5px;font-size:13px}
       .dpm-file {border:1px dashed var(--pm-line);background:var(--pm-wash);padding:15px;margin:12px 0;
         display:grid;gap:8px;border-radius:10px;cursor:pointer}
@@ -624,6 +818,9 @@ window.__ModuleLoader__.load({
       .dpm-privacy {border-top:1px solid var(--pm-line);margin-top:15px;padding-top:12px;display:flex;align-items:flex-start;gap:8px;font-size:13px}
       .dpm-privacy small {display:block;margin-top:4px}
       @media(max-width:800px) {
+        .dpm-memory-grid {grid-template-columns:1fr}
+        .dpm-memory-types {display:flex;flex-wrap:wrap}
+        .dpm-memory-types button {gap:6px}
         .dpm-recap-columns {grid-template-columns:1fr}
         .dpm-recap-section {min-height:auto}
         .dpm-grid {grid-template-columns:1fr;flex:none;min-height:0}
