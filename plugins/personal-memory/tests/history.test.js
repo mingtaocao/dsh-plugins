@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { dshTranscript, parseImport, searchSessions } from "../history.js";
+import { dshTranscript, parseImport, searchSession, searchSessions } from "../history.js";
 
 test("ChatGPT import follows the selected branch and keeps visible text", () => {
   const msg = (text, role) => ({ author: { role }, content: { content_type: "text", parts: [text] } });
@@ -37,7 +37,10 @@ test("Claude export and DSH retain roles and message locations", () => {
   const raw = dshTranscript({ events: [
     { type: "user/message", seq: 7, time: 1760000000000, data: { content: [{ type: "text", text: "亮绿" }] } },
     { type: "tool/result", seq: 8, data: { message: { content: [{ type: "text", text: "omit this" }] } } },
+    { type: "user/message", seq: 9, data: { content: "skip runtime context", source: { kind: "runtime-context" } } },
+    { type: "user/message", seq: 10, data: { content: "keep real user", source: { kind: "user" } } },
   ] });
+  assert.deepEqual(raw.map(message => message.position), [7, 10]);
   const [hit] = searchSessions([{ ...sessions[0], id: "dsh:example", messages: raw }], "亮绿");
   assert.equal(hit.position, 7);
   assert.equal(hit.role, "user");
@@ -48,4 +51,25 @@ test("broken ChatGPT branches fail and wildly broad searches stay capped", () =>
   const rows = [{ id: "dsh:one", title: "todo", project: "", at: "", messages:
     Array.from({ length: 100 }, () => ({ role: "user", text: "test" })) }];
   assert.equal(searchSessions(rows, "test", 15).length, 15);
+});
+
+test("grouped search ranks message matches above metadata and keeps separate positions", () => {
+  const row = { id: "dsh:demo", source: "dsh", title: "Mint palette", project: "", at: "", messages: [
+    { position: 4, role: "user", text: "First draft" },
+    { position: 16, role: "assistant", text: "Mint background" },
+    { position: 22, role: "user", text: "Mint accepted" },
+  ] };
+  assert.deepEqual(searchSession(row, "Mint").hits.map(hit => hit.position), [22, 16]);
+  assert.equal(searchSession(row, "palette").hits.length, 1);
+  assert.equal(searchSession(row, "unknown"), null);
+});
+
+test("batch import can keep valid conversations alongside malformed ones", () => {
+  const source = JSON.stringify({ conversations: [
+    { uuid: "broken", chat_messages: [{ sender: "human", text: "a".repeat(120001) }] },
+    { uuid: "good", chat_messages: [{ sender: "human", text: "Keep this" }] },
+  ] });
+  const result = parseImport("claude", source, "", { allowEmpty: true });
+  assert.equal(result.sessions[0].id, "claude:good");
+  assert.equal(result.skipped, 1);
 });

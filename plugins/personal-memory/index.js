@@ -1,10 +1,12 @@
 import { z } from "zod";
-import { dshTranscript, parseImport, searchSessions, summary } from "./history.js";
+import { dshTranscript, parseImport, searchSession, searchSessions, summary } from "./history.js";
+import { maxUploadBytes, parseFiles } from "./imports.js";
 
 export const inject = ["storageDomain", "connection"];
 const route = "/api/dsh-personal-memory";
 const stateSchema = z.object({
   includeImports: z.boolean(),
+  saved: z.record(z.string(), z.object({ note: z.string() })).optional(),
   sessions: z.array(z.object({
     id: z.string(), source: z.enum(["chatgpt", "claude", "claude-code"]),
     title: z.string(), project: z.string(), at: z.string(),
@@ -60,16 +62,43 @@ export async function apply(ctx) {
     if (row.project !== (surface.session.cwd ?? "")) throw Error("会话工作区已变化，请重试。");
     return { ...row, messages: dshTranscript(surface) };
   }
+  function matches(row, input, data) {
+    return (!input.source || row.source === input.source) &&
+      (!input.project || row.project === input.project) &&
+      (!input.since || row.at >= input.since) &&
+      (!input.day || row.at.slice(0, 10) === input.day) &&
+      (!input.saved || Object.hasOwn(data.saved ?? {}, row.id));
+  }
+
   async function search(input, { cwd, current, signal, fromAgent = false } = {}) {
     const query = typeof input.query === "string" ? input.query.trim() : "";
     if (!query || query.length > 240) throw Error("请输入 1–240 字的检索词。");
     const data = domain.global.get();
-    const matches = row => (!input.source || row.source === input.source) &&
-      (!input.project || row.project === input.project);
-    const imported = !fromAgent || data.includeImports ? data.sessions.filter(matches) : [];
+    const eligible = row => matches(row, input, data);
+    const imported = !fromAgent || data.includeImports ? data.sessions.filter(eligible) : [];
     const candidates = fromAgent && !cwd || (input.source && input.source !== "dsh") ? [] :
-      (await catalog(signal)).filter(row => row.id !== current && (!fromAgent || row.project === cwd) && matches(row));
-    const bounded = await titles(candidates.slice(0, dshLimit), signal);
+      (await catalog(signal)).filter(row => row.id !== current && (!fromAgent || row.project === cwd) && eligible(row));
+    const bounded = await titles(fromAgent ? candidates.slice(0, dshLimit) : candidates, signal);
+    if (!fromAgent) {
+      const groups = imported.map(row => searchSession(row, query)).filter(Boolean);
+      let dshScanned = 0;
+      let dshSkipped = 0;
+      for (let i = 0; i < bounded.length; i += 6) {
+        signal?.throwIfAborted();
+        const batch = await Promise.allSettled(bounded.slice(i, i + 6).map(readDsh));
+        for (const item of batch) {
+          if (item.status === "rejected") { dshSkipped++; continue; }
+          dshScanned++;
+          const group = searchSession(item.value, query);
+          if (group) groups.push(group);
+        }
+      }
+      signal?.throwIfAborted();
+      groups.sort((a, b) => b.score - a.score || byDate(a, b));
+      const offset = pageOffset(input.offset);
+      return { groups: groups.slice(offset, offset + pageSize).map(({ score, ...group }) => group),
+        total: groups.length, dshScanned, dshSkipped, importsScanned: imported.length };
+    }
     const recent = [];
     let skipped = 0;
     for (const row of bounded) {
@@ -116,7 +145,17 @@ export async function apply(ctx) {
     async fetch(request) {
       let op;
       try {
-        const input = await request.json();
+        const multipart = request.headers.get("content-type")?.startsWith("multipart/form-data;");
+        let files;
+        let input;
+        if (multipart) {
+          if (Number(request.headers.get("content-length")) > maxUploadBytes + 128 * 1024)
+            throw Error("单批文件总大小不能超过 48 MiB。");
+          const form = await request.formData();
+          input = { op: form.get("op"), source: form.get("source"), project: form.get("project") };
+          files = form.getAll("files");
+          if (!["preview", "import"].includes(input.op)) throw Error("未知导入操作。");
+        } else input = await request.json();
         op = input.op;
         let value;
         if (op === "list") {
@@ -124,12 +163,18 @@ export async function apply(ctx) {
           const rows = [...data.sessions.map(summary), ...await catalog(request.signal)].sort(byDate);
           const counts = {};
           for (const row of rows) counts[row.source] = (counts[row.source] ?? 0) + 1;
-          const filtered = rows.filter(row => (!input.source || row.source === input.source) &&
-            (!input.project || row.project === input.project));
+          const filtered = rows.filter(row => matches(row, input, data));
           const offset = pageOffset(input.offset);
+          const activityStart = new Date(Date.now() - 13 * 86_400_000).toISOString().slice(0, 10);
           value = {
             rows: await titles(filtered.slice(offset, offset + pageSize), request.signal),
             total: filtered.length, counts, projects: [...new Set(rows.map(row => row.project).filter(Boolean))].sort(),
+            overall: rows.length, saved: rows.filter(row => Object.hasOwn(data.saved ?? {}, row.id)).map(row => row.id),
+            activity: rows.reduce((days, row) => {
+              const day = row.at.slice(0, 10);
+              if (day >= activityStart) days[day] = (days[day] ?? 0) + 1;
+              return days;
+            }, {}),
             includeImports: data.includeImports, dshAvailable: !!sessionQuery,
           };
         } else if (op === "open") {
@@ -142,15 +187,15 @@ export async function apply(ctx) {
           const index = Number.isSafeInteger(input.position) ?
             row.messages.findIndex((message, i) => (message.position ?? i + 1) === input.position) : -1;
           const offset = index < 0 ? pageOffset(input.offset) : Math.floor(index / pageSize) * pageSize;
-          value = { ...summary(row), offset, rows: row.messages.slice(offset, offset + pageSize).map((m, i) => ({
+          value = { ...summary(row), saved: domain.global.get().saved?.[row.id] ?? null, offset, rows: row.messages.slice(offset, offset + pageSize).map((m, i) => ({
             ...m, text: m.text.slice(0, 32_000), clipped: m.text.length > 32_000, position: m.position ?? offset + i + 1,
           })) };
         } else if (op === "search") value = await search(input, { signal: request.signal });
         else if (op === "preview" || op === "import") {
-          if (typeof input.raw !== "string" || Buffer.byteLength(input.raw) > 16 * 1024 * 1024)
+          if (!multipart && (typeof input.raw !== "string" || Buffer.byteLength(input.raw) > 16 * 1024 * 1024))
             throw Error("单个导入文件不能超过 16 MiB。");
           const project = typeof input.project === "string" ? input.project.trim().slice(0, 160) : "";
-          const parsed = parseImport(input.source, input.raw, project);
+          const parsed = multipart ? await parseFiles(files, input.source, project, request.signal) : parseImport(input.source, input.raw, project);
           const merge = async () => {
             const previous = domain.global.get();
             const merged = new Map(previous.sessions.map(row => [row.id, row]));
@@ -173,9 +218,25 @@ export async function apply(ctx) {
         } else if (op === "remove" && typeof input.id === "string") {
           await write(() => {
             const data = domain.global.get();
-            return domain.global.set({ ...data, sessions: data.sessions.filter(row => row.id !== input.id) });
+            const saved = { ...data.saved };
+            if (!data.sessions.some(row => row.id === input.id)) return;
+            delete saved[input.id];
+            return domain.global.set({ ...data, saved, sessions: data.sessions.filter(row => row.id !== input.id) });
           });
           value = true;
+        } else if (op === "save" && typeof input.id === "string" &&
+          (input.note === null || typeof input.note === "string" && input.note.length <= 2000)) {
+          value = await write(async () => {
+            const data = domain.global.get();
+            const exists = data.sessions.some(row => row.id === input.id) ||
+              (input.id.startsWith("dsh:") && (await catalog(request.signal)).some(row => row.id === input.id));
+            if (!exists) throw Error("会话已不存在。");
+            const saved = { ...data.saved };
+            if (input.note === null) delete saved[input.id];
+            else saved[input.id] = { note: input.note.trim() };
+            await domain.global.set({ ...data, saved });
+            return saved[input.id] ?? null;
+          });
         } else if (op === "permission" && typeof input.enabled === "boolean") {
           await write(() => domain.global.set({ ...domain.global.get(), includeImports: input.enabled }));
           value = input.enabled;
