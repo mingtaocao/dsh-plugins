@@ -21,6 +21,33 @@ function message(role, content, at) {
   return { role, text, at };
 }
 
+function contextExcerpt(content, at) {
+  const text = textBlocks(content).trim();
+  return text ? { text: text.slice(0, 8000), at, clipped: text.length > 8000 } : null;
+}
+
+function addContext(session, summaries) {
+  const distinct = [...new Map(summaries.filter(Boolean).map(row => [row.text, row])).values()];
+  return session && distinct.length ? { ...session, contextSummaries: distinct.slice(-6) } : session;
+}
+
+export function sessionOverview(row) {
+  const first = row.messages.find(message => message.role === "user");
+  const last = row.messages.findLast(message => message.role === "assistant");
+  const outline = [
+    first && { label: "最初的问题或任务", text: first.text.slice(0, 560), position: first.position ?? row.messages.indexOf(first) + 1,
+      clipped: first.text.length > 560 },
+    last && { label: "最后一条回复", text: last.text.slice(0, 560), position: last.position ?? row.messages.indexOf(last) + 1,
+      clipped: last.text.length > 560 },
+  ].filter(Boolean);
+  return { outline, contextSummaries: row.contextSummaries ?? [], messages: row.messages.length };
+}
+
+export function dshContextSummaries(record) {
+  return record.events.filter(event => event.type === "compaction/summary")
+    .map(event => contextExcerpt(event.data.summary, time(event.time))).filter(Boolean).slice(-6);
+}
+
 function makeSession(source, id, title, project, at, messages) {
   messages = messages.filter(Boolean);
   if (typeof id !== "string" || !id || messages.length === 0) return null;
@@ -93,6 +120,7 @@ function claude(row, project) {
 
 function claudeCode(raw, project, allowEmpty) {
   const sessions = new Map();
+  const summaries = new Map();
   let skipped = 0;
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -103,7 +131,14 @@ function claudeCode(raw, project, allowEmpty) {
       skipped++;
       continue;
     }
-    if (entry?.isSidechain || entry?.isMeta || !["user", "assistant"].includes(entry?.type)) continue;
+    if (entry?.isSidechain) continue;
+    if (entry?.isCompactSummary && typeof entry.sessionId === "string") {
+      const items = summaries.get(entry.sessionId) ?? [];
+      items.push(contextExcerpt(entry.message?.content, time(entry.timestamp)));
+      summaries.set(entry.sessionId, items.slice(-6));
+      continue;
+    }
+    if (entry?.isMeta || !["user", "assistant"].includes(entry?.type)) continue;
     if (typeof entry.sessionId !== "string") { skipped++; continue; }
     const msg = message(entry.type, entry.message?.content, time(entry.timestamp));
     if (!msg) continue;
@@ -116,13 +151,14 @@ function claudeCode(raw, project, allowEmpty) {
     sessions.set(entry.sessionId, session);
   }
   return { sessions: [...sessions].map(([id, row]) =>
-    makeSession("claude-code", id, "", row.project, "", row.messages)), skipped };
+    addContext(makeSession("claude-code", id, "", row.project, "", row.messages), summaries.get(id) ?? [])), skipped };
 }
 
 function codex(raw, project, allowEmpty) {
   let metadata;
   let skipped = 0;
   const rows = [];
+  const summaries = [];
   const ids = new Set();
   for (const line of raw.split(/\r?\n/u)) {
     if (!line.trim()) continue;
@@ -135,6 +171,10 @@ function codex(raw, project, allowEmpty) {
     }
     const payload = event?.payload;
     if (event?.type === "session_meta" && !metadata) metadata = payload;
+    if (event?.type === "compacted" && typeof payload?.message === "string") {
+      const recorded = contextExcerpt(payload.message, time(event.timestamp));
+      if (recorded) summaries.push(recorded);
+    }
     if (event?.type !== "response_item" || payload?.type !== "message" ||
         !["user", "assistant"].includes(payload.role) || payload.phase === "commentary") continue;
     if (payload.id && ids.has(payload.id)) continue;
@@ -148,7 +188,7 @@ function codex(raw, project, allowEmpty) {
   }
   const session = !metadata?.parent_thread_id && makeSession("codex", metadata?.id ?? metadata?.session_id,
     metadata?.title, project || metadata?.cwd || "", time(metadata?.timestamp), rows);
-  return { sessions: session ? [session] : [], skipped: skipped + (session ? 0 : 1) };
+  return { sessions: session ? [addContext(session, summaries)] : [], skipped: skipped + (session ? 0 : 1) };
 }
 
 export function parseImport(source, raw, project, { allowEmpty = false } = {}) {
@@ -188,7 +228,7 @@ export function dshTranscript(record) {
   });
 }
 
-export function summary({ messages, ...session }) {
+export function summary({ messages, contextSummaries, ...session }) {
   return { ...session, messages: messages.length };
 }
 

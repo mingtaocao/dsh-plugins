@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { dshTranscript, imports, parseImport, searchSession, searchSessions, summary } from "./history.js";
+import { dshContextSummaries, dshTranscript, imports, parseImport, searchSession, searchSessions, sessionOverview, summary } from "./history.js";
 import { maxUploadBytes, parseFiles } from "./imports.js";
 
-import { approveRecap, collectChanges, emptyRecap, generateProposals, memoryEditSchema, memorySchema, projectMatches, recapSchema, recapView, reviewSchema } from "./recap.js";
+import { approveRecap, collectChanges, describeCandidate, emptyRecap, fingerprintBatch, generateProposals, memoryEditSchema, memorySchema, previewMessages, projectMatches, recapSchema, recapView, reviewSchema } from "./recap.js";
 
 export const inject = ["storageDomain", "connection"];
 const route = "/api/dsh-personal-memory";
@@ -15,6 +15,7 @@ const stateSchema = z.object({
   sessions: z.array(z.object({
     id: z.string(), source: z.enum(imports),
     title: z.string(), project: z.string(), at: z.string(),
+    contextSummaries: z.array(z.object({ text: z.string(), at: z.string(), clipped: z.boolean() })).optional(),
     messages: z.array(z.object({ role: z.enum(["user", "assistant"]), text: z.string(), at: z.string(), position: z.number().int().optional() })),
   })),
 });
@@ -61,12 +62,13 @@ export async function apply(ctx) {
     }
     return rows.map(row => map.has(row.id) ? { ...row, title: map.get(row.id) } : row);
   }
-  async function readDsh(row) {
+  async function readDsh(row, history = false) {
     const service = sessionQuery;
     if (!service) throw Error("DSH 会话服务不可用。");
-    const surface = await service.readSurface(row.id.slice(4));
+    const surface = history && service.readSession ? await service.readSession(row.id.slice(4)) :
+      await service.readSurface(row.id.slice(4));
     if (row.project !== (surface.session.cwd ?? "")) throw Error("会话工作区已变化，请重试。");
-    return { ...row, messages: dshTranscript(surface) };
+    return { ...row, messages: dshTranscript(surface), ...(history && { contextSummaries: dshContextSummaries(surface) }) };
   }
   function matches(row, input, data) {
     return (!input.source || row.source === input.source) &&
@@ -161,6 +163,51 @@ export async function apply(ctx) {
     return selection?.provider && selection.model && ctx.get("llm") ? selection : null;
   }
 
+  const memoryIds = z.array(z.string().min(1).max(4096)).min(1).max(20);
+  const readTranscript = row => row.source === "dsh" ? readDsh(row) : row;
+  const readHistory = row => row.source === "dsh" ? readDsh(row, true) : row;
+
+  async function listCandidates(input, data, signal) {
+    const rows = [...await catalog(signal), ...data.sessions].filter(row =>
+      (!input.source || row.source === input.source) && (!input.sessionId || row.id === input.sessionId)).sort(byDate);
+    const offset = pageOffset(input.offset);
+    const page = await titles(rows.slice(offset, offset + pageSize), signal);
+    const evaluated = [];
+    for (let i = 0; i < page.length; i += 5) {
+      signal.throwIfAborted();
+      const batch = await Promise.all(page.slice(i, i + 5).map(async row => {
+        const metadata = { id: row.id, title: row.title, source: row.source, project: row.project, at: row.at };
+        try {
+          const transcript = await readHistory(row);
+          return { ...metadata, ...describeCandidate(row, transcript.messages, data.memory?.seen ?? {}, signal),
+            hasContext: !!transcript.contextSummaries?.length };
+        } catch {
+          signal.throwIfAborted();
+          return { ...metadata, unavailable: true };
+        }
+      }));
+      evaluated.push(...batch);
+    }
+    return { rows: evaluated, total: rows.length };
+  }
+
+  async function prepareMemory(input, data, recap, selection, signal, { confirm = false } = {}) {
+    const parsed = memoryIds.safeParse(input.sessionIds);
+    if (!parsed.success) throw Error("请从待提炼清单勾选 1–20 个会话。");
+    if (confirm && !/^[a-f0-9]{64}$/u.test(input.previewId ?? ""))
+      throw Error("请先预览要发送的原文。");
+    const ids = new Set(parsed.data);
+    const rows = [...await catalog(signal), ...data.sessions].filter(row => ids.has(row.id)).sort(byDate);
+    if (rows.length !== ids.size) throw Error("有选中的会话已不存在，请重新选择。");
+    const candidates = await titles(rows, signal);
+    const batch = await collectChanges(candidates, recap.seen, readHistory, signal, { userOnly: true });
+    const previewId = fingerprintBatch(batch.refs, ids, selection, recap.updatedAt);
+    if (confirm && previewId !== input.previewId) throw Error("会话内容或模型已变化，请重新预览本批。");
+    const external = [...batch.refs.values()].some(row => row.source !== "dsh");
+    if (confirm && external && input.includeExternal !== true) throw Error("请确认允许将所选导入摘录发送给模型。");
+    return { ...batch, previewId, external };
+  }
+
   async function generate(project, input, requestSignal) {
     if (generating.has(project)) throw Error("提炼已在进行中。");
     generating.add(project);
@@ -171,15 +218,18 @@ export async function apply(ctx) {
       const data = domain.global.get();
       const recap = readRecap(data, project);
       if (recap.draft) throw Error("请先处理已有草稿。");
-      const dsh = await catalog(signal);
-      const paths = [...new Set(dsh.map(row => row.project).filter(Boolean))];
-      const external = input.includeExternal === true ? data.sessions : [];
-      const rows = [...dsh, ...external].filter(row => project !== null ? projectMatches(project, paths, row) :
-        (!input.sessionId || row.id === input.sessionId) && (!input.source || row.source === input.source)).sort(byDate);
-      if (!rows.length) throw Error("所选范围没有可用会话。可调整来源或纳入导入会话后重试。");
-      const candidates = await titles(rows, signal);
-      const { refs, remaining, unreadable } = await collectChanges(candidates, recap.seen,
-        row => row.source === "dsh" ? readDsh(row) : row, signal);
+      let batch;
+      if (project === null) batch = await prepareMemory(input, data, recap, selection, signal, { confirm: true });
+      else {
+        const dsh = await catalog(signal);
+        const paths = [...new Set(dsh.map(row => row.project).filter(Boolean))];
+        const external = input.includeExternal === true ? data.sessions : [];
+        const rows = [...dsh, ...external].filter(row => projectMatches(project, paths, row)).sort(byDate);
+        if (!rows.length) throw Error("所选项目没有可用会话。");
+        const candidates = await titles(rows, signal);
+        batch = await collectChanges(candidates, recap.seen, readTranscript, signal);
+      }
+      const { refs, remaining, unreadable } = batch;
       if (!refs.size) return { ...recapView(recap), noChanges: true, unreadable };
       const proposals = await generateProposals(ctx.get("llm"), selection, recap.cards, refs, signal, project === null ? "memory" : "project");
       signal.throwIfAborted();
@@ -189,6 +239,8 @@ export async function apply(ctx) {
         if (current.draft || current.updatedAt !== recap.updatedAt) throw Error("项目回顾已变化，请重新生成。");
         const draft = {
           id: randomUUID(), proposals, remaining, unreadable, scanned: refs.size, model: selection.model,
+          ...(project === null ? { sources: previewMessages(refs).map(({ id, title, source, messages }) =>
+            ({ id, title, source, count: messages.length, position: messages[0].position })) } : {}),
           seen: Object.fromEntries([...refs.values()].map(ref => [ref.key, ref.digest])),
         };
         const next = { ...current, draft };
@@ -207,6 +259,12 @@ export async function apply(ctx) {
     if (!personal && (!project || project.length > 4096)) throw Error("请选择项目。");
     const data = domain.global.get();
     if (op === "get") return { ...recapView(readRecap(data, project)), model: model()?.model ?? null };
+    if (personal && op === "candidates") return listCandidates(input, data, signal);
+    if (personal && op === "preview") {
+      const selection = model();
+      const { refs, remaining, unreadable, previewId, external } = await prepareMemory(input, data, readRecap(data, null), selection, signal);
+      return { previewId, external, model: selection?.model ?? null, scanned: refs.size, remaining, unreadable, groups: previewMessages(refs) };
+    }
     if (op === "generate") return generate(project, input, signal);
     return write(async () => {
       const latest = domain.global.get();
@@ -280,17 +338,18 @@ export async function apply(ctx) {
             overall: rows.length, saved: rows.filter(row => Object.hasOwn(data.saved ?? {}, row.id)).map(row => row.id),
             includeImports: data.includeImports, dshAvailable: !!sessionQuery,
           };
-        } else if (op === "open") {
+        } else if (op === "open" || op === "session-overview") {
           let row;
           if (typeof input.id === "string" && input.id.startsWith("dsh:")) {
             const [match] = await titles((await catalog(request.signal)).filter(row => row.id === input.id), request.signal);
-            if (match) row = await readDsh(match);
+            if (match) row = await readHistory(match);
           } else row = domain.global.get().sessions.find(row => row.id === input.id);
           if (!row) throw Error("会话已不存在。");
+          if (op === "session-overview") return Response.json({ ok: true, value: sessionOverview(row) });
           const index = Number.isSafeInteger(input.position) ?
             row.messages.findIndex((message, i) => (message.position ?? i + 1) === input.position) : -1;
           const offset = index < 0 ? pageOffset(input.offset) : Math.floor(index / pageSize) * pageSize;
-          value = { ...summary(row), saved: domain.global.get().saved?.[row.id] ?? null, offset, rows: row.messages.slice(offset, offset + pageSize).map((m, i) => ({
+          value = { ...summary(row), overview: sessionOverview(row), saved: domain.global.get().saved?.[row.id] ?? null, offset, rows: row.messages.slice(offset, offset + pageSize).map((m, i) => ({
             ...m, text: m.text.slice(0, 32_000), clipped: m.text.length > 32_000, position: m.position ?? offset + i + 1,
           })) };
         } else if (op === "search") value = await search(input, { signal: request.signal });

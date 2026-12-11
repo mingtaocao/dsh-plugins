@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { dshTranscript, parseImport, searchSession, searchSessions } from "../history.js";
+import { dshContextSummaries, dshTranscript, parseImport, searchSession, searchSessions, sessionOverview } from "../history.js";
 
 test("ChatGPT import follows the selected branch and keeps visible text", () => {
   const msg = (text, role) => ({ author: { role }, content: { content_type: "text", parts: [text] } });
@@ -108,4 +108,28 @@ test("DeepSeek import retains its active branch and visible request/reply fragme
   const { sessions } = parseImport("deepseek", raw, "UI");
   assert.equal(sessions[0].id, "deepseek:deepseek-test");
   assert.deepEqual(sessions[0].messages.map(m => [m.position, m.text]), [[1, "收起原文"], [2, "默认只展示摘要"]]);
+});
+
+
+test("session overview preserves recorded compaction text separately from authored messages", () => {
+  const events = { events: [
+    { type: "user/message", seq: 5, data: { source: { kind: "user" }, content: "用短标题" } },
+    { type: "compaction/summary", seq: 6, time: 1796890000000, data: { summary: [{ type: "text", text: "已确定内容层级。" }] } },
+    { type: "user/message", seq: 7, data: { source: { kind: "compaction" }, content: "内部检查点" } },
+    { type: "assistant/message", seq: 8, data: { message: { content: "第一版已完成" } } },
+  ] };
+  const info = sessionOverview({ messages: dshTranscript(events), contextSummaries: dshContextSummaries(events) });
+  assert.deepEqual(info.outline.map(outline => outline.position), [5, 8]);
+  assert.equal(info.contextSummaries[0].text, "已确定内容层级。");
+  assert.equal(info.messages, 2);
+});
+
+test("Claude Code compaction checkpoints remain separate from user text", () => {
+  const events = [
+    { type: "user", sessionId: "local", uuid: "original", message: { content: "不要使用夸张的大标题。" } },
+    { type: "user", isCompactSummary: true, sessionId: "local", uuid: "compacted", message: { content: "确定紧凑布局。" } },
+  ];
+  const { sessions } = parseImport("claude-code", events.map(event => JSON.stringify(event)).join("\n"), "");
+  assert.equal(sessions[0].messages.length, 1);
+  assert.equal(sessions[0].contextSummaries[0].text, "确定紧凑布局。");
 });

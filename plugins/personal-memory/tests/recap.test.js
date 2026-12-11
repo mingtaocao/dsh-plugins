@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { approveRecap, collectChanges, generateProposals, parseProposals, projectMatches } from "../recap.js";
+import { approveRecap, collectChanges, describeCandidate, fingerprintBatch, generateProposals, parseProposals, previewMessages, projectMatches } from "../recap.js";
 
 const item = (overrides = {}) => ({
   category: "decision", title: "Use SQLite", detail: "Ship a single local database for the first version.",
@@ -81,4 +81,28 @@ test("personal extraction accepts durable categories and rejects project status 
   const [memory] = parseProposals(modelOutput(item({ category: "reusable" })), [], refs, "memory");
   assert.equal(memory.category, "reusable");
   assert.deepEqual(memory.evidence, [message]);
+});
+
+
+test("candidate hints and approved preview use only original user utterances", async () => {
+  const row = { id: "dsh:sample", title: "Typography", at: "", source: "dsh" };
+  const messages = [
+    { role: "user", text: "记住，以后一律沿用宿主字体。", position: 1 },
+    { role: "assistant", text: "以后都要用醒目的装饰字体。", position: 2 },
+    { role: "user", text: "这个太大，改成普通字号。", position: 3 },
+  ];
+  const signal = new AbortController().signal;
+  const hints = describeCandidate(row, messages, {}, signal);
+  assert.equal(hints.pending, 2);
+  assert.deepEqual(hints.hints, ["correction", "remember", "preference"]);
+  assert.ok(hints.samples.every(sample => sample.role === "user"));
+  const read = () => ({ messages });
+  const batch = await collectChanges([row], {}, read, signal, { userOnly: true });
+  assert.deepEqual(previewMessages(batch.refs)[0].messages.map(message => message.position), [1, 3]);
+  const selection = { provider: "configured", model: "model" };
+  const original = fingerprintBatch(batch.refs, [row.id], selection, "");
+  assert.notEqual(fingerprintBatch(batch.refs, [row.id], { ...selection, model: "another" }, ""), original);
+  messages[2].text = "更正：用正文十四号。";
+  const changed = await collectChanges([row], {}, read, signal, { userOnly: true });
+  assert.notEqual(fingerprintBatch(changed.refs, [row.id], selection, ""), original);
 });

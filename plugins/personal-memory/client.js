@@ -186,6 +186,11 @@ window.__ModuleLoader__.load({
               draft.remaining > 0 && " · 还有 " + draft.remaining + " 条可在下一批处理",
               draft.unreadable > 0 && " · " + draft.unreadable + " 个会话读取失败")),
           h("button", { disabled: busy, onClick: () => action("recap-discard", { id: draft.id }) }, "丢弃草稿")),
+        personal && draft.sources?.length > 0 && h("details", { className: "dpm-input-sessions" },
+          h("summary", null, "本批使用了 " + draft.sources.length + " 个 session"),
+          draft.sources.map(row => h("div", { className: "dpm-row", key: row.id },
+            h(Source, { id: row.source }), h("button", { onClick: () => open({ sessionId: row.id, position: row.position }) }, row.title),
+            h("small", null, row.count, " 条用户消息")))),
         !items.length && h("p", null, personal ? "这批会话没有可长期保留的经验、规则或做法。" : "这批会话没有可补充的决定、进展或待跟进事项。"),
         items.map(row => {
           const previous = cards.find(card => card.id === row.replace);
@@ -292,6 +297,121 @@ window.__ModuleLoader__.load({
       return text.join("\n\n") + "\n";
     }
 
+    const hintLabels = {
+      remember: "提到要记住",
+      correction: "可能有纠正",
+      preference: "可能有偏好",
+      workflow: "可能有常用流程",
+    };
+
+    function SessionOverview({ info, open }) {
+      if (!info?.outline.length && !info?.contextSummaries.length) return null;
+      const checkpoints = info.contextSummaries;
+      return h("section", { className: "dpm-session-overview", "aria-label": "会话摘要" },
+        h("h3", null, "会话摘要"),
+        checkpoints.length > 0 ? h(React.Fragment, null,
+          h("small", null, "由原 Agent 生成的上下文摘要"),
+          [...checkpoints].reverse().map((item, index) => h("details", { key: index, open: index === 0 },
+            h("summary", null, item.at ? "上下文摘要 · " + day(item.at) : "上下文摘要 " + (checkpoints.length - index)),
+            h("blockquote", null, item.text, item.clipped && " …")))) :
+          h("small", null, "本地摘录 · 从原会话取首个请求和最后一条回复"),
+        info.outline.map(part => h("div", { className: "dpm-overview-part", key: part.label },
+          h("strong", null, part.label),
+          h("blockquote", null, part.text, part.clipped && " …"),
+          open && h("button", { onClick: () => open(part.position) }, "查看原话"))));
+    }
+
+    function MemoryPreparation({ counts, target, running, onGenerate, onCancel, open, version }) {
+      const [source, setSource] = useState("");
+      const [offset, setOffset] = useState(0);
+      const [focused, setFocused] = useState("");
+      const [selected, setSelected] = useState([]);
+      const [confirmIds, setConfirmIds] = useState(null);
+      const [includeExternal, setIncludeExternal] = useState(false);
+      const listing = useRequest("memory-candidates", { source, offset, sessionId: target?.id, version });
+      const rows = listing.value?.rows ?? [];
+      const active = rows.find(row => row.id === focused) ?? rows[0];
+      const overview = useRequest("session-overview", !confirmIds && active && { id: active.id, version });
+      const preview = useRequest("memory-preview", confirmIds && { sessionIds: confirmIds, version });
+      const batch = preview.value;
+      useEffect(() => { setIncludeExternal(false); }, [batch?.previewId]);
+
+      function changeSource(value) {
+        setSource(value); setOffset(0); setFocused(""); setSelected([]);
+      }
+
+      if (confirmIds) return h("section", { className: "dpm-batch" },
+        h("div", { className: "dpm-candidate-toolbar dpm-row" },
+          h("h3", null, "确认本批原文"),
+          h("button", { onClick: () => setConfirmIds(null), disabled: !!running }, "返回选择 session")),
+        preview.loading && h("p", { role: "status" }, "正在准备本批摘录…"),
+        preview.error && h("p", { role: "alert", className: "dpm-error" }, preview.error),
+        batch && h(React.Fragment, null,
+          h("p", { className: "dpm-batch-scope" }, batch.groups.length, " 个 session · ", batch.scanned, " 条用户消息",
+            batch.remaining ? " · 还有 " + batch.remaining + " 条留待下一批" : "",
+            batch.unreadable ? " · " + batch.unreadable + " 个读取失败" : ""),
+          !batch.scanned && h("p", null, "所选 session 没有尚未处理的用户消息。"),
+          batch.groups.map(group => h("details", { className: "dpm-batch-group", key: group.id, open: batch.groups.length === 1 },
+            h("summary", null, group.title, " · ", sources[group.source].name, " · ", group.messages.length, " 条"),
+            group.messages.map(message => h("div", { key: message.position, className: "dpm-batch-quote" },
+              h("button", { onClick: () => open({ sessionId: group.id, position: message.position }) }, "你的原话 · #" + message.position),
+              h("blockquote", null, message.excerpt))))),
+          h("div", { className: "dpm-prepare dpm-confirm-box" },
+            h("p", null, batch.model ? "确认后，将按上面的范围调用 DSH 默认模型 " + batch.model + "。已确认的部分记忆也会用于判断是否需要更新旧条目。" :
+              "请先在 DSH 设置中选择默认模型。"),
+            batch.external && h("label", { className: "dpm-row" }, h("input", {
+              type: "checkbox", checked: includeExternal, disabled: !!running, onChange: event => setIncludeExternal(event.target.checked),
+            }), "允许将所选导入会话的用户原话发给本次模型"),
+            h("div", { className: "dpm-row" },
+              h("button", { className: "dpm-primary", disabled: !!running || !batch.model || !batch.scanned || batch.external && !includeExternal,
+                onClick: () => onGenerate({ sessionIds: confirmIds, previewId: batch.previewId, includeExternal }),
+              }, running ? "正在提炼…" : "确认并提炼"),
+              running && h("button", { onClick: onCancel }, "取消提炼")))));
+
+      return h("section", { className: "dpm-candidates", "aria-label": "待提炼 session" },
+        h("div", { className: "dpm-candidate-toolbar dpm-row" },
+          target ? h("strong", null, target.title) :
+            h("select", { value: source, "aria-label": "筛选 session 来源", onChange: event => changeSource(event.target.value) },
+              h("option", { value: "" }, "所有来源"),
+              Object.entries(sources).filter(([key]) => counts[key]).map(([key, info]) =>
+                h("option", { key, value: key }, info.name + "（" + counts[key] + "）"))),
+          h("small", { role: "status" }, "已选 ", selected.length, " 个 session"),
+          h("button", { className: "dpm-primary", disabled: !selected.length, onClick: () => setConfirmIds(selected) }, "预览所选原文")),
+        h("p", { className: "dpm-batch-scope" }, "点 session 查看摘要；关键词提示帮你从原话里找线索。"),
+        listing.error && h("p", { role: "alert", className: "dpm-error" }, listing.error),
+        h("div", { className: "dpm-candidate-grid" },
+          h("div", { className: "dpm-candidate-list", "aria-label": "Session 清单" },
+            listing.loading && h("p", { role: "status" }, "正在读取本地 session…"),
+            !listing.loading && !listing.error && !rows.length && h("p", null, "没有找到 session。"),
+            rows.map(row => h("div", { key: row.id, className: "dpm-candidate-row", "data-current": active?.id === row.id },
+              h("input", { type: "checkbox", "aria-label": "选择 " + row.title, checked: selected.includes(row.id),
+                disabled: !row.pending || selected.length >= 20 && !selected.includes(row.id), onChange: event => {
+                  const checked = event.target.checked;
+                  setSelected(current => checked ? [...current, row.id] : current.filter(id => id !== row.id));
+                } }),
+              h("button", { "aria-pressed": active?.id === row.id, onClick: () => setFocused(row.id) },
+                h("strong", null, row.title),
+                h("span", { className: "dpm-row dpm-meta" },
+                  h(Source, { id: row.source }), h("time", null, day(row.at)),
+                  row.unavailable ? "读取失败" : row.pending ? row.pending + " 条用户消息待处理" : "没有新指令",
+                  row.hasContext && h("span", null, "有上下文摘要")),
+                row.hints?.length > 0 && h("small", null, row.hints.slice(0, 2).map(key => hintLabels[key]).join(" · "))))),
+            h(Pager, { offset, total: listing.value?.total ?? 0, move: next => { setFocused(""); setOffset(next); } })),
+          active && h("div", { className: "dpm-candidate-preview" },
+            h("h3", null, active.title),
+            h("div", { className: "dpm-row dpm-meta" }, h(Source, { id: active.source }), h("time", null, day(active.at)),
+              overview.value && h("span", null, overview.value.messages, " 条对话消息")),
+            overview.loading && h("p", { role: "status" }, "正在读取摘要…"),
+            overview.error && h("p", { role: "alert", className: "dpm-error" }, overview.error),
+            overview.value && h(SessionOverview, { info: overview.value, open: position => open({ sessionId: active.id, position }) }),
+            h("section", { className: "dpm-instruction-preview", "aria-label": "你的指令摘录" },
+              h("h3", null, "你的指令摘录"),
+              active.samples?.length ? active.samples.map(sample => h("div", { key: sample.position, className: "dpm-batch-quote" },
+                h("button", { onClick: () => open({ sessionId: active.id, position: sample.position }) }, "你的原话 · #" + sample.position),
+                sample.hints.length > 0 && h("small", null, " " + sample.hints.map(key => hintLabels[key]).join(" · ")),
+                h("blockquote", null, sample.excerpt))) : h("p", null, "这个 session 暂无待处理的用户指令。")))));
+    }
+
     function Memory({ version, counts, target, clearTarget, open, changed }) {
       const pending = useRequest("memory-get", { version });
       const [current, setCurrent] = useState(null);
@@ -300,8 +420,6 @@ window.__ModuleLoader__.load({
       const [visible, setVisible] = useState(12);
       const [query, setQuery] = useState("");
       const [editing, setEditing] = useState(null);
-      const [scope, setScope] = useState("");
-      const [includeExternal, setIncludeExternal] = useState(false);
       const [running, setRunning] = useState("");
       const [status, setStatus] = useState("");
       const [problem, setProblem] = useState("");
@@ -312,10 +430,7 @@ window.__ModuleLoader__.load({
       const shown = cards.filter(card => (!category || card.category === category) &&
         (card.title + " " + card.detail).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
       const view = target && mode === "library" ? memory?.draft ? "review" : "prepare" : mode;
-      const origin = target?.source ?? scope;
-      const external = origin ? origin !== "dsh" : Object.keys(counts).some(key => key !== "dsh" && counts[key] > 0);
       const modelName = memory?.model;
-      const modelsNotice = modelName ? "会话摘录将交给 DSH 默认模型 " + modelName + "。" : "请先在 DSH 设置中选择默认模型。";
 
       async function act(op, input) {
         const controller = new AbortController();
@@ -324,7 +439,7 @@ window.__ModuleLoader__.load({
           const result = await call(op.replace("recap-", "memory-"), input, controller.signal);
           setCurrent({ model: modelName, ...result });
           if (op === "memory-generate" && result.draft) {
-            clearTarget(); setMode("review"); setIncludeExternal(false);
+            clearTarget(); setMode("review");
           } else if (result.noChanges) {
             setStatus(result.unreadable ? "没有新消息，另有 " + result.unreadable + " 个会话读取失败。" : "所选范围没有新的消息。");
           } else if (op === "recap-save" || op === "recap-discard") {
@@ -341,7 +456,7 @@ window.__ModuleLoader__.load({
       }
 
       function closePrepare() {
-        clearTarget(); setMode("library"); setIncludeExternal(false); setProblem(""); setStatus("");
+        clearTarget(); setMode("library"); setProblem(""); setStatus("");
       }
 
       function exportCards() {
@@ -367,24 +482,8 @@ window.__ModuleLoader__.load({
             view !== "library" && h("button", { onClick: closePrepare, disabled: !!running }, "返回记忆"))),
         (problem || pending.error) && h("p", { className: "dpm-error", role: "alert" }, problem || pending.error),
         status && h("p", { className: "dpm-status", role: "status" }, status),
-        view === "prepare" && h("form", { className: "dpm-prepare", onSubmit: event => {
-          event.preventDefault();
-          act("memory-generate", { source: origin, sessionId: target?.id, includeExternal });
-        } },
-          h("label", null, "会话范围", target ? h("strong", null, target.title) : h("select", {
-            value: scope, disabled: !!running, onChange: e => { setScope(e.target.value); setIncludeExternal(false); },
-          }, h("option", { value: "" }, "所有来源"),
-          h("option", { value: "dsh" }, "DSH（" + (counts.dsh ?? 0) + "）"),
-          Object.entries(sources).filter(([key]) => key !== "dsh" && counts[key]).map(([key, source]) =>
-            h("option", { key, value: key }, source.name + "（" + counts[key] + "）")))),
-          h("p", null, modelsNotice),
-          external && h("label", { className: "dpm-row" }, h("input", { type: "checkbox", checked: includeExternal,
-            disabled: !!running, onChange: event => setIncludeExternal(event.target.checked) }),
-            "允许将所选导入会话的摘录发送给本次使用的模型"),
-          h("div", { className: "dpm-row" },
-            h("button", { className: "dpm-primary", disabled: !!running || !modelName || (external && !includeExternal) },
-              running ? "正在提炼…" : "生成草稿"),
-            running && h("button", { type: "button", onClick: () => request.current?.abort() }, "取消"))),
+        view === "prepare" && h(MemoryPreparation, { key: target?.id ?? "", counts, target, running, version, open,
+          onGenerate: input => act("memory-generate", input), onCancel: () => request.current?.abort() }),
         view === "review" && memory?.draft && h(Draft, { key: memory.draft.id, draft: memory.draft, cards, open,
           busy: !!running, action: act, types: memoryTypes, personal: true }),
         view === "library" && h("div", { className: "dpm-memory-grid" },
@@ -602,6 +701,8 @@ window.__ModuleLoader__.load({
                     });
                   } }, "移除导入记录"))),
               h("div", { className: "dpm-transcript", ref: reader },
+                !selected?.position && detail.overview && h(SessionOverview, { info: detail.overview,
+                  open: position => setSelection({ id: detail.id, position }) }),
                 assignProject !== null && h("form", { className: "dpm-note dpm-row", onSubmit: event => {
                   event.preventDefault();
                   action(async () => {
@@ -725,6 +826,35 @@ window.__ModuleLoader__.load({
       .dpm-search {padding:7px;border:1px solid var(--pm-line);border-radius:13px;background:var(--pm-paper)}
       .dpm-search input {flex:1;min-height:36px;border-color:transparent;background:transparent}
       .dpm-search button {min-width:70px;min-height:36px}
+      .dpm-candidates,.dpm-batch {display:grid;gap:10px}
+      .dpm-candidate-toolbar {align-items:center}
+      .dpm-candidate-toolbar h3 {margin:0}
+      .dpm-candidate-toolbar > button:last-child {margin-left:auto}
+      .dpm-batch-scope {color:var(--pm-muted);margin:0;font-size:12px}
+      .dpm-candidate-grid {display:grid;grid-template-columns:minmax(240px, .95fr) minmax(0, 1.35fr);gap:12px;align-items:start}
+      .dpm-candidate-list,.dpm-candidate-preview,.dpm-batch-group {border:1px solid var(--pm-line);border-radius:10px;background:var(--pm-paper)}
+      .dpm-candidate-list {padding:5px;max-height:68vh;overflow:auto}
+      .dpm-candidate-list > p {padding:6px 10px}
+      .dpm-candidate-preview {padding:12px;min-width:0}
+      .dpm-candidate-preview h3,.dpm-session-overview h3,.dpm-batch h3 {font-size:14px;margin:0 0 6px}
+      .dpm-candidate-row {display:flex;gap:6px;align-items:flex-start;padding:4px 5px;border-radius:8px}
+      .dpm-candidate-row[data-current=true] {background:var(--pm-wash)}
+      .dpm-candidate-row > input {margin-top:9px;accent-color:var(--pm-accent)}
+      .dpm .dpm-candidate-row > button {flex:1;display:grid;gap:3px;text-align:left;background:none;border-color:transparent;padding:4px}
+      .dpm-candidate-row strong {overflow-wrap:anywhere}
+      .dpm-session-overview,.dpm-instruction-preview {border-top:1px solid var(--pm-line);margin-top:9px;padding-top:9px;overflow-wrap:anywhere}
+      .dpm-overview-part,.dpm-batch-quote {margin-top:8px}
+      .dpm-session-overview blockquote,.dpm-batch-quote blockquote {white-space:pre-wrap;overflow-wrap:anywhere;
+        margin:4px 0;padding-left:9px;border-left:2px solid var(--pm-line)}
+      .dpm-session-overview summary,.dpm-batch-group summary,.dpm-input-sessions summary {cursor:pointer}
+      .dpm-session-overview details blockquote {max-height:220px;overflow:auto}
+      .dpm-session-overview details {margin:4px 0;background:var(--pm-wash);padding:6px 8px;border-radius:6px}
+      .dpm-session-overview .dpm-overview-part button,.dpm-batch-quote button {padding:3px 6px;font-size:12px}
+      .dpm-transcript .dpm-session-overview {margin:0 0 12px;padding:10px;border:1px solid var(--pm-line);border-radius:8px}
+      .dpm-batch-group,.dpm-input-sessions {padding:8px 10px;overflow-wrap:anywhere}
+      .dpm-input-sessions {border:1px solid var(--pm-line);border-radius:8px}
+      .dpm-input-sessions > div {padding:4px 0}
+      .dpm-confirm-box {max-width:none}
       .dpm-memory {max-width:1050px;margin:0 auto;display:grid;gap:13px}
       .dpm-memory-head {justify-content:space-between}
       .dpm-memory-grid {display:grid;grid-template-columns:145px minmax(0,1fr);gap:14px;align-items:start}
@@ -818,6 +948,8 @@ window.__ModuleLoader__.load({
       .dpm-privacy {border-top:1px solid var(--pm-line);margin-top:15px;padding-top:12px;display:flex;align-items:flex-start;gap:8px;font-size:13px}
       .dpm-privacy small {display:block;margin-top:4px}
       @media(max-width:800px) {
+        .dpm-candidate-grid {grid-template-columns:1fr}
+        .dpm-candidate-list {max-height:42vh}
         .dpm-memory-grid {grid-template-columns:1fr}
         .dpm-memory-types {display:flex;flex-wrap:wrap}
         .dpm-memory-types button {gap:6px}
