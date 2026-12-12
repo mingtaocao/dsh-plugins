@@ -55,7 +55,8 @@ const projectOutput = outputSchema(projectCategories);
 const memoryOutput = outputSchema(memoryCategories);
 export const reviewSchema = z.object({
   id: z.string(),
-  items: z.array(z.object({ id: z.string(), scope, ...textSchema })).max(15),
+  items: z.array(z.object({ id: z.string(), scope, target: z.string().optional(), ...textSchema })).max(15),
+  later: z.array(z.object({ id: z.string(), scope, ...textSchema })).max(15).optional(),
 });
 export const emptyRecap = () => ({ cards: [], seen: {} });
 
@@ -265,15 +266,27 @@ export function approveRecap(recap, review, now = new Date().toISOString(), maxC
   const edits = new Map(review.items.map(item => [item.id, item]));
   const replaced = new Set();
   const accepted = [];
-  for (const { replace, ...proposal } of recap.draft.proposals) {
+  const pending = [];
+  for (const { replace: suggested, ...proposal } of recap.draft.proposals) {
+    const later = maxCards === 600 && review.later?.find(row => row.id === proposal.id);
+    if (later) {
+      pending.push({ ...proposal, ...later, replace: suggested });
+      continue;
+    }
     const edit = edits.get(proposal.id);
     if (!edit) continue;
+    const { target, ...fields } = edit;
+    const replace = maxCards === 600 && target !== undefined ? target || undefined : suggested;
+    const previous = recap.cards.find(card => card.id === replace);
+    if (replace && (!previous || replaced.has(replace))) throw Error("更新目标不存在或重复，请重新选择。");
     if (replace) replaced.add(replace);
-    accepted.push({ scope: recap.cards.find(card => card.id === replace)?.scope, ...proposal, ...edit, id: replace ?? proposal.id });
+    accepted.push({ ...proposal, ...fields, scope: fields.scope ?? proposal.scope ?? previous?.scope, id: replace ?? proposal.id });
   }
   const cards = [...accepted, ...recap.cards.filter(card => !replaced.has(card.id))];
   if (maxCards === 600) checkDuplicates(cards, new Set(accepted.map(card => card.id)));
   if (cards.length > maxCards) throw Error("已达到 " + maxCards + " 条保存上限。请先整理旧记录。");
+  if (pending.length) return { ...recap, cards, updatedAt: now,
+    draft: { ...recap.draft, id: randomUUID(), proposals: pending } };
   return { ...(recap.bundles && { bundles: recap.bundles }), cards, seen: { ...recap.seen, ...recap.draft.seen }, updatedAt: now };
 }
 

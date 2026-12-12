@@ -190,9 +190,11 @@ window.__ModuleLoader__.load({
     }
 
     function Draft({ draft, cards, open, busy, action, types = categories, personal = false }) {
-      const [items, setItems] = useState(() => draft.proposals.map(row => ({ ...row, accepted: !row.replace })));
+      const [items, setItems] = useState(() => draft.proposals.map(row => ({ ...row, accepted: !personal && !row.replace, target: row.replace ?? "" })));
       const edit = (id, patch) => setItems(current => current.map(row => row.id === id ? { ...row, ...patch } : row));
       const chosen = items.filter(row => row.accepted);
+      const later = personal ? items.filter(row => !row.accepted && !row.ignore) : [];
+      const fields = ({ id, title, detail, scope }) => ({ id, title, detail, scope });
       return h("section", { className: "dpm-draft", "aria-label": "回顾草稿" },
         h("div", { className: "dpm-recap-top dpm-row" },
           h("div", null, h("h2", null, personal ? "核对记忆草稿" : "核对回顾草稿"),
@@ -207,11 +209,23 @@ window.__ModuleLoader__.load({
             h("small", null, row.count, " 条用户消息")))),
         !items.length && h("p", null, personal ? "这批会话没有可长期保留的经验、规则或做法。" : "这批会话没有可补充的决定、进展或待跟进事项。"),
         items.map(row => {
-          const previous = cards.find(card => card.id === row.replace);
+          const previous = cards.find(card => card.id === row.target);
+          const same = personal && cards.find(card => (card.scope || "") === (row.scope ?? previous?.scope ?? "") &&
+            card.title.toLowerCase() === row.title.trim().toLowerCase());
           return h("article", { className: "dpm-draft-item", key: row.id },
             h("label", { className: "dpm-row dpm-draft-check" },
+              personal ? h("select", { "aria-label": "审核决定", value: row.accepted ? "accept" : row.ignore ? "ignore" : "later",
+                disabled: busy, onChange: e => edit(row.id, { accepted: e.target.value === "accept", ignore: e.target.value === "ignore" }) },
+                h("option", { value: "later" }, "稍后处理"), h("option", { value: "accept" }, "接受"),
+                h("option", { value: "ignore" }, "忽略")) :
               h("input", { type: "checkbox", checked: row.accepted, disabled: busy, onChange: e => edit(row.id, { accepted: e.target.checked }) }),
               h("strong", null, (previous ? "更新 · " : "") + types[row.category].label)),
+            same && h("small", null, same.detail === row.detail ? "已有相同记忆，可忽略。" : "同名冲突，请选择更新或改名。"),
+            personal && h("select", { "aria-label": "保存方式", disabled: busy, value: row.target,
+              onChange: e => edit(row.id, { target: e.target.value, scope: cards.find(c => c.id === e.target.value)?.scope || "" }) },
+              h("option", { value: "" }, "新增记忆"),
+              cards.filter(card => card.id === row.replace || card.id === same?.id || card.id === row.target)
+                .map(card => h("option", { key: card.id, value: card.id }, "更新 · " + card.title + " · " + scopeLabel(card.scope)))),
             personal && h(Scope, { value: row.scope ?? previous?.scope, change: scope => edit(row.id, { scope }) }),
             previous && h("div", { className: "dpm-previous" },
               h("strong", null, "现有记录 · ", previous.title), h("p", null, previous.detail),
@@ -223,11 +237,12 @@ window.__ModuleLoader__.load({
             h(Evidence, { refs: row.evidence, open }));
         }),
         h("div", { className: "dpm-draft-submit dpm-row" },
-          chosen.length < items.length && h("small", null, "未选中的条目不会保存，本批消息仍会记为已处理。"),
-          h("button", { className: "dpm-primary", disabled: busy || chosen.some(row => !row.title.trim() || !row.detail.trim()),
+          personal && h("small", null, "保留待审 " + later.length + " · 忽略 " + items.filter(row => row.ignore).length),
+          !personal && chosen.length < items.length && h("small", null, "未选中的条目不会保存，本批消息仍会记为已处理。"),
+          h("button", { className: "dpm-primary", disabled: busy || [...chosen, ...later].some(row => !row.title.trim() || !row.detail.trim()),
             onClick: () => action("recap-save", { review: { id: draft.id,
-              items: chosen.map(({ id, title, detail, scope }) => ({ id, title, detail, scope })) } }) },
-            chosen.length ? "保存 " + chosen.length + (personal ? " 条记忆" : " 条回顾") : "标记这批已处理")));
+              later: later.map(fields), items: chosen.map(row => personal ? { ...fields(row), target: row.target } : fields(row)) } }) },
+            chosen.length ? "保存 " + chosen.length + (personal ? " 条记忆" : " 条回顾") : later.length ? "保存待审草稿" : "标记这批已处理")));
     }
 
     function Recap({ project, projects, chooseProject, open }) {
@@ -430,10 +445,10 @@ window.__ModuleLoader__.load({
                 h("blockquote", null, sample.excerpt))) : h("p", null, "这个 session 暂无待处理的用户指令。")))));
     }
 
-    function Memory({ seed, clearSeed, version, counts, target, clearTarget, open, changed }) {
+    function Memory({ extracting, navigate, seed, clearSeed, version, counts, target, clearTarget, open, changed }) {
       const pending = useRequest("memory-get", { version });
       const [current, setCurrent] = useState(null);
-      const [mode, setMode] = useState("library");
+      const setMode = mode => navigate(mode === "library" ? "memory" : "extract");
       const [category, setCategory] = useState("");
       const [visible, setVisible] = useState(12);
       const [query, setQuery] = useState("");
@@ -454,7 +469,7 @@ window.__ModuleLoader__.load({
       const bundles = memory?.bundles ?? [];
       const shown = cards.filter(card => (!category || card.category === category) &&
         (card.title + " " + card.detail).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
-      const view = target && mode === "library" ? memory?.draft ? "review" : "prepare" : mode;
+      const view = extracting ? memory?.draft ? "review" : "prepare" : "library";
       const modelName = memory?.model;
 
       async function act(op, input) {
@@ -469,7 +484,7 @@ window.__ModuleLoader__.load({
             setStatus(result.unreadable ? "没有新消息，另有 " + result.unreadable + " 个会话读取失败。" : "所选范围没有新的消息。");
           } else if (op === "recap-save" || op === "recap-discard") {
             setMode("library"); clearTarget();
-            if (op === "recap-save") setStatus("这批整理已完成。");
+            if (op === "recap-save") setStatus(result.draft ? "还有 " + result.draft.proposals.length + " 条草稿待审核。" : "这批整理已完成。");
           }
           if (op === "memory-create") { setCategory(""); setQuery(""); setStatus("记忆已保存。"); }
           if (op === "memory-edit" || op === "memory-create") setEditing(null);
@@ -681,10 +696,12 @@ window.__ModuleLoader__.load({
               } }, "项目回顾"))))),
         h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },
           h("button", { "aria-pressed": view === "memory", onClick: () => setView("memory") }, "记忆库"),
+          h("button", { "aria-pressed": view === "extract", onClick: () => setView("extract") }, "记忆提炼"),
+          h("button", { "aria-pressed": view === "recap", onClick: () => setView("recap") }, "项目回顾"),
           h("button", { "aria-pressed": view === "library", onClick: () => setView("library") }, "会话收件箱",
             overview && h("small", null, overview.overall))),
-        h("div", { hidden: view !== "memory" },
-          h(Memory, { seed, clearSeed: () => setSeed(null), version, counts: overview?.counts ?? {}, target: memoryTarget,
+        h("div", { hidden: view !== "memory" && view !== "extract" },
+          h(Memory, { extracting: view === "extract", navigate: setView, seed, clearSeed: () => setSeed(null), version, counts: overview?.counts ?? {}, target: memoryTarget,
             clearTarget: () => setMemoryTarget(null), open: openEvidence, changed: refresh })),
         h("div", { className: "dpm-recap-view", hidden: view !== "recap" },
           overview && h(Recap, { project: recapProject || overview.defaultProject || "",
@@ -749,7 +766,7 @@ window.__ModuleLoader__.load({
                 h("div", { className: "dpm-row dpm-meta" }, h(Source, { id: detail.source }), h("time", null, day(detail.at)),
                   detail.project && h("span", { title: detail.project }, projectName(detail.project)), h("span", null, detail.messages, " 条消息")),
                 h("div", { className: "dpm-row dpm-detail-actions" },
-                  h("button", { onClick: () => { setMemoryTarget(detail); setView("memory"); } }, "提炼此会话"),
+                  h("button", { onClick: () => { setMemoryTarget(detail); setView("extract"); } }, "提炼此会话"),
                   h("button", { onClick: () => setSelection(null) }, "收起原文"),
                   detail.source === "dsh" && h("button", { className: "dpm-primary", onClick: () => action(() => openDsh(externalId(detail))) }, "打开原会话 ↗"),
                   sourceLink && h("a", { className: "dpm-button", href: sourceLink, target: "_blank", rel: "noreferrer" }, "打开原会话 ↗"),
