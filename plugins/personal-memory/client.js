@@ -166,6 +166,7 @@ window.__ModuleLoader__.load({
     };
 
     function Evidence({ refs, open }) {
+      if (!refs.length) return h("small", null, "手动添加");
       return h("details", { className: "dpm-evidence" },
         h("summary", null, refs.length === 1 ? "查看出处" : "查看 " + refs.length + " 条出处"),
         refs.map(ref => h("div", { className: "dpm-citation", key: ref.sessionId + ":" + ref.position },
@@ -412,7 +413,7 @@ window.__ModuleLoader__.load({
                 h("blockquote", null, sample.excerpt))) : h("p", null, "这个 session 暂无待处理的用户指令。")))));
     }
 
-    function Memory({ version, counts, target, clearTarget, open, changed }) {
+    function Memory({ seed, clearSeed, version, counts, target, clearTarget, open, changed }) {
       const pending = useRequest("memory-get", { version });
       const [current, setCurrent] = useState(null);
       const [mode, setMode] = useState("library");
@@ -425,6 +426,9 @@ window.__ModuleLoader__.load({
       const [problem, setProblem] = useState("");
       const request = useRef(null);
       useEffect(() => () => request.current?.abort(), []);
+      useEffect(() => {
+        if (seed) { setEditing(seed); clearSeed(); closePrepare(); }
+      }, [seed]);
       const memory = current ?? pending.value;
       const cards = memory?.cards ?? [];
       const shown = cards.filter(card => (!category || card.category === category) &&
@@ -446,7 +450,8 @@ window.__ModuleLoader__.load({
             setMode("library"); clearTarget();
             if (op === "recap-save") setStatus("这批整理已完成。");
           }
-          if (op === "memory-edit") setEditing(null);
+          if (op === "memory-create") { setCategory(""); setQuery(""); setStatus("记忆已保存。"); }
+          if (op === "memory-edit" || op === "memory-create") setEditing(null);
           if (op !== "memory-generate" || result.draft) changed();
         } catch (error) {
           if (!controller.signal.aborted) setProblem(error.message);
@@ -471,6 +476,8 @@ window.__ModuleLoader__.load({
         h("div", { className: "dpm-memory-head dpm-row" },
           h("h2", null, view === "review" ? "审核提炼结果" : view === "prepare" ? "提炼会话" : "已沉淀的记忆"),
           h("div", { className: "dpm-row" },
+            view === "library" && h("button", { disabled: !memory || !!running || !!editing,
+              onClick: () => setEditing({ id: "", title: "", detail: "", category: category || "experience" }) }, "新建记忆"),
             view === "library" && h("label", { className: "dpm-row" },
               h("input", { type: "checkbox", disabled: !memory || !!running, checked: !!memory?.allowRecall,
                 onChange: e => act("memory-permission", { enabled: e.target.checked }) }), "允许 AI 检索已确认记忆"),
@@ -498,10 +505,11 @@ window.__ModuleLoader__.load({
           h("div", { className: "dpm-memory-list" },
             cards.length > 0 && h("input", { className: "dpm-memory-search", type: "search", value: query,
               "aria-label": "搜索已保存记忆", placeholder: "搜索标题或正文", onChange: e => { setQuery(e.target.value); setVisible(12); } }),
-            shown.slice(0, visible).map(card => h("article", { key: card.id, className: "dpm-memory-card" },
+            (editing?.id === "" ? [editing, ...shown.slice(0, visible)] : shown.slice(0, visible)).map(card => h("article", { key: card.id, className: "dpm-memory-card" },
               editing?.id === card.id ? h("form", { className: "dpm-memory-edit", onSubmit: event => {
-                event.preventDefault(); act("memory-edit", { item: editing });
+                event.preventDefault(); act(editing.id ? "memory-edit" : "memory-create", { item: editing, ref: editing.ref });
               } },
+                editing.ref && h("small", null, "来源 · " + editing.title + (editing.clipped ? "（已截取前 600 字，请核对）" : "")),
                 h("select", { value: editing.category, "aria-label": "记忆类别", onChange: e => setEditing({ ...editing, category: e.target.value }) },
                   Object.entries(memoryTypes).map(([key, type]) => h("option", { key, value: key }, type.label))),
                 h("input", { value: editing.title, "aria-label": "记忆标题", required: true, maxLength: 120,
@@ -538,6 +546,7 @@ window.__ModuleLoader__.load({
 
     function Panel({ openDsh }) {
       const [view, setView] = useState("memory");
+      const [seed, setSeed] = useState(null);
       const [memoryTarget, setMemoryTarget] = useState(null);
       const [recapProject, setRecapProject] = useState("");
       const [assignProject, setAssignProject] = useState(null);
@@ -623,7 +632,7 @@ window.__ModuleLoader__.load({
           h("button", { "aria-pressed": view === "library", onClick: () => setView("library") }, "会话收件箱",
             overview && h("small", null, overview.overall))),
         h("div", { hidden: view !== "memory" },
-          h(Memory, { version, counts: overview?.counts ?? {}, target: memoryTarget,
+          h(Memory, { seed, clearSeed: () => setSeed(null), version, counts: overview?.counts ?? {}, target: memoryTarget,
             clearTarget: () => setMemoryTarget(null), open: openEvidence, changed: refresh })),
         h("div", { className: "dpm-recap-view", hidden: view !== "recap" },
           overview && h(Recap, { project: recapProject || overview.defaultProject || "",
@@ -730,6 +739,12 @@ window.__ModuleLoader__.load({
                   h("div", { className: "dpm-row dpm-message-head" },
                     h("strong", null, message.role === "user" ? "你" : "助手"),
                     h("small", null, "#", message.position),
+                    h("button", { onClick: () => {
+                      setSeed({ id: "", category: "experience", title: detail.title.slice(0, 120),
+                        detail: message.text.slice(0, 600), clipped: message.text.length > 600,
+                        ref: { sessionId: detail.id, position: message.position } });
+                      setView("memory");
+                    } }, "存为记忆"),
                     h("button", { onClick: () => action(async () => {
                       await navigator.clipboard.writeText(message.text); setStatus("已复制消息 #" + message.position);
                     }) }, "复制")),

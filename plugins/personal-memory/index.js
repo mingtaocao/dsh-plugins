@@ -293,6 +293,16 @@ export async function apply(ctx) {
       return { previewId, external, model: selection?.model ?? null, scanned: refs.size, remaining, unreadable, groups: previewMessages(refs) };
     }
     if (op === "generate") return generate(project, input, signal);
+    let citation;
+    if (personal && op === "create" && input.ref) {
+      const { sessionId, position } = input.ref;
+      const source = data.sessions.find(row => row.id === sessionId) ??
+        (await titles((await catalog(signal)).filter(row => row.id === sessionId), signal))[0];
+      const transcript = source && await readHistory(source);
+      const message = transcript?.messages.find((m, i) => (m.position ?? i + 1) === position);
+      if (!message) throw Error("原消息不可用，请刷新。");
+      citation = { sessionId, position, title: source.title, at: message.at || source.at, excerpt: message.text.slice(0, 900) };
+    }
     return write(async () => {
       const latest = domain.global.get();
       const current = readRecap(latest, project);
@@ -301,7 +311,14 @@ export async function apply(ctx) {
         return { ...recapView(current), allowRecall: input.enabled };
       }
       let next;
-      if (op === "save") {
+      if (personal && op === "create") {
+        const parsed = memoryEditSchema.safeParse({ ...input.item, id: randomUUID() });
+        if (!parsed.success) throw Error("请填写有效标题和正文。");
+        if (current.cards.length >= 600) throw Error("已达到 600 条上限。");
+        const at = new Date().toISOString();
+        const card = { ...parsed.data, at, origin: citation ? "message" : "manual", evidence: citation ? [citation] : [] };
+        next = { ...current, cards: [card, ...current.cards], updatedAt: at };
+      } else if (op === "save") {
         const review = reviewSchema.safeParse(input.review);
         if (!review.success) throw Error("每条回顾需要标题和正文，并须符合长度限制。");
         next = approveRecap(current, review.data, undefined, personal ? 600 : 120);

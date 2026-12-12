@@ -17,7 +17,8 @@ const textSchema = {
 };
 const cardSchema = z.object({
   id: z.string(), category: categorySchema, ...textSchema,
-  evidence: z.array(evidenceSchema).min(1).max(4), at: z.string(),
+  origin: z.enum(["manual", "message"]).optional(),
+  evidence: z.array(evidenceSchema).max(4), at: z.string(),
 });
 const proposalSchema = cardSchema.extend({ replace: z.string().optional() });
 export const recapSchema = z.object({
