@@ -13,6 +13,14 @@ window.__ModuleLoader__.load({
       codex: { name: "Codex", color: "#475569" },
     };
     const projectName = path => path.split(/[\\/]/u).filter(Boolean).at(-1) || path;
+    function projectLabels(paths) {
+      const counts = new Map();
+      for (const path of paths) {
+        const name = projectName(path);
+        counts.set(name, (counts.get(name) || 0) + 1);
+      }
+      return path => counts.get(projectName(path)) > 1 ? path : projectName(path);
+    }
     const day = value => value?.slice(0, 10) || "日期未知";
     const recent = days => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
     const externalId = row => row.id.slice(row.source.length + 1);
@@ -401,6 +409,7 @@ window.__ModuleLoader__.load({
     }
 
     function Recap({ active, scanning, browse, create, version, project, projects, chooseProject, open }) {
+      const projectLabel = projectLabels(projects);
       const timeline = useDiscovery(project || null, version, active);
       const pending = useRequest("recap-get", project && { project });
       const [override, setOverride] = useState(null);
@@ -436,7 +445,7 @@ window.__ModuleLoader__.load({
           h("select", { "aria-label": "回顾项目", value: project, disabled: !!running,
             onChange: e => { setFeedback(null); setOverride(null); setIncludeExternal(false); chooseProject(e.target.value); } },
             h("option", { value: "", disabled: true }, "选择项目"),
-            projects.map(path => h("option", { key: path, value: path, title: path }, projectName(path))))),
+            projects.map(path => h("option", { key: path, value: path, title: path }, projectLabel(path))))),
         feedback && h("p", { className: feedback.error ? "dpm-error" : "dpm-status",
           role: feedback.error ? "alert" : "status" }, feedback.text),
         active && project && h(ProjectBrief, { key: "brief:" + project, project, timeline, recap, layers: pending.value?.layers, open, create, act, running }),
@@ -1097,13 +1106,15 @@ window.__ModuleLoader__.load({
         items.filter(item => !kind || item.kind === kind);
       const recentRows = sessions.filter(row => row.at >= recent(6));
       const projects = new Set(recentRows.map(row => row.project).filter(Boolean));
-      return h("section", { className: "pm-block" },
+      if (brief && !items.length && !failed && !data.error) return null;
+      return h("section", { className: "pm-block pm-discoveries" },
         h("div", { className: "dpm-row pm-between" },
           h("h3", null, brief ? repeated.length ? "反复出现的问题 · " + repeated.length : "近期线索" : "智能发现"),
-          brief && h("button", { onClick: () => navigate("discover") }, "查看全部 ", items.length, " 条 →")),
-        h("small", null, "最近 ", sessions.length, " 个会话 · 其中近 7 天涉及 ", projects.size, " 个项目",
+          brief && h("button", { className: "pm-link", onClick: () => navigate("discover") }, "全部线索 →")),
+        brief && (failed || data.error) ? h("small", null, data.error || "有 " + failed + " 个会话读取失败") :
+        !brief && h("small", null, "最近 ", sessions.length, " 个会话 · 其中近 7 天涉及 ", projects.size, " 个项目",
           data.value.pending ? " · 后台更新 " + data.value.pending : "", data.error,
-          failed ? " · 读取失败 " + failed : "", brief && repeated.length ? " · 提及次数不代表问题仍未解决" : " · 待跟进仅表示未见完成记录"),
+          failed ? " · 读取失败 " + failed : "", " · 线索需核实，提及次数不代表问题仍未解决"),
         !brief && patterns.length > 0 && h("button", { className: "pm-notice", "aria-pressed": kind === "跨会话",
           onClick: () => { choose(kind === "跨会话" ? "" : "跨会话"); more(10); } },
           "跨会话偏好与做法 · ", patterns.length, " 组　其中 ",
@@ -1119,7 +1130,7 @@ window.__ModuleLoader__.load({
         filtered.slice(0, brief ? 3 : limit).map(item => {
           const ref = item.refs[0];
           return h("details", { key: item.kind + item.text, className: "pm-finding" },
-            h("summary", null, h("strong", null, item.pattern || item.kind), "　", item.text.slice(0, 90), item.text.length > 90 && "…",
+            h("summary", null, !(brief && repeated.length) && h("strong", null, item.pattern || item.kind, "　"), item.text.slice(0, brief ? 48 : 90), item.text.length > (brief ? 48 : 90) && "…",
               h("small", null, "　", item.refs.length, " 个会话 · ", new Set(item.refs.map(r => r.source)).size, " 个来源")),
             h("p", null, item.text),
             item.pattern && h("small", null, "多次提及不代表已验证或适用于所有项目，请逐条核对。"),
@@ -1149,21 +1160,21 @@ window.__ModuleLoader__.load({
       if (!tasks.length && !reviews.length) return null;
       function group(id, title, rows, render) {
         if (!rows.length) return null;
-        return h("section", { className: "pm-block" },
-          h("div", { className: "dpm-row pm-between" }, h("h3", null, title), h("strong", null, rows.length)),
-          rows.slice(0, expanded[id] ? rows.length : 3).map(render),
-          rows.length > 3 && h("button", { onClick: () => expand({ ...expanded, [id]: !expanded[id] }) },
-            expanded[id] ? "收起" : "查看其余 " + (rows.length - 3) + " 条"));
+        return h("section", { className: "pm-queue" },
+          h("div", { className: "dpm-row" }, h("h3", null, title), h("strong", { className: "pm-badge" }, rows.length)),
+          rows.slice(0, expanded[id] ? rows.length : 2).map(render),
+          rows.length > 2 && h("button", { className: "pm-link", onClick: () => expand({ ...expanded, [id]: !expanded[id] }) },
+            expanded[id] ? "收起" : "查看其余 " + (rows.length - 2) + " 条"));
       }
-      return h("section", { className: "pm-columns pm-attention", "aria-label": "需要处理" },
+      return h("section", { className: "pm-block pm-attention", "aria-label": "需要处理" },
         group("tasks", "待跟进", tasks, task =>
-          h("article", { key: JSON.stringify([task.project, task.id]), className: "pm-finding" },
-            h("small", null, task.project, " · ", day(task.at)),
-            h("p", null, h("b", null, task.title), task.title !== task.detail && "　" + task.detail),
-            h("div", { className: "dpm-row" },
-              h("button", { onClick: () => project(task.project) }, task.blocked ? "先审核项目草稿" : "查看项目"),
-              !task.blocked && h("button", { disabled: busy, onClick: () => run("recap-complete", {
-                project: task.project, id: task.id, revision: task.revision, done: true }) }, "标记完成")))),
+          h("article", { key: JSON.stringify([task.project, task.id]), className: "pm-task" },
+            h("div", null, task.title === task.detail ? h("b", null, task.title) :
+              h("details", null, h("summary", null, h("b", null, task.title)), h("p", null, task.detail)),
+              h("button", { className: "pm-link", title: task.project, onClick: () => project(task.project) },
+                task.blocked ? "先审核项目草稿" : projectName(task.project), " · ", day(task.at), " →")),
+            !task.blocked && h("button", { disabled: busy, onClick: () => run("recap-complete", {
+              project: task.project, id: task.id, revision: task.revision, done: true }) }, "标记完成"))),
         group("reviews", "记忆待复核", reviews, card =>
           h("details", { key: card.id, className: "pm-finding" },
             h("summary", null, h("b", null, card.title), " · ", scopeLabel(card.scope)),
@@ -1283,39 +1294,57 @@ window.__ModuleLoader__.load({
               h("span", null, r.title), h("small", null, day(r.at), " · ", projectName(r.project)))))));
     }
 
-    function Home({ refresh, overview, browse, navigate, project, insights }) {
+    function Home({ refresh, overview, browse, navigate, project, insights, showSources }) {
       const info = overview.dashboard;
       const week = info.weekly;
       const [term, setTerm] = useState("");
-      return h("div", { className: "pm-home" },
+      const empty = !overview.overall && !overview.scan?.active;
+      const label = projectLabels(overview.projects);
+      return h("div", { className: "pm-home pm-dashboard" },
         h("form", { className: "dpm-search dpm-row", onSubmit: e => { e.preventDefault(); browse({ query: term.trim() }); } },
-          h("input", { type: "search", maxLength: 240, placeholder: "找回一次讨论、项目或原话", "aria-label": "搜索全部会话",
+          h("input", { type: "search", maxLength: 240, placeholder: "搜项目、讨论或一句原话", "aria-label": "搜索全部会话",
             value: term, onChange: e => setTerm(e.target.value) }),
           h("button", { className: "dpm-primary" }, "搜索会话")),
-        week.count > 0 && h("div", { className: "pm-week dpm-row" },
-          h("strong", null, "近 7 天"),
-          h("span", null, week.sources, " 个来源 · ", week.count, " 个会话 · ", week.projects, " 个项目"),
-          week.top && h("button", { title: week.top[0], onClick: () => browse({project:week.top[0], since:recent(6)}) },
-            "讨论最多 · ", projectName(week.top[0]), "（", week.top[1], "）→"),
-          h("button", { onClick: () => navigate("profile") }, "查看周期总结 →")),
-        info.pending !== null && h("button", { className: "pm-notice", onClick: () => navigate("extract") },
-          info.pending ? info.pending + " 条记忆草稿待审核 →" : "查看上次提炼结果 →"),
-        h(Attention, { project, create: insights.create, refresh }),
-        h(Discoveries, { ...insights, brief: true }),
-        h("div", { className: "pm-columns" },
-          h(Activity, { info, browse }),
-          h("section", { className: "pm-block" }, h("h3", null, "继续上次"),
-            !overview.rows.length && h("p", null, overview.scan?.active ? "正在查找本机会话…" : "暂无会话。打开「会话来源」检查本机目录或导入导出文件。"),
-            overview.rows.slice(0, 4).map(row => h("button", { key: row.id, className: "pm-line",
-              onClick: () => browse({ id: row.id }) }, h("span", null, row.title), h(Source, { id: row.source }))))),
-        h("section", { className: "pm-block" },
-          h("div", { className: "dpm-row pm-between" }, h("h3", null, "最近项目"),
-            h("button", { onClick: () => navigate("memory") }, info.memories, " 条已确认记忆 →")),
-          !overview.scan?.active && !info.projects.length && h("small", null, "有工作目录或项目标签的会话将在这里汇总。"),
-          info.projects.slice(0, 5).map(p => h("div", { key: p.path, className: "dpm-row pm-project" },
-            h("button", { title: p.path, onClick: () => project(p.path) }, projectName(p.path)),
-            Object.entries(p.counts).map(([id, n]) => h("button", { key: id, onClick: () => browse({ project: p.path, source: id }) },
-              h(Source, { id }), " ", n)), h("button", { onClick: () => browse({ project: p.path }) }, p.total, " 个会话 →")))));
+        empty ? h("section", { className: "pm-block pm-welcome" },
+          h("h2", null, "从第一条会话开始"),
+          h("p", null, "还没有发现可读的会话。可以查看本机日志目录的识别结果，或导入其他来源。"),
+          h("div", { className: "dpm-row" }, h("button", { className: "dpm-primary", onClick: showSources }, "检查会话来源"),
+            h("button", { onClick: () => navigate("memory") }, "打开记忆库")) ) :
+          h("div", { className: "pm-week dpm-row" },
+            h("strong", null, "近 7 天"),
+            h("span", null, week.count, " 个会话 · ", week.projects, " 个项目 · ", week.sources, " 个来源"),
+            week.top && h("button", { className: "pm-top-project", title: week.top[0],
+              onClick: () => browse({ project: week.top[0], since: recent(6) }) },
+              "最活跃 · ", label(week.top[0]), "（", week.top[1], "）"),
+            h("button", { className: "pm-link", onClick: () => navigate("profile") }, "周期总结 →")),
+        h("div", { className: "pm-board" },
+          h("div", { className: "pm-stack-col" },
+            info.pending !== null && h("button", { className: "pm-notice", onClick: () => navigate("extract") },
+              info.pending ? info.pending + " 条记忆草稿待审核 →" : "查看上次提炼结果 →"),
+            h(Attention, { project, create: insights.create, refresh }),
+            !empty && h(Discoveries, { ...insights, brief: true }),
+            !empty && h(Activity, { info, browse })),
+          h("div", { className: "pm-stack-col" },
+            !empty && h("section", { className: "pm-block pm-resume" },
+              h("div", { className: "dpm-row pm-between" }, h("h3", null, "继续上次"),
+                h("button", { className: "pm-link", onClick: () => browse() }, "全部会话 →")),
+              !overview.rows.length && h("small", null, "正在查找本机会话…"),
+              overview.rows.slice(0, 4).map(row => h("button", { key: row.id, className: "pm-resume-row",
+                title: row.title, onClick: () => browse({ id: row.id }) },
+                h("b", null, row.title), h("small", null, day(row.at)),
+                h("span", { className: "dpm-row" }, h(Source, { id: row.source }),
+                  row.project && h("small", { title: row.project }, label(row.project)))))),
+            info.projects.length > 0 && h("section", { className: "pm-block pm-recent" },
+              h("div", { className: "dpm-row pm-between" }, h("h3", null, "最近项目"),
+                h("button", { className: "pm-link", onClick: () => navigate("recap") }, "项目空间 →")),
+              info.projects.slice(0, 4).map(p => h("div", { key: p.path, className: "pm-project" },
+                h("button", { title: p.path, onClick: () => project(p.path) }, label(p.path)),
+                h("button", { className: "pm-link", onClick: () => browse({ project: p.path }) }, p.total, " 个会话"),
+                h("div", { className: "dpm-row" }, Object.entries(p.counts).map(([id, n]) =>
+                  h("button", { key: id, onClick: () => browse({ project: p.path, source: id }) }, h(Source, { id }), " ", n)))))),
+            h("div", { className: "dpm-row pm-between pm-shortcuts" },
+              h("button", { className: "pm-link", onClick: () => navigate("memory") }, info.memories, " 条已确认记忆 →"),
+              h("button", { onClick: () => navigate("extract") }, "记忆提炼")))));
     }
 
     function Panel({ openDsh }) {
@@ -1325,6 +1354,8 @@ window.__ModuleLoader__.load({
 
     function Workspace({ openDsh, restored }) {
       const [view, setView] = useState("home");
+      const panel = useRef(null);
+      React.useLayoutEffect(() => { panel.current.scrollTop = 0; }, [view]);
       const [dateFilter, setDateFilter] = useState("");
       const [seed, setSeed] = useState(null);
       const [memoryTarget, setMemoryTarget] = useState(null);
@@ -1433,7 +1464,7 @@ window.__ModuleLoader__.load({
       function filter(set, value) { set(value); resetSelection(); }
       function select(row, position) {
         setSelection({ id: row.id, position }); setNote(null);
-        if (matchMedia("(max-width: 800px)").matches) requestAnimationFrame(() => reader.current?.scrollIntoView({ block: "start" }));
+        if (panel.current.clientWidth <= 800) panel.current.scrollTop = 0;
       }
       async function action(run) {
         setBusy(true); setError(""); setStatus("");
@@ -1444,6 +1475,7 @@ window.__ModuleLoader__.load({
       const discoveries = useDiscovery("", version, ["home", "discover"].includes(view));
       const insights = { data: discoveries, navigate: setView, open: openEvidence, browse,
         create: item => { setSeed(item); setView("memory"); } };
+      const projectLabel = React.useMemo(() => projectLabels(overview?.projects ?? []), [overview]);
       const currentSource = sources[source]?.name;
       const count = active.value?.total;
       const savedIds = overview?.saved ?? [];
@@ -1453,7 +1485,7 @@ window.__ModuleLoader__.load({
           detail.source === "claude" ? "https://claude.ai/chat/" + externalId(detail) :
             detail.source === "deepseek" ? "https://chat.deepseek.com/a/chat/s/" + externalId(detail) : null);
 
-      return h("section", { className: "dpm" },
+      return h("section", { className: "dpm", ref: panel },
         h("style", null, css),
         citation && h(Context, { citation, close: () => openEvidence(null) }),
         h("datalist", { id: "dpm-paths" }, overview?.recapProjects?.map(path => h("option", { key: path, value: path }))),
@@ -1463,6 +1495,14 @@ window.__ModuleLoader__.load({
             h("button", { className: "dpm-icon", "aria-label": "刷新会话库", title: "重新扫描本机目录并刷新会话库", disabled: busy, onClick: () => action(rescan) }, "↻"),
             h("button", { onClick: () => setImportSource("chatgpt") }, "会话来源"),
             h("button", { "aria-pressed": view === "backup", onClick: () => setView("backup") }, "数据管理"))),
+        h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },
+          [["home", "概览"], ["library", "会话收件箱"], ["recap", "项目空间"], ["memory", "记忆库"], ["discover", "智能发现"]]
+            .map(([id, name]) => h("button", { key: id,
+              "aria-pressed": view === id || (id === "memory" && view === "extract") || (id === "discover" && view === "profile"),
+              onClick: () => setView(id) }, name, id === "library" && overview && h("small", null, overview.overall)))),
+        (view === "discover" || view === "profile") && h("div", { className: "dpm-row", role: "group", "aria-label": "洞察视图" },
+          h("button", { "aria-pressed": view === "discover", onClick: () => setView("discover") }, "会话线索"),
+          h("button", { "aria-pressed": view === "profile", onClick: () => setView("profile") }, "知识画像")),
         overview?.scan?.active && view !== "backup" && h("small", { role: "status" },
           "正在后台扫描本机会话 · 已检查 ", overview.scan.checked, " 个文件，已解析 ", overview.scan.parsed, " 个"),
         overview?.scan?.error && h("small", { role: "alert" }, overview.scan.error),
@@ -1471,19 +1511,10 @@ window.__ModuleLoader__.load({
           h(Storage, { refresh }), h(Backup, { restored })),
         auto?.sources.length > 0 && view !== "backup" && h("small", { role: "status" },
           auto.paused ? "自动分析已暂停，请在数据管理中重新授权。" : "自动分析已开启 · " + (autoMessage || auto.model)),
-        h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },
-          h("button", { "aria-pressed": view === "home", onClick: () => setView("home") }, "概览"),
-          h("button", { "aria-pressed": view === "discover", onClick: () => setView("discover") }, "智能发现"),
-          h("button", { "aria-pressed": view === "profile", onClick: () => setView("profile") }, "知识画像"),
-          h("button", { "aria-pressed": view === "memory", onClick: () => setView("memory") }, "记忆库"),
-          h("button", { "aria-pressed": view === "extract", onClick: () => setView("extract") }, "记忆提炼"),
-          h("button", { "aria-pressed": view === "recap", onClick: () => setView("recap") }, "项目空间"),
-          h("button", { "aria-pressed": view === "library", onClick: () => setView("library") }, "会话收件箱",
-            overview && h("small", null, overview.overall))),
         view === "discover" && h(Discoveries, insights),
         view === "profile" && h(Profile, { version, open: openEvidence,
           project: path => { setRecapProject(path); setView("recap"); } }),
-        view === "home" && (overview ? h(Home, { refresh, overview, insights, browse, navigate: setView,
+        view === "home" && (overview ? h(Home, { refresh, overview, insights, browse, navigate: setView, showSources: () => setImportSource("chatgpt"),
           project: path => { setRecapProject(path); setView("recap"); } }) : h("p", null, library.error || "正在汇总会话…")),
         h("div", { hidden: view !== "memory" && view !== "extract" },
           h(Memory, { extracting: view === "extract", navigate: setView, seed, clearSeed: () => setSeed(null), version, counts: overview?.counts ?? {}, target: memoryTarget,
@@ -1493,8 +1524,9 @@ window.__ModuleLoader__.load({
             projects: overview.recapProjects ?? [], chooseProject: setRecapProject, open: openEvidence }),
           !overview && h("p", { className: "dpm-empty-line", role: library.error ? "alert" : "status" }, library.error || "正在读取项目…")),
         view === "library" && h(React.Fragment, null,
-        overview && h("details", null, h("summary", null, "会话活动与来源"), h(Activity, { info: overview.dashboard, browse })),
-        dateFilter && h("button", { onClick: () => filter(setDateFilter, "") }, dateFilter, " ×"),
+        selected && h("button", { className: "pm-return", onClick: () => setSelection(null) }, "← 返回会话列表"),
+        overview && h("details", { className: "pm-inbox-chart" }, h("summary", null, "会话活动与来源"), h(Activity, { info: overview.dashboard, browse })),
+        dateFilter && h("button", { className: "pm-date-filter", onClick: () => filter(setDateFilter, "") }, dateFilter, " ×"),
         h("form", { className: "dpm-search dpm-row", onSubmit: event => {
           event.preventDefault(); filter(setSubmitted, query.trim());
         } },
@@ -1511,10 +1543,12 @@ window.__ModuleLoader__.load({
             h("button", { "aria-pressed": saved, onClick: () => filter(setSaved, !saved) }, "收藏"),
             h("select", { value: project, "aria-label": "项目或工作区", onChange: e => filter(setProject, e.target.value) },
               h("option", { value: "" }, "全部项目"),
-              (overview?.projects ?? []).map(path => h("option", { key: path, value: path, title: path }, projectName(path)))),
+              (overview?.projects ?? []).map(path => h("option", { key: path, value: path, title: path }, projectLabel(path)))),
             h("button", { "aria-pressed": !!since && since === recent(6), onClick: () => filter(setSince, moment(recent(6))) }, "近 7 天"),
             h("button", { "aria-pressed": !!since && since === recent(29), onClick: () => filter(setSince, moment(recent(29))) }, "近 30 天"),
-            (since || project) && h("button", { onClick: () => { setSince(""); filter(setProject, ""); } }, "清除筛选"))),
+            (source || saved || dateFilter || since || project) && h("button", { onClick: () => {
+              setSource(""); setSaved(false); setDateFilter(""); setSince(""); filter(setProject, "");
+            } }, "清除筛选"))),
         (error || active.error || library.error) && h("p", { className: "dpm-error", role: "alert" }, error || active.error || library.error),
         status && h("p", { className: "dpm-status", role: "status" }, status),
         overview && !overview.dshAvailable && h("p", { className: "dpm-error" }, "当前配置未提供 DSH 会话查询服务。"),
@@ -1532,7 +1566,7 @@ window.__ModuleLoader__.load({
                   "aria-pressed": selected?.id === row.id },
                   h("strong", null, h(Highlight, { text: row.title, query: submitted }), savedIds.includes(row.id) && h("span", { className: "dpm-star", title: "已收藏" }, " ★")),
                   h("span", { className: "dpm-row dpm-meta" }, h(Source, { id: row.source }),
-                    row.local && h("small", null, "本机"), h("time", null, day(row.at)), row.project && h("span", { title: row.project }, projectName(row.project)),
+                    row.local && h("small", null, "本机"), h("time", null, day(row.at)), row.project && h("span", { title: row.project }, projectLabel(row.project)),
                     !!row.processed && h("span", { className: "dpm-processed" }, "已处理 " + row.processed + " 条"))),
                 submitted && h("div", { className: "dpm-hits" }, row.hits.map(match =>
                   h("button", { key: match.position, onClick: () => select(row, match.position),
@@ -1555,7 +1589,7 @@ window.__ModuleLoader__.load({
                   detail.project && h("span", { title: detail.project }, projectName(detail.project)), h("span", null, detail.messages, " 条消息")),
                 h("div", { className: "dpm-row dpm-detail-actions" },
                   h("button", { onClick: () => { setMemoryTarget(detail); setView("extract"); } }, "提炼此会话"),
-                  h("button", { onClick: () => setSelection(null) }, "收起原文"),
+                  h("button", { className: "pm-close-reader", onClick: () => setSelection(null) }, "收起原文"),
                   detail.source === "dsh" && h("button", { className: "dpm-primary", onClick: () => action(() => openDsh(externalId(detail))) }, "打开原会话 ↗"),
                   sourceLink && h("a", { className: "dpm-button", href: sourceLink, target: "_blank", rel: "noreferrer" }, "打开原会话 ↗"),
                   h("button", { disabled: busy, "aria-pressed": !!detail.saved,
@@ -1752,8 +1786,6 @@ window.__ModuleLoader__.load({
       .dpm-filters select {font-size:12px;max-width:190px}
       .dpm-source {display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
       .dpm-dot {width:7px;height:7px;border-radius:50%;display:inline-block;flex:none}
-      .pm-week {background:var(--pm-wash);padding:10px 14px;border-radius:10px}
-      .pm-week button {margin-left:auto;max-width:100%;overflow-wrap:anywhere}
       .pm-finding {overflow-wrap:anywhere;border-top:1px solid var(--pm-line);padding-top:10px}
       .pm-finding summary {cursor:pointer}
       .pm-finding strong {color:var(--pm-accent)}
@@ -1782,7 +1814,7 @@ window.__ModuleLoader__.load({
       .pm-between {justify-content:space-between}
       .dpm .pm-line {display:flex;justify-content:space-between;align-items:center;gap:10px;text-align:left;border:none;min-width:0}
       .pm-line>span:first-child {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:1}
-      .pm-project button:first-child {margin-right:auto;max-width:100%;overflow-wrap:anywhere}
+      .pm-project>button:first-child {margin-right:auto;max-width:100%}
       .dpm .pm-notice {background:var(--pm-wash);padding:12px;text-align:left}
       .pm-bars {display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:3px}
       .pm-bars[data-span="365"] {grid-template-rows:repeat(7,12px);gap:2px}
@@ -1848,6 +1880,80 @@ window.__ModuleLoader__.load({
       .dpm-import-preview ul {font-size:13px}
       .dpm-privacy {border-top:1px solid var(--pm-line);margin-top:15px;padding-top:12px;display:flex;align-items:flex-start;gap:8px;font-size:13px}
       .dpm-privacy small {display:block;margin-top:4px}
+      .dpm {container:memory-panel / inline-size;scroll-padding-top:54px}
+      .dpm > :not(.dpm-grid) {flex-shrink:0}
+      .dpm .dpm-navigation {position:sticky;top:0;z-index:3;background:var(--pm-paper);flex-wrap:nowrap;
+        gap:clamp(8px,2cqw,24px)}
+      .dpm .dpm-navigation button {white-space:nowrap;padding:8px 4px}
+      .dpm .dpm-navigation button[aria-pressed=true] {border-radius:0;color:var(--pm-accent);background:transparent}
+      .dpm .pm-link {color:var(--pm-accent);background:transparent;border:0;padding:4px;font-size:12px;overflow-wrap:anywhere}
+      .pm-board {display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);align-items:start;gap:16px}
+      .pm-board:has(.pm-stack-col:empty) {grid-template-columns:minmax(0,1fr)}
+      .pm-stack-col:empty {display:none}
+      .pm-stack-col {display:grid;gap:14px;min-width:0}
+      .pm-dashboard .pm-block {gap:9px;overflow-wrap:anywhere}
+      .pm-dashboard .dpm-search {padding:4px}
+      .pm-dashboard .dpm-search:focus-within {border-color:var(--pm-accent)}
+      .pm-dashboard .dpm-search input:focus-visible {outline-offset:-1px}
+      .pm-welcome {padding:22px;background:var(--pm-wash)}
+      .pm-welcome p {margin:0}
+      .pm-week {background:var(--pm-wash);border-radius:10px;padding:8px 14px;column-gap:12px}
+      .pm-week .pm-link {margin-left:auto}
+      .dpm .pm-top-project {max-width:36%;border:0;background:transparent;padding:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .pm-attention {border-inline-start:3px solid var(--pm-accent)}
+      .pm-queue {display:grid;gap:7px;min-width:0}
+      .pm-queue + .pm-queue {border-top:1px solid var(--pm-line);padding-top:10px}
+      .pm-queue .pm-finding {border:0;padding:0}
+      .pm-badge {border-radius:6px;color:var(--pm-accent);background:var(--pm-wash);font-size:12px;padding:1px 7px}
+      .pm-task {display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}
+      .pm-task>button {flex:none;font-size:12px}
+      .pm-task>div {min-width:0}
+      .pm-task summary {cursor:pointer}
+      .pm-task .pm-link {padding-left:0;text-align:left}
+      .pm-dashboard .pm-finding summary {line-height:1.7}
+      .pm-resume,.pm-recent {row-gap:5px}
+      .dpm .pm-resume-row,.pm-project {display:grid;grid-template-columns:minmax(0,1fr) auto;
+        text-align:left;align-items:center;gap:4px 10px;padding:7px 3px;border:none}
+      .pm-resume-row+.pm-resume-row,.pm-project+.pm-project {border-top:1px solid var(--pm-line);border-radius:0}
+      .pm-resume-row b,.pm-resume-row .dpm-row small,.pm-project button:first-child {
+        overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+      .pm-resume-row .dpm-row,.pm-project .dpm-row {grid-column:1/-1;font-size:12px;gap:4px 10px}
+      .pm-resume-row .dpm-row {flex-wrap:nowrap}
+      .pm-resume-row .dpm-row small {min-width:0}
+      .dpm .pm-project button {padding:2px 0;border:0;font-size:12px}
+      .dpm .pm-project>button:first-child {font-weight:600;font-size:13px;text-align:left}
+      .pm-shortcuts {padding:0 6px}
+      .dpm .pm-return {display:none}
+      .dpm .dpm-navigation button:focus-visible {outline-offset:-2px}
+      @container memory-panel (max-width:720px) {
+        .pm-board {display:flex;flex-direction:column;align-items:stretch;gap:12px}
+        .pm-stack-col {display:contents}
+        .pm-board .pm-notice {order:-4}
+        .pm-attention {order:-3}
+        .pm-resume {order:-2}
+        .pm-discoveries {order:-1}
+        .pm-week .pm-top-project {display:none}
+        .dpm .pm-return {display:block;align-self:start;border:none;padding:4px;color:var(--pm-accent)}
+        .dpm-grid[data-reading=true]>.dpm-column:first-child,
+        .pm-return~.pm-date-filter,.pm-return~.pm-inbox-chart,.pm-return~.dpm-search,.pm-return~.dpm-controls {display:none}
+        .dpm-grid[data-reading=true] {grid-template-columns:minmax(0,1fr)}
+        .dpm-detail-actions .pm-close-reader {display:none}
+        .pm-resume-row:nth-child(n+5) {display:none}
+        .pm-dashboard .pm-resume {gap:2px}
+      }
+      @container memory-panel (max-width:500px) {
+        .dpm .dpm-navigation {gap:0;justify-content:space-between}
+        .dpm .dpm-navigation {overflow-x:auto}
+        .dpm .dpm-navigation button {flex:none;font-size:12px;padding:9px 1px}
+        .dpm-navigation small {display:none}
+        .dpm-header,.dpm-header .dpm-row {gap:5px}
+        .dpm-header button {font-size:12px;padding:6px}
+        .dpm-header h1 {font-size:17px}
+        .pm-week {font-size:12px;gap:5px;padding:5px 8px}
+        .pm-dashboard .pm-block {padding:11px}
+        .dpm .pm-resume-row {padding:6px 2px}
+        .pm-dashboard .pm-bars small {font-size:10px}
+      }
       @media(max-width:800px) {
         .dpm-candidate-grid {grid-template-columns:1fr}
         .dpm-candidate-list {max-height:42vh}
