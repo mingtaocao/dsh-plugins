@@ -40,7 +40,9 @@ export function sessionOverview(row) {
     last && { label: "最后一条回复", text: last.text.slice(0, 560), position: last.position ?? row.messages.indexOf(last) + 1,
       clipped: last.text.length > 560 },
   ].filter(Boolean);
-  return { outline, contextSummaries: row.contextSummaries ?? [], messages: row.messages.length };
+  const turns = row.messages.flatMap((m, index) => m.role === "user" && m !== first ?
+    [{ position: m.position ?? index + 1, text: m.text.slice(0, 120) }] : []).slice(-12);
+  return { outline, turns, contextSummaries: row.contextSummaries ?? [], messages: row.messages.length };
 }
 
 export function dshContextSummaries(record) {

@@ -334,11 +334,48 @@ window.__ModuleLoader__.load({
       workflow: "可能有常用流程",
     };
 
-    function SessionOverview({ info, open }) {
+    function Summary({ id }) {
+      const [preview, show] = useState(false);
+      const [confirmed, confirm] = useState("");
+      const batch = useRequest("summary-preview", preview && { id });
+      const result = useRequest("summary-generate", confirmed && { id, previewId: confirmed });
+      if (!preview) return h("button", { onClick: () => show(true) }, "预览 AI 摘要请求");
+      return h("section", null,
+        h("button", { onClick: () => { show(false); confirm(""); } }, "关闭摘要"),
+        (batch.loading || result.loading) && h("p", { role: "status" }, "正在处理…"),
+        (batch.error || result.error) && h("p", { role: "alert" }, batch.error || result.error),
+        result.value ? h("blockquote", null, "AI 摘要（仅本次查看）\n", result.value) :
+          batch.value && h("details", { open: true },
+            h("summary", null, "发送给 " + batch.value.model + " 的双方摘录 · 未包含 " + batch.value.remaining + " 条"),
+            batch.value.messages.map((m, i) => h("p", { key: i }, m.role, " · ", m.text)),
+            h("button", { disabled: !!confirmed, onClick: () => confirm(batch.value.previewId) }, "确认发送并生成摘要")));
+    }
+
+    function Context({ citation, close }) {
+      const dialog = useRef(null);
+      useEffect(() => { dialog.current.showModal(); }, []);
+      const result = useRequest("open", { id: citation.sessionId, position: citation.position });
+      const rows = result.value?.rows ?? [];
+      const index = rows.findIndex(row => row.position === citation.position);
+      return h("dialog", { className: "dpm-dialog", ref: dialog, onClose: close, "aria-label": "出处上下文" },
+        h("button", { onClick: close }, "返回"),
+        h("h2", null, result.value?.title || citation.title || "原文"),
+        result.loading ? "读取中…" : index < 0 ? "原消息已不可用" :
+          rows.slice(Math.max(0, index - 2), index + 3).map(row =>
+            h("section", { key: row.position, className: "dpm-message", "data-hit": row.position === citation.position },
+              h("strong", null, row.role === "user" ? "你" : "助手", " #", row.position),
+              h("div", { className: "dpm-message-text" }, row.text, row.clipped && "…"))));
+    }
+
+    function SessionOverview({ info, open, id }) {
       if (!info?.outline.length && !info?.contextSummaries.length) return null;
       const checkpoints = info.contextSummaries;
       return h("section", { className: "dpm-session-overview", "aria-label": "会话摘要" },
         h("h3", null, "会话摘要"),
+        id && h(Summary, { key: id, id }),
+        info.turns?.length > 0 && h("details", null, h("summary", null, "后续提问 · 最近 " + info.turns.length + " 条"),
+          info.turns.map(turn => h("div", { key: turn.position },
+            h("button", { onClick: () => open(turn.position) }, "#" + turn.position + " " + turn.text)))),
         checkpoints.length > 0 ? h(React.Fragment, null,
           h("small", null, "由原 Agent 生成的上下文摘要"),
           [...checkpoints].reverse().map((item, index) => h("details", { key: index, open: index === 0 },
@@ -656,11 +693,7 @@ window.__ModuleLoader__.load({
 
       useEffect(() => { setAssignProject(null); }, [detail?.id]);
       function resetSelection() { setOffset(0); setSelection(null); setNote(null); }
-      function openEvidence(ref) {
-        setView("library"); setSubmitted(""); setQuery(""); setSource(""); setProject("");
-        setSince(""); setSaved(false); setOffset(0); setNote(null);
-        setSelection({ id: ref.sessionId, position: ref.position });
-      }
+      const [citation, openEvidence] = useState(null);
       function filter(set, value) { set(value); resetSelection(); }
       function select(row, position) {
         setSelection({ id: row.id, position }); setNote(null);
@@ -683,6 +716,7 @@ window.__ModuleLoader__.load({
 
       return h("section", { className: "dpm" },
         h("style", null, css),
+        citation && h(Context, { citation, close: () => openEvidence(null) }),
         h("datalist", { id: "dpm-paths" }, overview?.recapProjects?.map(path => h("option", { key: path, value: path }))),
         h("header", { className: "dpm-header dpm-row" },
           h("div", null, h("h1", null, "个人记忆")),
@@ -782,7 +816,7 @@ window.__ModuleLoader__.load({
                     });
                   } }, "移除导入记录"))),
               h("div", { className: "dpm-transcript", ref: reader },
-                !selected?.position && detail.overview && h(SessionOverview, { info: detail.overview,
+                !selected?.position && detail.overview && h(SessionOverview, { id: detail.id, info: detail.overview,
                   open: position => setSelection({ id: detail.id, position }) }),
                 assignProject !== null && h("form", { className: "dpm-note dpm-row", onSubmit: event => {
                   event.preventDefault();
