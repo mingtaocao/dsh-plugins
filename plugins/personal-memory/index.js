@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { overview } from "./insights.js";
 import { localCatalog } from "./local.js";
 import { z } from "zod";
 import { dshContextSummaries, dshTranscript, imports, parseImport, searchSession, searchSessions, sessionOverview, summary } from "./history.js";
@@ -473,6 +474,7 @@ export async function install(ctx, local) {
           value = {
             rows: (await titles(filtered.slice(offset, offset + pageSize), request.signal)).map(row =>
               ({ ...row, processed: processed.get(row.id) ?? 0 })),
+            dashboard: input.dashboard ? overview(rows, data) : undefined,
             total: filtered.length, counts, projects, recapProjects, localDirectories: snapshot.statuses, localRevision: snapshot.revision,
             defaultProject: rows.find(row => row.source === "dsh" && row.project)?.project ?? recapProjects[0],
             overall: rows.length, saved: rows.filter(row => Object.hasOwn(data.saved ?? {}, row.id)).map(row => row.id),
