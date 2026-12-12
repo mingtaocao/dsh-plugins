@@ -38,6 +38,7 @@ export const bundleSchema = z.object({
   ids: z.array(z.string()).min(1).max(600),
 });
 const memoryCard = cardSchema.extend({
+  evidence: z.array(evidenceSchema).max(32),
   category: memoryCategories, reviewedAt: z.iso.datetime().optional(), remindAt: z.iso.datetime().optional(),
 });
 export const memorySchema = recapSchema.extend({

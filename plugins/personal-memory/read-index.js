@@ -75,7 +75,7 @@ function pairs(text, visit) {
 }
 
 export function projectRow(row, searchable = false) {
-  const result = { factsVersion: 2, digest: transcriptDigest(row), facts: summarizeRow(row).facts };
+  const result = { factsVersion: 3, digest: transcriptDigest(row), facts: summarizeRow(row).facts };
   if (searchable) {
     const bits = Buffer.alloc(2048);
     for (const m of row.messages) pairs(m.text.toLowerCase(), (i, mask) => bits[i] |= mask);
@@ -126,7 +126,7 @@ export function timelineIndex(store, local, read) {
     const version = stamp(row);
     const cached = store.get(key(row));
     const valid = cached?.version === version && Array.isArray(cached?.facts);
-    const fresh = valid && cached.factsVersion === 2 && (row.source !== "dsh" ||
+    const fresh = valid && cached.factsVersion === 3 && (row.source !== "dsh" ||
       (cached.checked > invalidated && Date.now() - cached.checked < 60000));
     const failure = failures.get(row.id);
     const failed = !fresh && !!failure && failure.version === version && Date.now() - failure.at < 30000;
@@ -137,7 +137,7 @@ export function timelineIndex(store, local, read) {
     }
     const { id, title, source, project, at } = row;
     const saved = valid && ai?.digest === cached.digest ? ai : null;
-    return { session: { id, title, source, project, at, summary: saved?.summary,
+    return { digest: valid ? cached.digest : undefined, session: { id, title, source, project, at, summary: saved?.summary,
       topics: saved?.topics, facts: saved?.facts ?? (valid ? cached.facts : []) },
       failed, pending: !fresh && !failed ? jobs.get(id).promise : null };
   }

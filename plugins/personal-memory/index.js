@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { compareMemories, mergeMemories } from "./fusion.js";
 import { projectIndex, projectKey, memoryLayers } from "./project.js";
 import { openIndex, possibleHit, storageRoot, timelineIndex } from "./read-index.js";
 import { attention, digestOf, reviewStatus, semanticPreview, semanticSearch, discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
@@ -397,6 +398,7 @@ export async function install(ctx, local, store) {
     const op = input.op.slice(input.op.indexOf("-") + 1);
     if (!personal && (!project || project.length > 4096)) throw Error("请选择项目。");
     const data = domain.global.get();
+    if (personal && op === "compare") return compareMemories(data.memory?.cards ?? [], signal, pageOffset(input.offset));
     if (personal && op === "get") {
       const memory = readRecap(data, null);
       return { ...recapView(memory), allowRecall: !!data.allowRecall, model: model()?.model ?? null,
@@ -412,20 +414,30 @@ export async function install(ctx, local, store) {
       return { previewId, external, related, model: selection?.model ?? null, scanned: refs.size, remaining, unreadable, groups: previewMessages(refs) };
     }
     if (op === "generate") return generate(project, input, signal);
-    let citation;
-    if ((personal && op === "create" || !personal && op === "track") && input.ref) {
-      const { sessionId, position } = input.ref;
-      const source = await externalById(data, sessionId) ??
-        (await titles((await catalog(signal)).filter(row => row.id === sessionId), signal))[0];
+    const evidence = [];
+    const refs = personal && op === "create" && input.refs !== undefined ? input.refs :
+      ((personal && op === "create" || !personal && op === "track") && input.ref ? [input.ref] : []);
+    if (!Array.isArray(refs) || refs.length > 30 || refs.some(ref =>
+      typeof ref?.sessionId !== "string" || !Number.isInteger(ref.position)))
+      throw Error("请检查消息出处，每次最多引用 30 条消息。");
+    const nativeIds = new Set(refs.map(ref => ref.sessionId).filter(id => id.startsWith("dsh:")));
+    const native = nativeIds.size || !personal && refs.length ? await catalog(signal) : [];
+    const named = await titles(native.filter(row => nativeIds.has(row.id)), signal);
+    for (const { sessionId, position, digest } of refs) {
+      signal.throwIfAborted();
+      if (evidence.some(e => e.sessionId === sessionId && e.position === position)) continue;
+      const source = await externalById(data, sessionId) ?? named.find(row => row.id === sessionId);
       if (!personal) {
-        const paths = [...new Set((await catalog(signal)).map(row => row.project).filter(Boolean))];
+        const paths = [...new Set(native.map(row => row.project).filter(Boolean))];
         if (!source || !projectMatches(project, paths, source)) throw Error("会话不属于此项目。");
       }
       const transcript = source && await readHistory(source);
       const message = transcript?.messages.find((m, i) => (m.position ?? i + 1) === position);
       if (!message) throw Error("原消息不可用，请刷新。");
-      citation = { sessionId, position, title: source.title, at: message.at || source.at, excerpt: message.text.slice(0, 900) };
+      if (digest && digest !== transcriptDigest(transcript)) throw Error("原会话已变化，请刷新并重新核对出处。");
+      evidence.push({ sessionId, position, title: source.title, at: message.at || source.at, excerpt: message.text.slice(0, 900) });
     }
+    const citation = evidence[0];
     return write(async () => {
       const latest = domain.global.get();
       const current = readRecap(latest, project);
@@ -434,7 +446,9 @@ export async function install(ctx, local, store) {
         return { ...recapView(current), allowRecall: input.enabled };
       }
       let next;
-      if (!personal && op === "track" && citation) {
+      if (personal && op === "merge") {
+        next = mergeMemories(current, input);
+      } else if (!personal && op === "track" && citation) {
         if (current.draft) throw Error("请先处理项目草稿。");
         const detail = z.string().trim().min(1).max(600).parse(input.detail);
         if (current.cards.length >= 120) throw Error("项目回顾已满，请先整理。");
@@ -500,7 +514,7 @@ export async function install(ctx, local, store) {
         if (!parsed.success) throw Error("请填写有效标题和正文。");
         if (current.cards.length >= 600) throw Error("已达到 600 条上限。");
         const at = new Date().toISOString();
-        const card = { ...parsed.data, at, origin: citation ? "message" : "manual", evidence: citation ? [citation] : [] };
+        const card = { ...parsed.data, at, origin: citation ? "message" : "manual", evidence };
         checkDuplicates([card, ...current.cards], new Set([card.id]));
         next = { ...current, cards: [card, ...current.cards], updatedAt: at };
       } else if (op === "save") {
@@ -651,6 +665,10 @@ export async function install(ctx, local, store) {
             results = collect();
           }
           const discovery = discover(results.map(r => r.session));
+          const digests = new Map(results.map(r => [r.session.id, r.digest]));
+          for (const item of discovery.items) {
+            if (item.pattern) for (const ref of item.refs) ref.digest = digests.get(ref.sessionId);
+          }
           const brief = input.project ? projectIndex(store, input.project, rows, discovery,
             rows.length > 0 && !snapshot.scan?.active && !results.some(r => r.pending || r.failed)) : undefined;
           value = { ...discovery, brief, scanning: !!snapshot.scan?.active, total: rows.length,

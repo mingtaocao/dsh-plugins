@@ -627,3 +627,97 @@ test("archived rules survive draft approval and cannot overwrite a new same-scop
     revision: state.archiveRevisions.prior }), /同名/);
   assert.deepEqual((await call("memory-get")).archived, [original]);
 });
+
+test("compare active memories locally, flag opposite rules and never merge across scopes", async () => {
+  const rule = (id, scope, detail) => ({ ...card(id), scope, detail });
+  const cards = [
+    rule("输出", "*", "默认使用中文回复"), rule("语言", "*", "默认使用中文回复"),
+    rule("工作语言", "/a/demo", "禁止使用中文回复"), rule("项目", "/b/demo", "禁止使用中文回复"),
+    rule("隐私", "", "默认使用中文回复"),
+  ];
+  const { call } = await fixture({ memory: { cards, seen: {} } });
+  const { pairs } = await call("memory-compare");
+  assert.equal(pairs.length, 5);
+  assert.equal(pairs.filter(p => p.kind === "可能冲突").length, 4);
+  assert.equal(pairs[0].kind, "可能冲突");
+  assert.deepEqual(pairs.at(-1).ids, ["输出", "语言"]);
+  assert.ok(!pairs.some(p => p.ids.includes("隐私")));
+  await assert.rejects(call("memory-merge", { ...pairs[0], title: "修改", detail: "改动" }), /同一范围/);
+  assert.equal((await call("memory-get")).cards.length, 5);
+});
+
+test("merging combines evidence, redirects bundle IDs, retains history and survives restore", async () => {
+  const evidence = i => ({ sessionId: "codex:" + i, title: "会话", position: 1, at: "", excerpt: "原文" + i });
+  const cards = ["左", "右"].map((id, i) => ({
+    ...card(id), scope: "/demo", evidence: [0, 1 + 2 * i, 2 + 2 * i].map(evidence),
+  }));
+  const { call } = await fixture({ memory: { cards, seen: {}, bundles: [
+    { name: "集合", ids: ["右", "左"] }, { name: "工作", ids: ["右"] },
+  ] } });
+  const { pairs: [pair] } = await call("memory-compare");
+  const input = { ...pair, title: "新规则", detail: "合并内容", scope: "*" };
+  const result = await call("memory-merge", input);
+  assert.equal(result.cards.length, 1);
+  assert.equal(result.cards[0].scope, "/demo");
+  assert.equal(result.cards[0].detail, input.detail);
+  assert.deepEqual(result.cards[0].evidence, [0, 1, 2, 3, 4].map(evidence));
+  assert.deepEqual(result.history.map(h => h.card), cards);
+  assert.deepEqual(result.bundles.map(b => b.ids), [["左"], ["左"]]);
+  await assert.rejects(call("memory-merge", input), /已变化/);
+  const file = await call("backup", { knowledge: true });
+  const { revision } = await call("restore-preview", { file });
+  await call("restore", { file, revision });
+  const restored = await call("memory-get");
+  assert.deepEqual(restored.cards, result.cards);
+  assert.deepEqual(restored.history, result.history);
+});
+
+test("memory merge rejects stale cards, draft locks and conflicting evidence", async () => {
+  const cards = [card("一个"), card("另一个")];
+  const draft = { id: "draft", proposals: [], seen: {}, model: "test", scanned: 1, remaining: 0, unreadable: 0 };
+  const { call } = await fixture({ memory: { cards, seen: {}, draft } });
+  const { pairs: [pair] } = await call("memory-compare");
+  const input = { ...pair, title: "新规则", detail: "合并内容" };
+  await assert.rejects(call("memory-merge", input), /草稿/);
+  await call("memory-discard", { id: "draft" });
+  await call("memory-edit", { item: { ...cards[0], detail: "内容已变" } });
+  await assert.rejects(call("memory-merge", input), /已变化/);
+  const other = await fixture({ memory: { seen: {}, cards: cards.map(c => ({ ...c, evidence: [
+    { sessionId: "codex:1", title: "原文", at: "", position: 1, excerpt: c.title },
+  ] })) } });
+  const next = await other.call("memory-compare");
+  await assert.rejects(other.call("memory-merge", { ...input, ...next.pairs[0] }), /不同版本/);
+});
+
+test("repeated approaches and preferences retain distinct original sources and reject changed evidence", async () => {
+  const sessions = ["codex", "claude-code"].map((source, i) => ({
+    source, id: source + ":work", at: "", title: "工作", project: "/demo",
+    messages: [(i ? "以后都" : "默认") + "用中文回复", (i ? "修复方法" : "解决方案") + "：清空缓存",
+      "默认用中文回复", i ? "默认使用C++" : "默认使用C"].map(text => ({ role: "user", text, at: "" })),
+  }));
+  const { call } = await fixture({ sessions });
+  const { items } = await call("discover");
+  const patterns = items.filter(i => i.pattern);
+  assert.equal(patterns.length, 2);
+  const pref = patterns.find(i => i.pattern === "反复表达的偏好");
+  const solution = patterns.find(i => i.pattern === "重复提到的做法");
+  assert.equal(pref.refs.length, 2);
+  assert.deepEqual(solution.refs.map(r => r.source), ["codex", "claude-code"]);
+  assert.ok(solution.refs.every(r => r.digest));
+  const input = { item: item("清空缓存"), refs: solution.refs.map(ref => ({ ...ref, excerpt: "伪造" })) };
+  await assert.rejects(call("memory-create", { ...input, refs: [input.refs[0], { ...input.refs[1], digest: "stale" }] }), /已变化/);
+  assert.equal((await call("memory-get")).cards.length, 0);
+  const { cards: [saved] } = await call("memory-create", input);
+  assert.deepEqual(saved.evidence.map(e => e.excerpt), sessions.map(s => s.messages[1].text));
+});
+
+test("all similar pairs are reachable after page one without duplicates", async () => {
+  const cards = Array.from({ length: 9 }, (_, i) => card("相同内容" + i));
+  const { call } = await fixture({ memory: { cards, seen: {} } });
+  const first = await call("memory-compare");
+  const second = await call("memory-compare", { offset: 30 });
+  assert.equal(first.total, 36);
+  assert.equal(first.pairs.length, 30);
+  assert.equal(second.pairs.length, 6);
+  assert.equal(new Set([...first.pairs, ...second.pairs].map(p => p.revision)).size, 36);
+});

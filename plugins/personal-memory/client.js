@@ -778,6 +778,62 @@ window.__ModuleLoader__.load({
               confirm({...input, previewId:batch.value.previewId})}, "确认发送并检索")));
     }
 
+    function MemoryCompare({ memory, version, open, edit, action, running }) {
+      const [active, show] = useState(false);
+      const [draft, preview] = useState(null);
+      const [offset, move] = useState(0);
+      const request = useRequest("memory-compare", active && { version, offset });
+      const byId = new Map(memory.cards.map(c => [c.id, c]));
+      const pairs = request.value?.pairs ?? [];
+      return h("section", { className: "pm-block pm-compare" },
+        h("div", { className: "dpm-row pm-between" },
+          h("h3", null, "相似记忆与规则冲突"),
+          h("button", { "aria-expanded": active, onClick: () => { show(!active); preview(null); } },
+            active ? "收起对照" : "本地对照")),
+        active && h(React.Fragment, null,
+          h("small", null, "按正文用词和否定表达筛选，可能误判。请核对适用范围和出处。不会发送给模型。"),
+          request.loading && h("small", { role: "status" }, "正在对照记忆…"),
+          request.error && h("small", { role: "alert" }, request.error),
+          request.value && h("small", null, request.value.total ? "找到 " + request.value.total + " 组" : "暂未找到需要对照的记忆。"),
+          request.value && h(Pager, { offset: request.value.offset, total: request.value.total,
+            move: next => { preview(null); move(next); } }),
+          memory.draft && h("small", null, "先处理记忆草稿，再合并。"),
+          pairs.map(pair => {
+            const cards = pair.ids.map(id => byId.get(id));
+            if (cards.some(c => !c)) return null;
+            const [keep, other] = cards;
+            return h("details", { className: "pm-finding", key: pair.revision },
+              h("summary", null, h("strong", null, pair.kind), "　", keep.title, " / ", other.title),
+              h("p", null, pair.reason),
+              h("div", { className: "pm-columns" }, cards.map(card =>
+                h("article", { className: "pm-block", key: card.id },
+                  h("small", null, memoryTypes[card.category].label, " · ", scopeLabel(card.scope)),
+                  h("b", null, card.title), h("p", null, card.detail),
+                  h(Evidence, { refs: card.evidence, open }),
+                  h("button", { disabled: running || !!memory.draft, onClick: () => {
+                    show(false); preview(null);
+                    edit({ id: card.id, title: card.title, detail: card.detail, category: card.category,
+                      scope: card.scope, revision: memory.reviews[card.id].revision });
+                  } }, "编辑此条")))),
+              pair.kind === "相似记忆" && (draft?.revision === pair.revision ?
+                h("form", { className: "dpm-memory-edit", onSubmit: e => {
+                  e.preventDefault();
+                  if (window.confirm("合并为一条记忆？两条原记录将进入历史版本，组合引用将指向合并结果。"))
+                    action("memory-merge", draft);
+                } },
+                  h("small", null, "保留第一条的类别和适用范围，合并双方出处和组合。请核对最终内容。"),
+                  h("input", { required: true, maxLength: 120, "aria-label": "合并标题", value: draft.title,
+                    onChange: e => preview({ ...draft, title: e.target.value }) }),
+                  h("textarea", { required: true, maxLength: 600, rows: 4, "aria-label": "合并正文", value: draft.detail,
+                    onChange: e => preview({ ...draft, detail: e.target.value }) }),
+                  h("div", { className: "dpm-row" },
+                    h("button", { disabled: running || !!memory.draft, className: "dpm-primary" }, "确认合并"),
+                    h("button", { type: "button", onClick: () => preview(null) }, "取消"))) :
+                h("button", { disabled: running || !!memory.draft, onClick: () =>
+                  preview({ ids: pair.ids, revision: pair.revision, title: keep.title, detail: keep.detail }) }, "预览合并")));
+          })));
+    }
+
     function Memory({ extracting, navigate, seed, clearSeed, version, counts, target, clearTarget, open, changed }) {
       const pending = useRequest("memory-get", { version });
       const [current, setCurrent] = useState(null);
@@ -827,6 +883,10 @@ window.__ModuleLoader__.load({
             setStatus({ archive: "已归档，停止检索和推荐。", restore: "已恢复至原适用范围。",
               confirm: "已确认，90 天后复核。", later: "已推迟 7 天。" }[input.action]);
             if (input.action === "archive") select(selection.filter(id => id !== input.id));
+          }
+          if (op === "memory-merge") {
+            select([...new Set(selection.map(id => id === input.ids[1] ? input.ids[0] : id))]);
+            setCategory(""); setQuery(""); setStatus("已合并，原记录可在历史版本查看。");
           }
           if (op === "memory-bundle") setStatus(input.remove ? "组合已删除。" : "组合已保存。");
           if (op === "memory-create") { setCategory(""); setQuery(""); setStatus("记忆已保存。"); }
@@ -902,6 +962,8 @@ window.__ModuleLoader__.load({
               key, "aria-pressed": category === key, title: type.description, onClick: () => { setCategory(key); setVisible(12); },
             }, type.label, h("small", null, cards.filter(card => card.category === key).length)))),
           h("div", { className: "dpm-memory-list" },
+            cards.length > 1 && !editing && h(MemoryCompare, { memory, version, open, running: !!running, action: act,
+              edit: row => { setCategory(""); setQuery(""); setEditing(row); } }),
             cards.length > 0 && h(Semantic, { cards, selected: selection, select, version }),
             selected.length > 0 && h("details", null, h("summary", null, "上下文预览 · " + selected.length + " 条"),
               selected.map(c => h("p", {key:c.id}, h("strong", null, c.title), " · ", scopeLabel(c.scope), "　", c.detail))),
@@ -935,9 +997,10 @@ window.__ModuleLoader__.load({
               "aria-label": "搜索已保存记忆", placeholder: "搜索标题或正文", onChange: e => { setQuery(e.target.value); setVisible(12); } }),
             page.map(card => h("article", { key: card.id, className: "dpm-memory-card" },
               editing?.id === card.id ? h("form", { className: "dpm-memory-edit", onSubmit: event => {
-                event.preventDefault(); act(editing.id ? "memory-edit" : "memory-create", { item: editing, ref: editing.ref });
+                event.preventDefault(); act(editing.id ? "memory-edit" : "memory-create", { item: editing, ref: editing.ref, refs: editing.refs });
               } },
                 h(Scope, { value: editing.scope, change: scope => setEditing({ ...editing, scope }) }),
+                editing.refs?.length > 1 && h("small", null, "保存时将核对并引用 " + editing.refs.length + " 个会话。默认仅自己可见。"),
                 editing.ref && h("small", null, "来源 · " + editing.title + (editing.clipped ? "（已截取前 600 字，请核对）" : "")),
                 h("select", { value: editing.category, "aria-label": "记忆类别", onChange: e => setEditing({ ...editing, category: e.target.value }) },
                   Object.entries(memoryTypes).map(([key, type]) => h("option", { key, value: key }, type.label))),
@@ -1029,7 +1092,9 @@ window.__ModuleLoader__.load({
       if (!data.value) return h("p", { role: "status" }, data.error || "正在整理近期会话…");
       const { items, sessions, topics, failed } = data.value;
       const repeated = items.filter(item => item.kind === "重复问题");
-      const filtered = brief && repeated.length ? repeated : items.filter(item => !kind || item.kind === kind);
+      const patterns = items.filter(item => item.pattern);
+      const filtered = brief && repeated.length ? repeated : kind === "跨会话" ? patterns :
+        items.filter(item => !kind || item.kind === kind);
       const recentRows = sessions.filter(row => row.at >= recent(6));
       const projects = new Set(recentRows.map(row => row.project).filter(Boolean));
       return h("section", { className: "pm-block" },
@@ -1039,6 +1104,10 @@ window.__ModuleLoader__.load({
         h("small", null, "最近 ", sessions.length, " 个会话 · 其中近 7 天涉及 ", projects.size, " 个项目",
           data.value.pending ? " · 后台更新 " + data.value.pending : "", data.error,
           failed ? " · 读取失败 " + failed : "", brief && repeated.length ? " · 提及次数不代表问题仍未解决" : " · 待跟进仅表示未见完成记录"),
+        !brief && patterns.length > 0 && h("button", { className: "pm-notice", "aria-pressed": kind === "跨会话",
+          onClick: () => { choose(kind === "跨会话" ? "" : "跨会话"); more(10); } },
+          "跨会话偏好与做法 · ", patterns.length, " 组　其中 ",
+          patterns.filter(i => new Set(i.refs.map(r => r.source)).size > 1).length, " 组来自多个来源"),
         !brief && topics.length > 0 && h("div", { className: "dpm-row" }, "近期主题",
           topics.map(([topic, count]) => h("details", { key: topic },
             h("summary", null, topic, " × ", count),
@@ -1050,14 +1119,15 @@ window.__ModuleLoader__.load({
         filtered.slice(0, brief ? 3 : limit).map(item => {
           const ref = item.refs[0];
           return h("details", { key: item.kind + item.text, className: "pm-finding" },
-            h("summary", null, h("strong", null, item.kind), "　", item.text.slice(0, 90), item.text.length > 90 && "…",
+            h("summary", null, h("strong", null, item.pattern || item.kind), "　", item.text.slice(0, 90), item.text.length > 90 && "…",
               h("small", null, "　", item.refs.length, " 个会话 · ", new Set(item.refs.map(r => r.source)).size, " 个来源")),
             h("p", null, item.text),
+            item.pattern && h("small", null, "多次提及不代表已验证或适用于所有项目，请逐条核对。"),
             item.refs.map(c => h("div", { className: "dpm-row", key: c.sessionId },
               h(Source, { id: c.source }), h("small", null, day(c.at), " · ", c.project || "未分配项目", " · ", c.ai ? "AI 归纳" : "原话线索"),
               h("button", { onClick: () => open(c) }, c.title.slice(0, 42), " #", c.position))),
             h("div", { className: "dpm-row" }, h("button", { onClick: () => browse({ id: ref.sessionId }) }, "查看完整会话"),
-              h("button", { onClick: () => create({ id: "", title: item.text.slice(0, 45), detail: item.text, ref,
+              h("button", { onClick: () => create({ id: "", title: item.text.slice(0, 45), detail: item.text, ref, refs: item.pattern ? item.refs : undefined,
                 category: ["纠正", "偏好"].includes(item.kind) ? "rule" : "experience" }) }, "编辑后存为记忆")));
         }),
         !brief && filtered.length > limit && h("button", { onClick: () => more(limit + 10) }, "显示更多"));
@@ -1582,6 +1652,10 @@ window.__ModuleLoader__.load({
       .pm-home,.pm-block {display:grid;gap:12px;min-width:0;align-content:start}
       .pm-columns {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:14px}
       .pm-block {border:1px solid var(--pm-line);border-radius:12px;padding:14px}
+      .pm-compare summary {cursor:pointer}
+      .pm-compare .pm-columns {margin-bottom:10px}
+      .pm-compare p {white-space:pre-wrap}
+      .pm-compare form {min-width:0}
       .pm-attention p {margin:5px 0}
       .pm-brief {overflow-wrap:anywhere}
       .pm-brief .pm-block {background:var(--pm-wash);gap:8px}

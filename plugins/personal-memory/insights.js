@@ -142,6 +142,7 @@ const signals = [
   ["偏好", /默认|以后都|每次都|我习惯|请记住|always use|prefer /i],
   ["待跟进", /下一步|待办|稍后|还没完成|后面再|todo\b/i],
   ["决策", /决定采用|最终选择|定下来|确定使用|就按.{1,24}执行|we decided/i],
+  ["做法", /解决办法[:：]|解决方案[:：]|通过.{1,80}解决|修复方法|用.{1,80}解决了|fixed by|solved by/i],
   ["进展", /已经完成|已上线|已合并|已修复|验证通过|测试通过|已发布|tests passed/i],
   ["想法", /能不能|要不要|考虑一下|我想做|如果能|what if/i],
   ["问题", /[?？]|为什么|如何|怎么|报错|失败|how to/i],
@@ -174,8 +175,11 @@ export function discover(transcripts, analyses = []) {
     sessions.push(session);
     for (const topic of new Set(session.topics ?? [])) topics.set(topic, (topics.get(topic) || 0) + 1);
     for (const fact of facts) {
-      const key = fact.kind + ":" + fact.text.toLowerCase().replace(/[\s\p{P}]+/gu, "");
-      if (key.endsWith(":")) continue;
+      let text = fact.text.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ").replace(/[。!?]+$/u, "");
+      if (fact.kind === "偏好") text = text.replace(/^(?:请记住|我习惯|以后都|每次都|默认)[,: ]*/u, "");
+      if (fact.kind === "做法") text = text.replace(/^(?:解决办法|解决方案|修复方法)[: ]*/u, "");
+      const key = fact.kind + ":" + text;
+      if (!text) continue;
       if (!groups.has(key)) groups.set(key, { kind: fact.kind, text: fact.text, refs: [] });
       const group = groups.get(key);
       if (!group.refs.some(ref => ref.sessionId === id)) group.refs.push({
@@ -184,7 +188,12 @@ export function discover(transcripts, analyses = []) {
     }
   }
   const items = [...groups.values()];
-  for (const item of items) if (item.kind === "问题" && item.refs.length > 1) item.kind = "重复问题";
+  for (const item of items) {
+    if (item.refs.length < 2) continue;
+    if (item.kind === "问题") item.kind = "重复问题";
+    if (["偏好", "纠正", "已验证", "建议", "决策", "做法"].includes(item.kind))
+      item.pattern = ["偏好", "纠正"].includes(item.kind) ? "反复表达的偏好" : "重复提到的做法";
+  }
   items.sort((a,b) => b.refs.length - a.refs.length);
   return { sessions, items, topics: [...topics].sort((a,b) => b[1] - a[1]).slice(0, 8) };
 }
