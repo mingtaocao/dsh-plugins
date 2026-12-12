@@ -408,17 +408,18 @@ window.__ModuleLoader__.load({
               h(Evidence, { refs: c.evidence, open })))))));
     }
 
-    function Recap({ active, scanning, browse, create, version, project, projects, chooseProject, open }) {
+    function Recap({ completions, active, scanning, browse, create, version, project, projects, chooseProject, open }) {
       const projectLabel = projectLabels(projects);
       const timeline = useDiscovery(project || null, version, active);
-      const pending = useRequest("recap-get", project && { project });
+      const completion = completions.get(project) ?? 0;
+      const pending = useRequest("recap-get", project && { project, completion });
       const [override, setOverride] = useState(null);
       const [includeExternal, setIncludeExternal] = useState(false);
       const [running, setRunning] = useState("");
       const [feedback, setFeedback] = useState(null);
       const request = useRef(null);
       useEffect(() => () => request.current?.abort(), []);
-      const recap = override?.project === project ? override.data : pending.value;
+      const recap = override?.project === project && override.completion === completion ? override.data : pending.value;
       async function act(op, input) {
         const controller = new AbortController();
         request.current = controller;
@@ -426,7 +427,7 @@ window.__ModuleLoader__.load({
         setFeedback(null);
         try {
           const result = await call(op, { project, ...input }, controller.signal);
-          setOverride({ project, data: { model: recap.model, ...result } });
+          setOverride({ project, completion, data: { model: recap.model, ...result } });
           if (result.noChanges) setFeedback({ text: result.unreadable
             ? "已读会话没有新内容，另有 " + result.unreadable + " 个会话读取失败。" : "没有新增或变更的消息。" });
           if (op === "recap-track") setFeedback({ text: "已加入下一步。" });
@@ -1144,19 +1145,44 @@ window.__ModuleLoader__.load({
         !brief && filtered.length > limit && h("button", { onClick: () => more(limit + 10) }, "显示更多"));
     }
 
-    function Attention({ project, create, refresh }) {
+    function Attention({ project, create, onHandled }) {
       const request = useRequest("attention", {});
       const [expanded, expand] = useState({});
-      const [busy, setBusy] = useState(false);
+      const [busy, setBusy] = useState(null);
+      const [handled, setHandled] = useState([]);
       const [error, report] = useState("");
-      async function run(op, input) {
-        setBusy(true); report("");
-        try { await call(op, input); refresh(); }
-        catch (problem) { report(problem.message); }
-        finally { setBusy(false); }
+      async function run(row, op, input, button) {
+        setBusy(row); report("");
+        try {
+          await call(op, input);
+        } catch (problem) {
+          report(problem.message);
+          setBusy(null);
+          return;
+        }
+        onHandled(input.project);
+        // A saved change must still take effect if the animation is interrupted.
+        const id = op === "recap-complete" ? "tasks" : "reviews";
+        const count = id === "tasks" ? tasks.length : reviews.length;
+        await dismiss(button, count, expanded[id]).catch(() => {});
+        setHandled(previous => [...previous, row]);
+        setBusy(null);
+      }
+      async function dismiss(button, count, expanded) {
+        if (!button.isConnected || !button.animate || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+        const selector = tasks.length + reviews.length === 1 ? ".pm-attention"
+          : count === 1 ? ".pm-queue" : ".pm-task,.pm-finding";
+        const target = button.closest(selector);
+        // When a hidden row will take this slot, keep its space during the fade.
+        const frames = count > 2 && !expanded
+          ? [{ opacity: 1 }, { opacity: 0 }]
+          : [{ height: target.offsetHeight + "px", opacity: 1, overflow: "hidden" },
+             { height: "0px", opacity: 0, overflow: "hidden", paddingBlock: "0px" }];
+        await target.animate(frames, { duration: 180, easing: "ease-out", fill: "forwards" }).finished;
       }
       if (!request.value) return request.error ? h("small", { role: "alert" }, request.error) : null;
-      const { tasks, reviews } = request.value;
+      const tasks = request.value.tasks.filter(row => !handled.includes(row));
+      const reviews = request.value.reviews.filter(row => !handled.includes(row));
       if (!tasks.length && !reviews.length) return null;
       function group(id, title, rows, render) {
         if (!rows.length) return null;
@@ -1173,19 +1199,19 @@ window.__ModuleLoader__.load({
               h("details", null, h("summary", null, h("b", null, task.title)), h("p", null, task.detail)),
               h("button", { className: "pm-link", title: task.project, onClick: () => project(task.project) },
                 task.blocked ? "先审核项目草稿" : projectName(task.project), " · ", day(task.at), " →")),
-            !task.blocked && h("button", { disabled: busy, onClick: () => run("recap-complete", {
-              project: task.project, id: task.id, revision: task.revision, done: true }) }, "标记完成"))),
+            !task.blocked && h("button", { disabled: !!busy, onClick: e => run(task, "recap-complete", {
+              project: task.project, id: task.id, revision: task.revision, done: true }, e.currentTarget) }, busy === task ? "正在完成" : "标记完成"))),
         group("reviews", "记忆待复核", reviews, card =>
           h("details", { key: card.id, className: "pm-finding" },
             h("summary", null, h("b", null, card.title), " · ", scopeLabel(card.scope)),
             h("p", null, card.detail),
             h("small", null, card.due ? "上次确认 " + day(card.last) + " · 复核日 " + day(card.due) : "缺少确认日期"),
             h("div", { className: "dpm-row" },
-              h("button", { disabled: busy, onClick: () => run("memory-review", {
-                id: card.id, revision: card.revision, action: "confirm" }) }, "仍然适用"),
-              h("button", { disabled: busy, onClick: () => create(card) }, "更新内容"),
-              h("button", { disabled: busy, onClick: () => run("memory-review", {
-                id: card.id, revision: card.revision, action: "later" }) }, "7 天后提醒")))),
+              h("button", { disabled: !!busy, onClick: e => run(card, "memory-review", {
+                id: card.id, revision: card.revision, action: "confirm" }, e.currentTarget) }, "仍然适用"),
+              h("button", { disabled: !!busy, onClick: () => create(card) }, "更新内容"),
+              h("button", { disabled: !!busy, onClick: e => run(card, "memory-review", {
+                id: card.id, revision: card.revision, action: "later" }, e.currentTarget) }, "7 天后提醒")))),
         error && h("p", { role: "alert", className: "dpm-error" }, error));
     }
 
@@ -1294,7 +1320,7 @@ window.__ModuleLoader__.load({
               h("span", null, r.title), h("small", null, day(r.at), " · ", projectName(r.project)))))));
     }
 
-    function Home({ refresh, overview, browse, navigate, project, insights, showSources }) {
+    function Home({ onHandled, overview, browse, navigate, project, insights, showSources }) {
       const info = overview.dashboard;
       const week = info.weekly;
       const [term, setTerm] = useState("");
@@ -1321,7 +1347,7 @@ window.__ModuleLoader__.load({
           h("div", { className: "pm-stack-col" },
             info.pending !== null && h("button", { className: "pm-notice", onClick: () => navigate("extract") },
               info.pending ? info.pending + " 条记忆草稿待审核 →" : "查看上次提炼结果 →"),
-            h(Attention, { project, create: insights.create, refresh }),
+            h(Attention, { project, create: insights.create, onHandled }),
             !empty && h(Discoveries, { ...insights, brief: true }),
             !empty && h(Activity, { info, browse })),
           h("div", { className: "pm-stack-col" },
@@ -1370,6 +1396,12 @@ window.__ModuleLoader__.load({
       const [offset, setOffset] = useState(0);
       const [selection, setSelection] = useState(null);
       const [version, setVersion] = useState(0);
+      const [completions, setCompletions] = useState(() => new Map());
+      const [review, setReview] = useState(0);
+      function onHandled(path) {
+        if (path) setCompletions(prev => new Map(prev).set(path, (prev.get(path) ?? 0) + 1));
+        else setReview(n => n + 1);
+      }
       const [importSource, setImportSource] = useState("");
       const [note, setNote] = useState(null);
       const [status, setStatus] = useState("");
@@ -1514,13 +1546,13 @@ window.__ModuleLoader__.load({
         view === "discover" && h(Discoveries, insights),
         view === "profile" && h(Profile, { version, open: openEvidence,
           project: path => { setRecapProject(path); setView("recap"); } }),
-        view === "home" && (overview ? h(Home, { refresh, overview, insights, browse, navigate: setView, showSources: () => setImportSource("chatgpt"),
+        view === "home" && (overview ? h(Home, { onHandled, overview, insights, browse, navigate: setView, showSources: () => setImportSource("chatgpt"),
           project: path => { setRecapProject(path); setView("recap"); } }) : h("p", null, library.error || "正在汇总会话…")),
         h("div", { hidden: view !== "memory" && view !== "extract" },
-          h(Memory, { extracting: view === "extract", navigate: setView, seed, clearSeed: () => setSeed(null), version, counts: overview?.counts ?? {}, target: memoryTarget,
+          h(Memory, { extracting: view === "extract", navigate: setView, seed, clearSeed: () => setSeed(null), version: version + ":" + review, counts: overview?.counts ?? {}, target: memoryTarget,
             clearTarget: () => setMemoryTarget(null), open: openEvidence, changed: refresh })),
         h("div", { className: "dpm-recap-view", hidden: view !== "recap" },
-          overview && h(Recap, { active: view === "recap", create: insights.create, scanning: overview.scan?.active, browse, version, project: recapProject || overview.defaultProject || "",
+          overview && h(Recap, { completions, active: view === "recap", create: insights.create, scanning: overview.scan?.active, browse, version, project: recapProject || overview.defaultProject || "",
             projects: overview.recapProjects ?? [], chooseProject: setRecapProject, open: openEvidence }),
           !overview && h("p", { className: "dpm-empty-line", role: library.error ? "alert" : "status" }, library.error || "正在读取项目…")),
         view === "library" && h(React.Fragment, null,
