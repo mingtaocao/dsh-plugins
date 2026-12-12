@@ -721,3 +721,37 @@ test("all similar pairs are reachable after page one without duplicates", async 
   assert.equal(second.pairs.length, 6);
   assert.equal(new Set([...first.pairs, ...second.pairs].map(p => p.revision)).size, 36);
 });
+
+test("profile fills asynchronously, reuses indexed user facts and leaves storage unchanged", async () => {
+  const at = new Date().toISOString();
+  const rows = ["codex", "claude-code"].map(source => ({ id: source + ":p", local: true, source, at, project: "/demo", title: source }));
+  let reads = 0;
+  const local = {
+    list: async () => ({ rows }), stamp: () => "v1",
+    read: async id => {
+      reads++;
+      return { ...rows.find(r => r.id === id), messages: [
+        { role: "assistant", text: "Java Docker", at },
+        { role: "user", text: "默认使用 Python", at, position: 11 },
+        { role: "user", text: "如何配置 Python？", at, position: 19 },
+      ] };
+    },
+  };
+  const { call } = await fixture({}, undefined, local);
+  const backup = await call("backup");
+  const query = { span: 7, offset: 0 };
+  const first = await call("profile", query);
+  assert.equal(first.current.count, 2);
+  assert.equal(first.pending, 2);
+  assert.equal(reads, 0);
+  await call("discover");
+  const result = await call("profile", query);
+  assert.equal(result.pending, 0);
+  assert.deepEqual(result.tech.map(r => r.name), ["Python"]);
+  assert.equal(result.tech[0].refs[0].position, 11);
+  assert.equal(result.habits[0].sources, 2);
+  assert.equal(result.questions[0].refs[0].position, 19);
+  assert.equal(reads, 2);
+  assert.deepEqual(await call("backup"), backup);
+  await assert.rejects(call("profile", { span: -5, offset: 0 }), /周期/);
+});

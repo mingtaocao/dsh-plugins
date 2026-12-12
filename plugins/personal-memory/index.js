@@ -1,3 +1,4 @@
+import { profile, windowsFor } from "./profile.js";
 import { createHash, randomUUID } from "node:crypto";
 import { compareMemories, mergeMemories } from "./fusion.js";
 import { projectIndex, projectKey, memoryLayers } from "./project.js";
@@ -648,6 +649,13 @@ export async function install(ctx, local, store) {
             analyses: data.analyses?.length ?? 0, memories: data.memory?.cards.length ?? 0, archived: data.memory?.archived?.length ?? 0,
             projects: Object.keys(data.recaps ?? {}).length };
         } else if (typeof op === "string" && /^(?:memory|recap)-/.test(op)) value = await recapRequest(input, request.signal);
+        else if (op === "profile") {
+          const data = domain.global.get();
+          const snapshot = await local.list(false, true);
+          const rows = [...await catalog(request.signal), ...await externalRows(data, snapshot)];
+          const windows = windowsFor(rows, input.span, input.offset);
+          value = { ...profile(windows, data, row => timeline.lookup(row, undefined, true)), scan: snapshot.scan };
+        }
         else if (op === "discover") {
           const data = domain.global.get();
           const native = await catalog(request.signal);

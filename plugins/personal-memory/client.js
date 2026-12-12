@@ -47,7 +47,7 @@ window.__ModuleLoader__.load({
             const value = await call(op, JSON.parse(key), controller.signal);
             if (controller.signal.aborted) return;
             setRequest({ key, op, value });
-            if (op === "list" && value.scan?.active) {
+            if ((op === "list" && value.scan?.active) || (op === "profile" && (value.scan?.active || value.pending))) {
               timer = setTimeout(load, delay);
               delay = Math.min(1000, delay * 4);
             }
@@ -1178,6 +1178,111 @@ window.__ModuleLoader__.load({
         error && h("p", { role: "alert", className: "dpm-error" }, error));
     }
 
+    const profileMetrics = [["count", "会话"], ["days", "活跃日"], ["sources", "来源"],
+      ["completed", "确认进展与完成跟进"], ["saved", "新增在用记忆"]];
+    const difference = (a, b) => a === b ? "持平" : (a > b ? "+" : "") + (a - b);
+    function periodSummary({ current: c, previous: p, projects, tech, questions, habits }) {
+      const lines = [];
+      if (!c.count) lines.push("本期没有带日期的会话。");
+      else {
+        lines.push("本期 " + c.days + " 个活跃日，共 " + c.count + " 个会话，覆盖 " + c.sources + " 个来源。");
+        const leader = projects.find(row => row.path);
+        if (leader) lines.push("讨论最多的项目是 " + leader.path + "，占本期会话的 " +
+          Math.round(leader.count * 100 / c.count) + "%（上期 " + leader.previous + " 个会话）。");
+        if (tech.length) lines.push("提及较多的技术有 " + tech.slice(0, 3).map(t => t.name).join("、") + "。");
+      }
+      if (c.completed || p.completed) lines.push("确认进展与完成跟进共 " + c.completed + " 项，上期 " + p.completed + " 项。");
+      if (questions.length) lines.push("有 " + questions[0].count + " 个会话提到同一问题，可核对是否已有解决办法。");
+      if (habits.length) lines.push("有反复表达的偏好，可展开核对原话。");
+      return lines.join("");
+    }
+    function periodText(report) {
+      const { current: c, previous: p, projects, tech, habits, questions, achievements } = report;
+      const lines = ["个人知识画像 · " + c.start + " 至 " + c.end + "（UTC）",
+        "对比 " + p.start + " 至 " + p.end, "", periodSummary(report), "",
+        ...profileMetrics.map(([key, label]) => label + "　" + c[key] + "（上期 " + p[key] + "）"),
+        "", "项目分布（按会话量）", ...projects.map(r => (r.path || "未分配项目") + "　" + r.count),
+        "", "技术提及（按会话量）", ...tech.map(r => r.name + "　" + r.count + "（上期 " + r.previous + "）"),
+        "", "反复表达的偏好", ...habits.map(r => r.text + "（" + r.count + " 个会话）"),
+        "", "重复问题", ...questions.map(r => r.text + "（" + r.count + " 个会话）"),
+        "", "近期确认的进展与完成的跟进", ...achievements.map(r => day(r.at) + "　" + r.project + "　" + r.title),
+        "", coverage(report), "仅依据本机记录，提及频次不能说明熟练程度或实际工时。"];
+      return lines.join("\n");
+    }
+    function coverage({ current: c, previous: p, sampleLimit }) {
+      return "技术和线索按用户消息统计，每期最多取最近 " + sampleLimit + " 个会话。本期覆盖 " +
+        c.analyzed + "/" + c.count + "，上期 " + p.analyzed + "/" + p.count + "。";
+    }
+
+    function Profile({ version, project, open }) {
+      const [span, range] = useState(7);
+      const [offset, move] = useState(0);
+      const [all, expand] = useState(false);
+      const request = useRequest("profile", { version, span, offset });
+      const report = request.value;
+      const { current, previous, projects, tech, habits, questions, achievements } = report ?? {};
+      const loading = report?.scan?.active || !!report?.pending;
+      function download() {
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(new Blob([periodText(report)], { type: "text/plain;charset=utf-8" }));
+        link.download = "personal-memory-" + current.start + "-" + current.end + ".txt";
+        link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1500);
+      }
+      function refs(row) {
+        return h("div", { className: "dpm-row" }, row.refs.map(r =>
+          h("button", { key: r.sessionId, onClick: () => open(r), title: r.project },
+            day(r.at), " · ", sources[r.source].name, " #", r.position)));
+      }
+      function findings(title, rows) {
+        return h("section", { className: "pm-block" }, h("h3", null, title),
+          !rows.length && h("small", null, loading ? "正在整理…" : "本期未找到跨会话重复线索。"),
+          rows.map(r => h("details", { key: r.refs[0].sessionId + ":" + r.refs[0].position, className: "pm-finding" },
+            h("summary", null, h("strong", null, r.count, " 个会话 · ", r.sources, " 个来源　"), r.text), refs(r))));
+      }
+      return h("div", { className: "pm-home pm-profile" },
+        h("div", { className: "dpm-row pm-between" }, h("h2", null, "个人知识画像"),
+          h("div", { className: "dpm-row" }, [7, 30, 90].map(n =>
+            h("button", { key: n, "aria-pressed": span === n, onClick: () => { range(n); move(0); expand(false); } }, n, " 天")))),
+        h("div", { className: "dpm-row" },
+          h("button", { disabled: offset >= 52, onClick: () => move(offset + 1) }, "上一期"),
+          h("strong", null, current ? current.start + " 至 " + current.end : "正在统计…"),
+          h("button", { disabled: !offset, onClick: () => move(offset - 1) }, "下一期"),
+          offset > 0 && h("button", { onClick: () => move(0) }, "回到本期")),
+        request.error && h("p", { role: "alert" }, request.error),
+        report && h(React.Fragment, null,
+          h("small", null, "按 UTC 会话日期汇总 · 对比 ", previous.start, " 至 ", previous.end),
+          h("div", { className: "pm-metrics" }, profileMetrics.map(([key, label]) =>
+            h("div", { key, className: "pm-block" }, h("small", null, label), h("b", null, current[key]),
+              h("small", null, "上期 ", previous[key], " · ", difference(current[key], previous[key]))))),
+          h("section", { className: "pm-block pm-summary" }, h("h3", null, "本期总结"),
+            h("p", null, !current.count && loading ? "正在汇总记录…" : periodSummary(report)),
+            h("small", null, coverage(report), " 不统计工时或熟练度。"),
+            report.scan?.error && h("small", { role: "alert" }, report.scan.error),
+            loading && h("small", { role: "status" }, report.scan?.active ? "正在扫描本机会话…" : "后台更新中，剩余 " + report.pending + " 个会话"),
+            !!(current.failed + previous.failed) && h("small", null, "两个周期共 ", current.failed + previous.failed, " 个会话读取失败，刷新可重试。"),
+            h("div", { className: "dpm-row" }, h("button", { disabled: loading, onClick: download }, "下载本期总结"),
+              h("small", null, "文本含项目路径及用户摘录，请妥善保管。"))),
+          h("div", { className: "pm-columns" },
+            h("section", { className: "pm-block" }, h("h3", null, "项目分布 · 全部会话"),
+              !projects.length && h("small", null, "暂无项目记录。"),
+              projects.slice(0, all ? projects.length : 6).map(r =>
+                h("button", { key: r.path, className: "pm-distribution", disabled: !r.path, onClick: () => project(r.path) },
+                  h("span", null, r.path || "未分配项目"), h("small", null, r.count, " · ", difference(r.count, r.previous)),
+                  h("meter", { min: 0, max: current.count, value: r.count, "aria-label": r.path || "未分配项目" }))),
+              projects.length > 6 && h("button", { onClick: () => expand(!all) }, all ? "收起" : "显示全部项目")),
+            h("section", { className: "pm-block" }, h("h3", null, "技术提及 · 按会话去重"),
+              !tech.length && h("small", null, loading ? "正在整理…" : "未匹配到已知技术名称。"),
+              tech.map(r => h("details", { key: r.name, className: "pm-finding" },
+                h("summary", null, h("strong", null, r.name), "　", r.count, " 个会话 · 上期 ", r.previous, " · ", difference(r.count, r.previous)),
+                refs(r))))),
+          h("small", null, "展开可查看最近 5 条出处。偏好和问题各展示最多 8 组，均为待核实线索。"),
+          h("div", { className: "pm-columns" }, findings("反复表达的偏好", habits), findings("高频问题", questions)),
+          h("section", { className: "pm-block" }, h("h3", null, "近期确认进展与已完成跟进"),
+            !achievements.length && h("small", null, "本期还没有已确认的进展或已完成的跟进。"),
+            achievements.map(r => h("button", { key: JSON.stringify([r.project, r.id]), className: "pm-line", onClick: () => project(r.project) },
+              h("span", null, r.title), h("small", null, day(r.at), " · ", projectName(r.project)))))));
+    }
+
     function Home({ refresh, overview, browse, navigate, project, insights }) {
       const info = overview.dashboard;
       const week = info.weekly;
@@ -1191,7 +1296,8 @@ window.__ModuleLoader__.load({
           h("strong", null, "近 7 天"),
           h("span", null, week.sources, " 个来源 · ", week.count, " 个会话 · ", week.projects, " 个项目"),
           week.top && h("button", { title: week.top[0], onClick: () => browse({project:week.top[0], since:recent(6)}) },
-            "讨论最多 · ", projectName(week.top[0]), "（", week.top[1], "）→")),
+            "讨论最多 · ", projectName(week.top[0]), "（", week.top[1], "）→"),
+          h("button", { onClick: () => navigate("profile") }, "查看周期总结 →")),
         info.pending !== null && h("button", { className: "pm-notice", onClick: () => navigate("extract") },
           info.pending ? info.pending + " 条记忆草稿待审核 →" : "查看上次提炼结果 →"),
         h(Attention, { project, create: insights.create, refresh }),
@@ -1368,12 +1474,15 @@ window.__ModuleLoader__.load({
         h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },
           h("button", { "aria-pressed": view === "home", onClick: () => setView("home") }, "概览"),
           h("button", { "aria-pressed": view === "discover", onClick: () => setView("discover") }, "智能发现"),
+          h("button", { "aria-pressed": view === "profile", onClick: () => setView("profile") }, "知识画像"),
           h("button", { "aria-pressed": view === "memory", onClick: () => setView("memory") }, "记忆库"),
           h("button", { "aria-pressed": view === "extract", onClick: () => setView("extract") }, "记忆提炼"),
           h("button", { "aria-pressed": view === "recap", onClick: () => setView("recap") }, "项目空间"),
           h("button", { "aria-pressed": view === "library", onClick: () => setView("library") }, "会话收件箱",
             overview && h("small", null, overview.overall))),
         view === "discover" && h(Discoveries, insights),
+        view === "profile" && h(Profile, { version, open: openEvidence,
+          project: path => { setRecapProject(path); setView("recap"); } }),
         view === "home" && (overview ? h(Home, { refresh, overview, insights, browse, navigate: setView,
           project: path => { setRecapProject(path); setView("recap"); } }) : h("p", null, library.error || "正在汇总会话…")),
         h("div", { hidden: view !== "memory" && view !== "extract" },
@@ -1661,6 +1770,14 @@ window.__ModuleLoader__.load({
       .pm-brief .pm-block {background:var(--pm-wash);gap:8px}
       .pm-brief p {margin:5px 0}
       .pm-brief summary {cursor:pointer}
+      .pm-profile {overflow-wrap:anywhere}
+      .pm-metrics {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,135px),1fr));gap:8px}
+      .pm-metrics .pm-block {gap:4px}
+      .pm-metrics b {font-size:24px;font-variant-numeric:tabular-nums}
+      .pm-summary {background:var(--pm-wash)}
+      .pm-summary p {margin:0;line-height:1.7}
+      .dpm .pm-distribution {display:grid;grid-template-columns:minmax(0,1fr) auto;text-align:left;gap:4px 12px;border:0}
+      .pm-distribution meter {width:100%;grid-column:1/-1}
       .pm-block h3 {margin:0;font-size:15px}
       .pm-between {justify-content:space-between}
       .dpm .pm-line {display:flex;justify-content:space-between;align-items:center;gap:10px;text-align:left;border:none;min-width:0}
