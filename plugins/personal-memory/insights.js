@@ -80,3 +80,47 @@ export async function analyze(runtime, selection, row, batch, signal) {
   return { ...result, facts, at: new Date().toISOString(), id: row.id, model: selection.model,
     digest: batch.digest, remaining: batch.remaining, seen: {} };
 }
+
+const signals = [
+  ["纠正", /不对|改成|纠正|不要再|应该是|instead of/i],
+  ["偏好", /默认|以后都|每次都|我习惯|请记住|always use|prefer /i],
+  ["待跟进", /下一步|待办|稍后|还没完成|后面再|todo\b/i],
+  ["想法", /能不能|要不要|考虑一下|我想做|如果能|what if/i],
+  ["问题", /[?？]|为什么|如何|怎么|报错|失败|how to/i],
+];
+function localFacts(row) {
+  const facts = [];
+  for (let i = row.messages.length - 1; i >= 0 && facts.length < 12; i--) {
+    const m = row.messages[i];
+    if (m.role !== "user") continue;
+    const text = m.text.trim().slice(0, 300);
+    const signal = signals.find(([, pattern]) => pattern.test(text));
+    if (signal) facts.push({ kind: signal[0], text, position: m.position ?? i + 1 });
+  }
+  return facts;
+}
+
+export function discover(transcripts, analyses = []) {
+  const groups = new Map(), topics = new Map(), sessions = [];
+  const index = new Map(analyses.map(item => [item.id, item]));
+  for (const row of transcripts) {
+    const saved = index.get(row.id);
+    const ai = saved && saved.digest === transcriptDigest(row) ? saved : null;
+    const facts = ai?.facts ?? localFacts(row);
+    const { id, title, source, project, at } = row;
+    sessions.push({ id, title, source, project, at, summary: ai?.summary, facts });
+    for (const topic of new Set(ai?.topics ?? [])) topics.set(topic, (topics.get(topic) || 0) + 1);
+    for (const fact of facts) {
+      const key = fact.kind + ":" + fact.text.toLowerCase().replace(/[\s\p{P}]+/gu, "");
+      if (!groups.has(key)) groups.set(key, { kind: fact.kind, text: fact.text, refs: [] });
+      const group = groups.get(key);
+      if (!group.refs.some(ref => ref.sessionId === id)) group.refs.push({
+        sessionId: id, title, source, at, project, position: fact.position, ai: !!ai,
+      });
+    }
+  }
+  const items = [...groups.values()];
+  for (const item of items) if (item.kind === "问题" && item.refs.length > 1) item.kind = "重复问题";
+  items.sort((a,b) => b.refs.length - a.refs.length);
+  return { sessions, items, topics: [...topics].sort((a,b) => b[1] - a[1]).slice(0, 8) };
+}

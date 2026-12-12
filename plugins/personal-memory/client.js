@@ -741,7 +741,42 @@ window.__ModuleLoader__.load({
         h("small", null, "按会话记录日期统计 · UTC"));
     }
 
-    function Home({ overview, browse, navigate, project }) {
+    function Discoveries({ data, brief, navigate, open, create, browse }) {
+      const [kind, choose] = useState("");
+      const [limit, more] = useState(10);
+      if (!data.value) return h("p", { role: "status" }, data.error || "正在整理近期会话…");
+      const { items, sessions, topics, failed } = data.value;
+      const filtered = items.filter(item => !kind || item.kind === kind);
+      const recentRows = sessions.filter(row => row.at >= recent(6));
+      const projects = new Set(recentRows.map(row => row.project).filter(Boolean));
+      return h("section", { className: "pm-block" },
+        h("div", { className: "dpm-row pm-between" },
+          h("h3", null, brief ? "值得关注" : "智能发现"),
+          brief && h("button", { onClick: () => navigate("discover") }, "查看全部 ", items.length, " 条 →")),
+        h("small", null, "最近 ", sessions.length, " 个可读会话 · 其中近 7 天涉及 ", projects.size, " 个项目",
+          failed ? " · 读取失败 " + failed : "", " · 待跟进仅表示未见完成记录"),
+        topics.length > 0 && h("div", { className: "dpm-row" }, "近期主题",
+          topics.map(([topic, count]) => h("span", { key: topic }, topic + " × " + count))),
+        !brief && h("div", { className: "dpm-row" }, ["", ...new Set(items.map(i => i.kind))].map(name =>
+          h("button", { key: name, "aria-pressed": kind === name, onClick: () => { choose(name); more(10); } }, name || "全部"))),
+        !filtered.length && h("small", null, "暂无匹配线索。可打开会话生成摘要，整理问题、方案和决策。"),
+        filtered.slice(0, brief ? 3 : limit).map(item => {
+          const ref = item.refs[0];
+          return h("details", { key: item.kind + item.text, className: "pm-finding" },
+            h("summary", null, h("strong", null, item.kind), "　", item.text.slice(0, 90), item.text.length > 90 && "…",
+              h("small", null, "　", item.refs.length, " 个出处")),
+            h("p", null, item.text),
+            item.refs.map(c => h("div", { className: "dpm-row", key: c.sessionId },
+              h(Source, { id: c.source }), h("small", null, c.ai ? "AI 归纳" : "原话线索"),
+              h("button", { onClick: () => open(c) }, c.title.slice(0, 42), " #", c.position))),
+            h("div", { className: "dpm-row" }, h("button", { onClick: () => browse({ id: ref.sessionId }) }, "查看完整会话"),
+              h("button", { onClick: () => create({ id: "", title: item.text.slice(0, 45), detail: item.text, ref,
+                category: ["纠正", "偏好"].includes(item.kind) ? "rule" : "experience" }) }, "编辑后存为记忆")));
+        }),
+        !brief && filtered.length > limit && h("button", { onClick: () => more(limit + 10) }, "显示更多"));
+    }
+
+    function Home({ overview, browse, navigate, project, insights }) {
       const info = overview.dashboard;
       const [term, setTerm] = useState("");
       return h("div", { className: "pm-home" },
@@ -751,6 +786,7 @@ window.__ModuleLoader__.load({
           h("button", { className: "dpm-primary" }, "搜索会话")),
         info.pending !== null && h("button", { className: "pm-notice", onClick: () => navigate("extract") },
           info.pending ? info.pending + " 条记忆草稿待审核 →" : "查看上次提炼结果 →"),
+        h(Discoveries, { ...insights, brief: true }),
         h("div", { className: "pm-columns" },
           h(Activity, { info, browse }),
           h("section", { className: "pm-block" }, h("h3", null, "继续上次"),
@@ -863,6 +899,9 @@ window.__ModuleLoader__.load({
         catch (problem) { setError(problem.message); }
         finally { setBusy(false); }
       }
+      const discoveries = useRequest("discover", ["home", "discover"].includes(view) && { version });
+      const insights = { data: discoveries, navigate: setView, open: openEvidence, browse,
+        create: item => { setSeed(item); setView("memory"); } };
       const currentSource = sources[source]?.name;
       const count = active.value?.total;
       const savedIds = overview?.saved ?? [];
@@ -885,12 +924,14 @@ window.__ModuleLoader__.load({
         view === "backup" && h(Backup, { restored }),
         h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },
           h("button", { "aria-pressed": view === "home", onClick: () => setView("home") }, "概览"),
+          h("button", { "aria-pressed": view === "discover", onClick: () => setView("discover") }, "智能发现"),
           h("button", { "aria-pressed": view === "memory", onClick: () => setView("memory") }, "记忆库"),
           h("button", { "aria-pressed": view === "extract", onClick: () => setView("extract") }, "记忆提炼"),
           h("button", { "aria-pressed": view === "recap", onClick: () => setView("recap") }, "项目回顾"),
           h("button", { "aria-pressed": view === "library", onClick: () => setView("library") }, "会话收件箱",
             overview && h("small", null, overview.overall))),
-        view === "home" && (overview ? h(Home, { overview, browse, navigate: setView,
+        view === "discover" && h(Discoveries, insights),
+        view === "home" && (overview ? h(Home, { overview, insights, browse, navigate: setView,
           project: path => { setRecapProject(path); setView("recap"); } }) : h("p", null, library.error || "正在汇总会话…")),
         h("div", { hidden: view !== "memory" && view !== "extract" },
           h(Memory, { extracting: view === "extract", navigate: setView, seed, clearSeed: () => setSeed(null), version, counts: overview?.counts ?? {}, target: memoryTarget,
@@ -1172,6 +1213,10 @@ window.__ModuleLoader__.load({
       .dpm-filters select {font-size:12px;max-width:190px}
       .dpm-source {display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
       .dpm-dot {width:7px;height:7px;border-radius:50%;display:inline-block;flex:none}
+      .pm-finding {overflow-wrap:anywhere;border-top:1px solid var(--pm-line);padding-top:10px}
+      .pm-finding summary {cursor:pointer}
+      .pm-finding strong {color:var(--pm-accent)}
+      .pm-finding .dpm-row {margin:8px 0}
       .pm-home,.pm-block {display:grid;gap:12px;min-width:0;align-content:start}
       .pm-columns {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:14px}
       .pm-block {border:1px solid var(--pm-line);border-radius:12px;padding:14px}

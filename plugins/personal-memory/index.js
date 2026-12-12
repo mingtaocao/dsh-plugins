@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
+import { discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
 import { localCatalog } from "./local.js";
 import { z } from "zod";
 import { dshContextSummaries, dshTranscript, imports, parseImport, searchSession, searchSessions, sessionOverview, summary } from "./history.js";
@@ -460,6 +460,20 @@ export async function install(ctx, local) {
             return true;
           });
         } else if (typeof op === "string" && /^(?:memory|recap)-/.test(op)) value = await recapRequest(input, request.signal);
+        else if (op === "discover") {
+          const data = domain.global.get();
+          const rows = [...await catalog(request.signal), ...await externalRows(data)]
+            .filter(row => !input.project || row.project === input.project).sort(byDate);
+          const candidates = await titles(rows.slice(0, 30), request.signal);
+          const transcripts = [];
+          let failed = 0;
+          for (const candidate of candidates) {
+            request.signal.throwIfAborted();
+            try { transcripts.push(await readHistory(candidate)); }
+            catch { failed++; }
+          }
+          value = { ...discover(transcripts, data.analyses), total: rows.length, failed };
+        }
         else if (op === "rescan") value = (await local.list(true)).revision;
         else if (op === "list") {
           const data = domain.global.get();
