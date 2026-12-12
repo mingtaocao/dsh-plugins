@@ -371,8 +371,11 @@ window.__ModuleLoader__.load({
             group.messages.map(message => h("div", { key: message.position, className: "dpm-batch-quote" },
               h("button", { onClick: () => open({ sessionId: group.id, position: message.position }) }, "你的原话 · #" + message.position),
               h("blockquote", null, message.excerpt))))),
+          batch.related?.length > 0 && h("details", null,
+            h("summary", null, "将同时发送的相关记忆 · " + batch.related.length),
+            batch.related.map(card => h("p", { key: card.id }, card.title, " · ", card.detail))),
           h("div", { className: "dpm-prepare dpm-confirm-box" },
-            h("p", null, batch.model ? "确认后，将按上面的范围调用 DSH 默认模型 " + batch.model + "。已确认的部分记忆也会用于判断是否需要更新旧条目。" :
+            h("p", null, batch.model ? "确认后，将按上面的范围调用 DSH 默认模型 " + batch.model + "。只附带上方列出的相关记忆用于判断更新。" :
               "请先在 DSH 设置中选择默认模型。"),
             batch.external && h("label", { className: "dpm-row" }, h("input", {
               type: "checkbox", checked: includeExternal, disabled: !!running, onChange: event => setIncludeExternal(event.target.checked),

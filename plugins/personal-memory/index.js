@@ -3,7 +3,7 @@ import { z } from "zod";
 import { dshContextSummaries, dshTranscript, imports, parseImport, searchSession, searchSessions, sessionOverview, summary } from "./history.js";
 import { maxUploadBytes, parseFiles } from "./imports.js";
 
-import { bundleSchema, approveRecap, collectChanges, describeCandidate, emptyRecap, fingerprintBatch, generateProposals, memoryEditSchema, memorySchema, previewMessages, projectMatches, recapSchema, recapView, reviewSchema } from "./recap.js";
+import { checkDuplicates, relatedCards, bundleSchema, approveRecap, collectChanges, describeCandidate, emptyRecap, fingerprintBatch, generateProposals, memoryEditSchema, memorySchema, previewMessages, projectMatches, recapSchema, recapView, reviewSchema } from "./recap.js";
 
 export const inject = ["storageDomain", "connection"];
 const route = "/api/dsh-personal-memory";
@@ -229,11 +229,12 @@ export async function apply(ctx) {
     if (rows.length !== ids.size) throw Error("有选中的会话已不存在，请重新选择。");
     const candidates = await titles(rows, signal);
     const batch = await collectChanges(candidates, recap.seen, readHistory, signal, { userOnly: true });
-    const previewId = fingerprintBatch(batch.refs, ids, selection, recap.updatedAt);
+    const related = relatedCards(recap.cards, batch.refs, new Set(rows.map(row => row.project)));
+    const previewId = fingerprintBatch(batch.refs, ids, selection, [recap.updatedAt, related]);
     if (confirm && previewId !== input.previewId) throw Error("会话内容或模型已变化，请重新预览本批。");
     const external = [...batch.refs.values()].some(row => row.source !== "dsh");
     if (confirm && external && input.includeExternal !== true) throw Error("请确认允许将所选导入摘录发送给模型。");
-    return { ...batch, previewId, external };
+    return { ...batch, previewId, external, related };
   }
 
   async function generate(project, input, requestSignal) {
@@ -259,7 +260,7 @@ export async function apply(ctx) {
       }
       const { refs, remaining, unreadable } = batch;
       if (!refs.size) return { ...recapView(recap), noChanges: true, unreadable };
-      const proposals = await generateProposals(ctx.get("llm"), selection, recap.cards, refs, signal, project === null ? "memory" : "project");
+      const proposals = await generateProposals(ctx.get("llm"), selection, batch.related ?? recap.cards, refs, signal, project === null ? "memory" : "project");
       signal.throwIfAborted();
       return await write(async () => {
         const latest = domain.global.get();
@@ -290,8 +291,8 @@ export async function apply(ctx) {
     if (personal && op === "candidates") return listCandidates(input, data, signal);
     if (personal && op === "preview") {
       const selection = model();
-      const { refs, remaining, unreadable, previewId, external } = await prepareMemory(input, data, readRecap(data, null), selection, signal);
-      return { previewId, external, model: selection?.model ?? null, scanned: refs.size, remaining, unreadable, groups: previewMessages(refs) };
+      const { refs, remaining, unreadable, previewId, external, related } = await prepareMemory(input, data, readRecap(data, null), selection, signal);
+      return { previewId, external, related, model: selection?.model ?? null, scanned: refs.size, remaining, unreadable, groups: previewMessages(refs) };
     }
     if (op === "generate") return generate(project, input, signal);
     let citation;
@@ -330,6 +331,7 @@ export async function apply(ctx) {
         if (current.cards.length >= 600) throw Error("已达到 600 条上限。");
         const at = new Date().toISOString();
         const card = { ...parsed.data, at, origin: citation ? "message" : "manual", evidence: citation ? [citation] : [] };
+        checkDuplicates([card, ...current.cards], new Set([card.id]));
         next = { ...current, cards: [card, ...current.cards], updatedAt: at };
       } else if (op === "save") {
         const review = reviewSchema.safeParse(input.review);
@@ -345,6 +347,7 @@ export async function apply(ctx) {
         if (!edit.success || !current.cards.some(card => card.id === edit.data.id)) throw Error("请检查记忆的标题和正文。");
         next = { ...current, cards: current.cards.map(card => card.id === edit.data.id ? { ...card, ...edit.data } : card),
           updatedAt: new Date().toISOString() };
+        checkDuplicates(next.cards, new Set([edit.data.id]));
       } else if (op === "remove") {
         if (current.draft) throw Error("请先处理已有草稿。");
         const bundles = current.bundles?.map(row => ({ ...row, ids: row.ids.filter(id => id !== input.id) }))

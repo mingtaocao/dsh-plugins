@@ -113,6 +113,22 @@ export function describeCandidate(row, messages, seen, signal) {
   return { pending, hints: [...hints], samples: samples.map(({ score, ...message }) => message) };
 }
 
+// Compare all titles locally before limiting model context. Never include
+// private cards or a workspace card in a mixed-workspace request.
+export function relatedCards(cards, refs, projects) {
+  const text = [...refs.values()].map(row => row.excerpt).join("\n").toLowerCase();
+  const matches = [];
+  for (const card of cards) {
+    if (!card.scope || (card.scope !== "*" && !(projects.size === 1 && projects.has(card.scope)))) continue;
+    const title = card.title.toLowerCase();
+    const terms = new Set(title.match(/[a-z0-9_]+/gu));
+    for (const match of title.matchAll(/(?=(\p{Script=Han}{2}))/gu)) terms.add(match[1]);
+    const score = text.includes(title) ? 1000 : [...terms].filter(term => text.includes(term)).length;
+    if (score) matches.push({ card, score });
+  }
+  return matches.sort((a, b) => b.score - a.score).slice(0, 30).map(row => row.card);
+}
+
 export function fingerprintBatch(refs, selected, model, updatedAt) {
   return createHash("sha256").update(JSON.stringify({
     selected: [...selected].sort(), model, updatedAt,
@@ -233,6 +249,17 @@ export function parseProposals(response, cards, refs, mode = "project") {
   return proposals;
 }
 
+export function checkDuplicates(cards, changed) {
+  const titles = new Map();
+  for (const card of cards) {
+    const key = JSON.stringify([card.scope || "", card.title.trim().toLowerCase()]);
+    const old = titles.get(key);
+    if (old && (changed.has(old.id) || changed.has(card.id))) throw Error(old.detail === card.detail ? "此范围已有相同记忆，请忽略重复项。" :
+      "同一范围已有同名记忆，请改名或选择更新旧记录。");
+    titles.set(key, card);
+  }
+}
+
 export function approveRecap(recap, review, now = new Date().toISOString(), maxCards = 120) {
   if (!recap.draft || recap.draft.id !== review.id) throw Error("草稿已经变化，请重新打开项目回顾。");
   const edits = new Map(review.items.map(item => [item.id, item]));
@@ -245,6 +272,7 @@ export function approveRecap(recap, review, now = new Date().toISOString(), maxC
     accepted.push({ scope: recap.cards.find(card => card.id === replace)?.scope, ...proposal, ...edit, id: replace ?? proposal.id });
   }
   const cards = [...accepted, ...recap.cards.filter(card => !replaced.has(card.id))];
+  if (maxCards === 600) checkDuplicates(cards, new Set(accepted.map(card => card.id)));
   if (cards.length > maxCards) throw Error("已达到 " + maxCards + " 条保存上限。请先整理旧记录。");
   return { ...(recap.bundles && { bundles: recap.bundles }), cards, seen: { ...recap.seen, ...recap.draft.seen }, updatedAt: now };
 }
