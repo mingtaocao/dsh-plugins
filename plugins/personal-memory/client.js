@@ -41,12 +41,22 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!key) return;
         const controller = new AbortController();
-        call(op, JSON.parse(key), controller.signal).then(value => {
-          if (!controller.signal.aborted) setRequest({ key, op, value });
-        }).catch(error => {
-          if (!controller.signal.aborted) setRequest({ key, op, error: error.message });
-        });
-        return () => controller.abort();
+        let timer, delay = 50;
+        async function load() {
+          try {
+            const value = await call(op, JSON.parse(key), controller.signal);
+            if (controller.signal.aborted) return;
+            setRequest({ key, op, value });
+            if (op === "list" && value.scan?.active) {
+              timer = setTimeout(load, delay);
+              delay = Math.min(1000, delay * 4);
+            }
+          } catch (error) {
+            if (!controller.signal.aborted) setRequest({ key, op, error: error.message });
+          }
+        }
+        load();
+        return () => { controller.abort(); clearTimeout(timer); };
       }, [op, key]);
       return request.key === key && request.op === op ? request : { loading: !!key };
     }
@@ -264,7 +274,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (project == null) return;
         const controller = new AbortController();
-        let timer;
+        let timer, delay = 50;
         async function update() {
           let result;
           try {
@@ -275,7 +285,10 @@ window.__ModuleLoader__.load({
           cache.current.set(key, result);
           if (cache.current.size > 10) cache.current.delete(cache.current.keys().next().value);
           redraw(n => n + 1);
-          if (active && !result.error && result.value.pending) timer = setTimeout(update, 600);
+          if (active && !result.error && (result.value.pending || result.value.scanning)) {
+            timer = setTimeout(update, result.value.scanning ? delay : 600);
+            delay = Math.min(1000, delay * 4);
+          }
         }
         if (active || !cache.current.has(key)) update();
         return () => { controller.abort(); clearTimeout(timer); };
@@ -314,7 +327,7 @@ window.__ModuleLoader__.load({
           } }, "复制项目上下文"), h("small", { role: "status" }, status)));
     }
 
-    function Recap({ active, browse, version, project, projects, chooseProject, open }) {
+    function Recap({ active, scanning, browse, version, project, projects, chooseProject, open }) {
       const timeline = useDiscovery(project || null, version, active);
       const pending = useRequest("recap-get", project && { project });
       const [override, setOverride] = useState(null);
@@ -351,7 +364,7 @@ window.__ModuleLoader__.load({
             h("option", { value: "", disabled: true }, "选择项目"),
             projects.map(path => h("option", { key: path, value: path, title: path }, projectName(path))))),
         active && project && h(Timeline, { key: project, project, browse, timeline, open, cards: recap?.cards ?? [] }),
-        !projects.length && h("div", { className: "dpm-empty" }, "有项目会话后，就可以提炼回顾。导入时可填写项目标签。"),
+        !scanning && !projects.length && h("div", { className: "dpm-empty" }, "有项目会话后，就可以提炼回顾。导入时可填写项目标签。"),
         pending.error && h("p", { className: "dpm-error", role: "alert" }, pending.error),
         feedback && h("p", { className: feedback.error ? "dpm-error" : "dpm-status",
           role: feedback.error ? "alert" : "status" }, feedback.text),
@@ -608,7 +621,7 @@ window.__ModuleLoader__.load({
             const value = await call("index-status", {}, controller.signal);
             if (controller.signal.aborted) return;
             update(value);
-            if (value.pending) timer = setTimeout(check, 1000);
+            if (value.pending || value.scan?.active) timer = setTimeout(check, 1000);
           } catch (error) { if (!controller.signal.aborted) report(error.message); }
         }
         if (!busy) check();
@@ -628,9 +641,12 @@ window.__ModuleLoader__.load({
           h("small", null, info.path || "当前仅使用内存索引，重启后重新生成。"),
           h("p", null, "已沉淀 · ", info.memories, " 条个人记忆，", info.projects, " 个项目回顾。"),
           h("small", null, "宿主数据目录 ", info.root, " · 导入、摘要、记忆和笔记由 DSH 保存。"),
-          h("p", { role: "status" }, busy ? "正在重新扫描日志…" : info.pending ? "后台更新中，剩余 " + info.pending : "索引任务已结束",
+          h("p", { role: "status" }, busy || info.scan?.active ? "正在扫描本机日志…" : info.pending ? "后台更新中，剩余 " + info.pending : "索引任务已结束",
             info.failed ? " · 失败 " + info.failed : ""),
-          h("button", { disabled: busy || !!info.pending, onClick: rebuild }, "重建本机索引"),
+          info.scan && h("p", null, info.scan.error || ("已检查 " + (info.scan.checked ?? 0) + " 个文件 · 解析 " +
+            (info.scan.parsed ?? 0) + " 个 · 复用 " + ((info.scan.checked ?? 0) - (info.scan.parsed ?? 0)) +
+            " 个" + (info.scan.failed ? " · 无法读取 " + info.scan.failed + " 项" : ""))),
+          h("button", { disabled: busy || info.scan?.active || !!info.pending, onClick: rebuild }, "重建本机索引"),
           h("small", null, " 重新读取会话，不调用模型，保留原文、AI 摘要和记忆。")),
         message && h("p", { role: "alert" }, message));
     }
@@ -937,7 +953,7 @@ window.__ModuleLoader__.load({
               h("button", { key:s.id, onClick: () => browse({id:s.id}) }, s.title.slice(0, 40)))))),
         !brief && h("div", { className: "dpm-row" }, ["", ...new Set(items.map(i => i.kind))].map(name =>
           h("button", { key: name, "aria-pressed": kind === name, onClick: () => { choose(name); more(10); } }, name || "全部"))),
-        !data.value.pending && !filtered.length && h("small", null, "暂无匹配线索。可打开会话生成摘要，整理问题、方案和决策。"),
+        !data.value.scanning && !data.value.pending && !filtered.length && h("small", null, "暂无匹配线索。可打开会话生成摘要，整理问题、方案和决策。"),
         filtered.slice(0, brief ? 3 : limit).map(item => {
           const ref = item.refs[0];
           return h("details", { key: item.kind + item.text, className: "pm-finding" },
@@ -974,13 +990,13 @@ window.__ModuleLoader__.load({
         h("div", { className: "pm-columns" },
           h(Activity, { info, browse }),
           h("section", { className: "pm-block" }, h("h3", null, "继续上次"),
-            !overview.rows.length && h("p", null, "暂无会话。打开「会话来源」检查本机目录或导入导出文件。"),
+            !overview.rows.length && h("p", null, overview.scan?.active ? "正在查找本机会话…" : "暂无会话。打开「会话来源」检查本机目录或导入导出文件。"),
             overview.rows.slice(0, 4).map(row => h("button", { key: row.id, className: "pm-line",
               onClick: () => browse({ id: row.id }) }, h("span", null, row.title), h(Source, { id: row.source }))))),
         h("section", { className: "pm-block" },
           h("div", { className: "dpm-row pm-between" }, h("h3", null, "最近项目"),
             h("button", { onClick: () => navigate("memory") }, info.memories, " 条已确认记忆 →")),
-          !info.projects.length && h("small", null, "有工作目录或项目标签的会话将在这里汇总。"),
+          !overview.scan?.active && !info.projects.length && h("small", null, "有工作目录或项目标签的会话将在这里汇总。"),
           info.projects.slice(0, 5).map(p => h("div", { key: p.path, className: "dpm-row pm-project" },
             h("button", { title: p.path, onClick: () => project(p.path) }, projectName(p.path)),
             Object.entries(p.counts).map(([id, n]) => h("button", { key: id, onClick: () => browse({ project: p.path, source: id }) },
@@ -1018,11 +1034,16 @@ window.__ModuleLoader__.load({
       const list = useRef(null);
       const filters = { day: dateFilter, source, project, since, saved, offset, version };
       const baseView = !dateFilter && !source && !project && !since && !saved && !offset;
-      const listing = useRequest("list", view === "library" && !submitted && !baseView && filters);
-      const library = useRequest("list", { version, dashboard: true });
+      const listing = useRequest("list", view === "library" && !submitted && !baseView && { ...filters, fast: true });
+      const library = useRequest("list", { version, dashboard: true, fast: true });
       const searching = useRequest("search", view === "library" && submitted && { ...filters, query: submitted });
       const active = submitted ? searching : baseView ? library : listing;
       const overview = library.value;
+      // Keep the current review target stable as more projects arrive.
+      useEffect(() => {
+        if (view === "recap" && !recapProject && overview?.defaultProject)
+          setRecapProject(overview.defaultProject);
+      }, [view, recapProject, overview?.defaultProject]);
       const rows = active.value?.groups ?? active.value?.rows ?? [];
       const selected = selection;
       const reading = useRequest("open", view === "library" && selected && { ...selected, version });
@@ -1073,7 +1094,7 @@ window.__ModuleLoader__.load({
         };
       }, [view, overview, selected, importSource, busy, submitted]);
       async function rescan() {
-        await call("rescan", { refresh: true });
+        await call("rescan", { refresh: true, fast: true });
         refresh();
       }
 
@@ -1127,6 +1148,9 @@ window.__ModuleLoader__.load({
             h("button", { className: "dpm-icon", "aria-label": "刷新会话库", title: "重新扫描本机目录并刷新会话库", disabled: busy, onClick: () => action(rescan) }, "↻"),
             h("button", { onClick: () => setImportSource("chatgpt") }, "会话来源"),
             h("button", { "aria-pressed": view === "backup", onClick: () => setView("backup") }, "数据管理"))),
+        overview?.scan?.active && view !== "backup" && h("small", { role: "status" },
+          "正在后台扫描本机会话 · 已检查 ", overview.scan.checked, " 个文件，已解析 ", overview.scan.parsed, " 个"),
+        overview?.scan?.error && h("small", { role: "alert" }, overview.scan.error),
         view === "backup" && h(React.Fragment, null,
           settings.value ? h(Automation, { settings: auto ?? settings.value, update: configure }) : h("p", null, settings.error || "读取设置…"),
           h(Storage, { refresh }), h(Backup, { restored })),
@@ -1147,7 +1171,7 @@ window.__ModuleLoader__.load({
           h(Memory, { extracting: view === "extract", navigate: setView, seed, clearSeed: () => setSeed(null), version, counts: overview?.counts ?? {}, target: memoryTarget,
             clearTarget: () => setMemoryTarget(null), open: openEvidence, changed: refresh })),
         h("div", { className: "dpm-recap-view", hidden: view !== "recap" },
-          overview && h(Recap, { active: view === "recap", browse, version, project: recapProject || overview.defaultProject || "",
+          overview && h(Recap, { active: view === "recap", scanning: overview.scan?.active, browse, version, project: recapProject || overview.defaultProject || "",
             projects: overview.recapProjects ?? [], chooseProject: setRecapProject, open: openEvidence }),
           !overview && h("p", { className: "dpm-empty-line", role: library.error ? "alert" : "status" }, library.error || "正在读取项目…")),
         view === "library" && h(React.Fragment, null,
@@ -1197,7 +1221,7 @@ window.__ModuleLoader__.load({
                     "aria-pressed": selected?.id === row.id && selected?.position === match.position },
                     h("span", null, match.role === "user" ? "提问" : "回复"),
                     h("span", null, h(Highlight, { text: match.text, query: submitted }))))))),
-              !rows.length && !active.loading && !active.error && h("div", { className: "dpm-empty" },
+              !rows.length && !active.loading && !active.error && !active.value?.scan?.active && h("div", { className: "dpm-empty" },
                 h("strong", null, submitted ? "没有找到相关会话" : saved ? "还没有收藏" : "这里还没有会话"),
                 h("p", null, submitted ? "试试更短的关键词，或清除当前筛选。" :
                   saved ? "在会话详情里点收藏，就能在这里找到它。" :

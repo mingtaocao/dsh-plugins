@@ -60,8 +60,9 @@ export async function install(ctx, local, store) {
   }
   async function externalById(data, id) {
     if (/^(claude-code|codex):/.test(id)) {
-      const { rows } = await local.list();
-      const match = rows.find(row => row.id === id);
+      const preview = await local.list(false, true);
+      const match = preview.rows.find(row => row.id === id) ??
+        (preview.scan?.active ? (await local.list()).rows.find(row => row.id === id) : undefined);
       if (match) return match;
     }
     return data.sessions.find(row => row.id === id);
@@ -261,7 +262,7 @@ export async function install(ctx, local, store) {
   const readTranscript = row => row.local ? local.read(row.id) : row.source === "dsh" ? readDsh(row) : row;
   const readHistory = row => row.local ? local.read(row.id) : row.source === "dsh" ? readDsh(row, true) : row;
   const timeline = timelineIndex(store, local, readHistory);
-  ctx.effect(() => () => timeline.close());
+  ctx.effect(() => () => { local.close?.(); timeline.close(); });
 
 
   function autoStatus() {
@@ -565,11 +566,12 @@ export async function install(ctx, local, store) {
             await local.reset?.();
             timeline.clear();
             const data = domain.global.get();
-            const rows = [...await catalog(request.signal), ...await externalRows(data)].sort(byDate);
+            await local.list(false, true);
+            const rows = [...await catalog(request.signal), ...data.sessions].sort(byDate);
             for (const row of rows) timeline.lookup(row);
           }
           const data = domain.global.get();
-          value = { ...timeline.status(), root: storageRoot(), imported: data.sessions.length,
+          value = { ...timeline.status(), scan: local.progress?.(), root: storageRoot(), imported: data.sessions.length,
             analyses: data.analyses?.length ?? 0, memories: data.memory?.cards.length ?? 0,
             projects: Object.keys(data.recaps ?? {}).length };
         } else if (typeof op === "string" && /^(?:memory|recap)-/.test(op)) value = await recapRequest(input, request.signal);
@@ -577,7 +579,8 @@ export async function install(ctx, local, store) {
           const data = domain.global.get();
           const native = await catalog(request.signal);
           const paths = [...new Set(native.map(row => row.project).filter(Boolean))];
-          const rows = [...native, ...await externalRows(data)]
+          const snapshot = await local.list(false, !!input.fast);
+          const rows = [...native, ...await externalRows(data, snapshot)]
             .filter(row => !input.project || projectMatches(input.project, paths, row)).sort(byDate);
           const candidates = await titles(rows.slice(0, 30), request.signal);
           const analyses = new Map(data.analyses?.map(a => [a.id, a]));
@@ -588,19 +591,19 @@ export async function install(ctx, local, store) {
             request.signal.throwIfAborted();
             results = collect();
           }
-          value = { ...discover(results.map(r => r.session)), total: rows.length,
+          value = { ...discover(results.map(r => r.session)), scanning: !!snapshot.scan?.active, total: rows.length,
             pending: results.filter(r => r.pending).length, failed: results.filter(r => r.failed).length };
         }
         else if (op === "rescan") {
           if (input.refresh) timeline.retry();
-          value = (await local.list(true)).revision;
+          value = (await local.list(true, !!input.fast)).revision;
         }
         else if (op === "list") {
           const data = domain.global.get();
-          const snapshot = await local.list();
+          const snapshot = await local.list(false, !!input.fast);
           const external = await externalRows(data, snapshot);
           const rows = [...external.map(row => row.local ? row : summary(row)), ...await catalog(request.signal)].sort(byDate);
-          if (input.dashboard) timeline.prune(rows, !!sessionQuery);
+          if (input.dashboard && !snapshot.scan?.active) timeline.prune(rows, !!sessionQuery);
           const projects = [...new Set(rows.map(row => row.project).filter(Boolean))].sort();
           const dshProjects = [...new Set(rows.filter(row => row.source === "dsh").map(row => row.project).filter(Boolean))];
           const recapProjects = projects.filter(project => dshProjects.includes(project) || !dshProjects.some(path =>
@@ -619,7 +622,7 @@ export async function install(ctx, local, store) {
             rows: (await titles(filtered.slice(offset, offset + pageSize), request.signal)).map(row =>
               ({ ...row, processed: processed.get(row.id) ?? 0 })),
             dashboard: input.dashboard ? overview(rows, data) : undefined,
-            total: filtered.length, counts, projects, recapProjects, localDirectories: snapshot.statuses, localRevision: snapshot.revision,
+            total: filtered.length, counts, projects, recapProjects, scan: snapshot.scan, localDirectories: snapshot.statuses, localRevision: snapshot.revision,
             defaultProject: rows.find(row => row.source === "dsh" && row.project)?.project ?? recapProjects[0],
             overall: rows.length, saved: rows.filter(row => Object.hasOwn(data.saved ?? {}, row.id)).map(row => row.id),
             includeImports: data.includeImports, dshAvailable: !!sessionQuery,

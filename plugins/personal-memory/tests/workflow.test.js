@@ -416,3 +416,72 @@ test("an unusable SQLite path falls back to memory without overwriting the file"
   assert.equal(store.get("test").value, 1);
   store.close();
 });
+
+test("cold dashboard and discovery return before local parsing, full search joins the scan", async t => {
+  const roots = await sandbox(t);
+  await mkdir(roots[0].dir, { recursive: true });
+  await writeFile(path.join(roots[0].dir, "chat.jsonl"), line("one", "下一步上线"));
+  const store = await openIndex("");
+  const local = localCatalog(roots, store);
+  const sessions = [{ id: "chatgpt:1", source: "chatgpt", title: "导入", project: "/demo", at: "", messages: [] }];
+  const { call } = await fixture({ sessions }, undefined, local, store);
+  const [dashboard, discovery] = await Promise.all([
+    call("list", { fast: true, dashboard: true }), call("discover", { fast: true }),
+  ]);
+  assert.equal(dashboard.scan.active, true);
+  assert.equal(dashboard.overall, 1);
+  assert.equal(discovery.scanning, true);
+  assert.equal(discovery.sessions[0].title, "导入");
+  assert.equal((await call("search", { query: "上线" })).total, 1);
+  const ready = await call("list", { fast: true, dashboard: true });
+  assert.equal(ready.overall, 2);
+  assert.deepEqual(ready.scan, { active: false, checked: 1, parsed: 1, failed: 0 });
+  assert.equal((await call("discover")).items[0].text, "下一步上线");
+  const rebuild = await call("index-rebuild");
+  assert.equal(rebuild.scan.active, true);
+  assert.equal((await call("list")).overall, 2);
+  await local.close();
+});
+
+test("interrupted scan resumes from committed SQLite files, without pruning unseen logs", async t => {
+  const roots = await sandbox(t);
+  const home = path.dirname(roots[0].dir);
+  await mkdir(roots[0].dir, { recursive: true });
+  for (let i = 0; i < 6; i++)
+    await writeFile(path.join(roots[0].dir, i + ".jsonl"), line(String(i), "下一步发布" + i));
+  const first = await openIndex(home);
+  first.set("file:missing", { stamp: "previous scan" });
+  const checkpoint = Promise.withResolvers();
+  let count = 0;
+  const local = localCatalog(roots, { ...first, set(key, value) {
+    first.set(key, value);
+    if (key.startsWith("file:") && ++count === 3) checkpoint.resolve();
+  } });
+  assert.equal((await local.list(false, true)).scan.active, true);
+  await checkpoint.promise;
+  const partial = await local.list(false, true);
+  assert.equal(partial.rows.length, 3);
+  assert.equal(partial.scan.active, true);
+  await local.close();
+  assert.equal(first.get("file:missing").stamp, "previous scan");
+  first.close();
+  const second = await openIndex(home);
+  t.after(() => second.close());
+  const restarted = localCatalog(roots, second);
+  const ready = await restarted.list();
+  assert.equal(ready.rows.length, 6);
+  assert.equal(ready.scan.parsed, 3);
+  assert.equal(ready.scan.checked, 6);
+  assert.equal(second.get("file:missing"), null);
+  await appendFile(path.join(roots[0].dir, "0.jsonl"), line("0", "发布完成"));
+  await rename(path.join(roots[0].dir, "1.jsonl"), path.join(roots[0].dir, "1.old"));
+  const preview = await restarted.list(true, true);
+  assert.equal(preview.scan.active, true);
+  assert.equal(preview.rows.length, 6);
+  const updated = await restarted.list();
+  assert.equal(updated.rows.length, 5);
+  assert.equal(updated.scan.parsed, 1);
+  assert.equal(updated.rows.find(r => r.id === "claude-code:0").messages, 2);
+  assert.ok(updated.revision > preview.revision);
+  await restarted.close();
+});

@@ -40,15 +40,16 @@ async function parseLog(file, signal) {
   } finally { await handle.close(); }
 }
 
-async function* walk(dir, status) {
+async function* walk(dir, status, signal) {
   let entries;
   try { entries = await readdir(dir, { withFileTypes: true }); }
   catch { status.failed++; return; }
   for (const entry of entries) {
+    signal.throwIfAborted();
     if (entry.isSymbolicLink()) continue;
     const name = entry.name;
     const full = path.join(dir, name);
-    if (entry.isDirectory() && name !== "subagents") yield* walk(full, status);
+    if (entry.isDirectory() && name !== "subagents") yield* walk(full, status, signal);
     if (entry.isFile() && /\.jsonl$/i.test(name) && !/^(agent-|journal\.jsonl$)/i.test(name)) yield full;
   }
 }
@@ -56,19 +57,38 @@ async function* walk(dir, status) {
 export function localCatalog(roots = defaultRoots(), store) {
   let cache = new Map();
   let snapshot;
-  let scanning;
+  let job;
+  let closed = false;
+  let revision = 0;
+  let lastProgress;
 
-  async function scan() {
+  // Only build row arrays when a client asks for a preview or the scan finishes.
+  // Later scans keep the complete prior snapshot visible until the atomic swap.
+  function materialize({ files, statuses }) {
+    const counts = new Map();
+    const rows = [];
+    for (const { row, status } of files.values()) {
+      counts.set(status, (counts.get(status) ?? 0) + 1);
+      rows.push(row);
+    }
+    return { rows, statuses: statuses.map(s => ({ ...s, count: counts.get(s) ?? 0 })), revision };
+  }
+
+  function progress() {
+    return { active: !!job, ...(job?.stats ?? lastProgress) };
+  }
+
+  async function scan({ files, statuses, stats, controller: { signal } }) {
     const next = new Map();
-    const files = new Map();
-    const statuses = [];
     for (const { source, dir } of roots) {
+      signal.throwIfAborted();
       const status = { source, dir, state: "ready", count: 0, failed: 0, partial: 0 };
       statuses.push(status);
       let root;
       try { root = await realpath(dir); }
       catch (error) { status.state = error.code === "ENOENT" ? "missing" : "unavailable"; continue; }
-      for await (const full of walk(root, status)) {
+      for await (const full of walk(root, status, signal)) {
+        signal.throwIfAborted();
         try {
           const stat = await lstat(full);
           if (!stat.isFile()) continue;
@@ -77,50 +97,85 @@ export function localCatalog(roots = defaultRoots(), store) {
           if (file?.stamp !== stamp) {
             file = { path: full, root, stamp, source, ino: stat.ino, dev: stat.dev, modified: stat.mtimeMs };
             const saved = store?.get("file:" + full);
-            if (saved?.stamp === stamp) {
+            if (saved?.stamp === stamp && Array.isArray(saved.rows)) {
               file.rows = saved.rows;
               file.partial = saved.partial;
             } else {
-              const rows = await parseLog(file);
+              const rows = await parseLog(file, signal);
+              signal.throwIfAborted();
               file.rows = rows.map(row => ({ ...summary(row), local: true,
                 at: row.at || stat.mtime.toISOString() }));
               for (const row of rows) store?.set("local:" + row.id, { version: stamp, ...projectRow(row, true) });
+              // The file record is the completion marker. An interrupted file is
+              // parsed again, and only after checking its current version.
               store?.set("file:" + full, { stamp, rows: file.rows, partial: file.partial });
+              stats.parsed++;
             }
           }
           next.set(full, file);
+          stats.checked++;
           if (file.partial) status.partial++;
           for (const row of file.rows) {
             const old = files.get(row.id);
             if (!old || old.file.modified < file.modified) files.set(row.id, { file, row, status });
           }
-        } catch { status.failed++; }
+        } catch { signal.throwIfAborted(); status.failed++; }
       }
     }
+    signal.throwIfAborted();
     const changed = next.size !== cache.size || [...next].some(([key, value]) => cache.get(key) !== value);
-    const revision = (snapshot?.revision ?? 0) + Number(changed);
+    if (changed) revision++;
     if (store) for (const key of store.keys()) {
       if (key.startsWith("file:") && !next.has(key.slice(5))) store.delete(key);
       if (key.startsWith("local:") && !files.has(key.slice(6))) store.delete(key);
     }
     cache = next;
-    const rows = [];
-    for (const { row, status } of files.values()) { status.count++; rows.push(row); }
-    snapshot = { rows, statuses, files, revision, at: Date.now() };
-    return snapshot;
+    snapshot = { ...materialize({ files, statuses }), files, at: Date.now() };
+    stats.failed = statuses.reduce((sum, s) => sum + s.failed + Number(s.state === "unavailable"), 0);
   }
 
+  function start() {
+    const current = { files: new Map(), statuses: [], controller: new AbortController(),
+      stats: { checked: 0, parsed: 0 } };
+    job = current;
+    current.done = scan(current).catch(() => {
+      if (!current.controller.signal.aborted) current.stats.error = "本机扫描未完成，请刷新重试。";
+    }).finally(() => {
+      lastProgress = current.stats;
+      job = undefined;
+    });
+  }
+
+  async function stop() {
+    job?.controller.abort();
+    await job?.done;
+  }
+  const matchFor = id => (snapshot ?? job)?.files.get(id);
   return {
-    stamp(id) { return snapshot?.files.get(id)?.file.stamp; },
-    async reset() { await scanning; cache.clear(); snapshot = undefined; },
-    async list(force = false) {
-      if (!scanning && (force || !snapshot || Date.now() - snapshot.at > 10000))
-        scanning = scan().finally(() => { scanning = null; });
-      const { rows, statuses, revision } = await (scanning ?? snapshot);
-      return { rows, statuses, revision };
+    progress,
+    stamp(id) { return matchFor(id)?.file.stamp; },
+    async close() { closed = true; await stop(); },
+    async reset() {
+      await stop();
+      cache.clear();
+      snapshot = lastProgress = undefined;
+      revision++;
+    },
+    async list(force = false, fast = false) {
+      if (closed) throw Error("本机会话库已关闭。");
+      if (!job && (force || !snapshot || Date.now() - snapshot.at > 10000)) start();
+      if (!fast && job) {
+        const current = job;
+        await current.done;
+        if (current.controller.signal.aborted) throw Error("本机扫描已中断，请刷新。");
+      }
+      if (!fast && lastProgress?.error) throw Error(lastProgress.error);
+      const data = snapshot ?? (job && fast ? materialize(job) : null);
+      if (!data) throw Error(lastProgress?.error || "本机扫描已中断，请刷新。");
+      return { rows: data.rows, statuses: data.statuses, revision: data.revision, scan: progress() };
     },
     async read(id, signal) {
-      const match = snapshot?.files.get(id);
+      const match = matchFor(id);
       if (!match) throw Error("未找到本机会话，请刷新。");
       const rows = await parseLog(match.file, signal);
       const row = rows.find(row => row.id === id);
