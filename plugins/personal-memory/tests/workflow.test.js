@@ -553,7 +553,9 @@ test("track a verified message, prevent duplicates, complete, restore and reopen
   const { revision } = await call("restore-preview", { file });
   await call("restore", { file, revision });
   assert.deepEqual((await call("recap-get", { project })).cards, done.cards);
-  const reopened = await call("recap-complete", { ...complete, done: false });
+  assert.ok(done.revision);
+  await assert.rejects(call("recap-complete", { ...complete, done: false, revision: "stale" }), /变化/);
+  const reopened = await call("recap-complete", { ...complete, done: false, revision: done.revision });
   assert.deepEqual(reopened.cards, [task]);
 });
 
@@ -754,4 +756,28 @@ test("profile fills asynchronously, reuses indexed user facts and leaves storage
   assert.equal(reads, 2);
   assert.deepEqual(await call("backup"), backup);
   await assert.rejects(call("profile", { span: -5, offset: 0 }), /周期/);
+});
+
+test("favorites and notes survive independent edits, old records and knowledge restores", async () => {
+  const id = "codex:notes";
+  const session = { id, source: "codex", title: "例", project: "", at: "", messages: [{ role: "user", text: "测试", at: "" }] };
+  const { call } = await fixture({ sessions: [session], saved: { [id]: { note: "旧笔记" } } });
+  assert.deepEqual((await call("list")).saved, [id]);
+  assert.deepEqual(await call("save", { id, favorite: false }), { note: "旧笔记", favorite: false });
+  assert.equal((await call("list", { saved: true })).total, 0);
+  assert.equal((await call("list", { noted: true })).total, 1);
+  const edit = (original, note) => call("save", { id, original, note, noteOnly: true });
+  await edit("旧笔记", "新笔记");
+  await assert.rejects(edit("旧笔记", "过期"), /其他窗口/);
+  const file = await call("backup", { knowledge: true });
+  assert.deepEqual(await call("save", { id, favorite: true }), { note: "新笔记" });
+  assert.deepEqual(await edit("新笔记", ""), { note: "" });
+  const { revision } = await call("restore-preview", { file });
+  await call("restore", { file, revision });
+  assert.deepEqual((await call("open", { id })).saved, { note: "新笔记", favorite: false });
+  assert.equal(await edit("新笔记", ""), null);
+  await edit("", "纯笔记");
+  assert.deepEqual((await call("list")).saved, []);
+  assert.deepEqual((await call("list")).noted, [id]);
+  await assert.rejects(edit("纯笔记", "a".repeat(2001)));
 });

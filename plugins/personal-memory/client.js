@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
       return reply.value;
     }
 
-    function useRequest(op, args) {
+    function useRequest(op, args, reload = 0) {
       const key = args ? JSON.stringify(args) : "";
       const [request, setRequest] = useState({});
       useEffect(() => {
@@ -60,12 +60,15 @@ window.__ModuleLoader__.load({
               delay = Math.min(1000, delay * 4);
             }
           } catch (error) {
-            if (!controller.signal.aborted) setRequest({ key, op, error: error.message });
+            if (!controller.signal.aborted) setRequest(previous => ({
+              key, op, error: error.message,
+              value: op === "list" && previous.key === key && previous.op === op ? previous.value : undefined,
+            }));
           }
         }
         load();
         return () => { controller.abort(); clearTimeout(timer); };
-      }, [op, key]);
+      }, [op, key, reload]);
       return request.key === key && request.op === op ? request : { loading: !!key };
     }
 
@@ -275,7 +278,7 @@ window.__ModuleLoader__.load({
     }
 
     // Keep a small workspace-local cache. Restoring a backup remounts Workspace.
-    function useDiscovery(project, version, active) {
+    function useDiscovery(project, version, active, reload = 0) {
       const cache = useRef(new Map());
       const [, redraw] = useState(0);
       const key = JSON.stringify([version, project]);
@@ -300,7 +303,7 @@ window.__ModuleLoader__.load({
         }
         if (active || !cache.current.has(key)) update();
         return () => { controller.abort(); clearTimeout(timer); };
-      }, [key, active]);
+      }, [key, active, reload]);
       return cache.current.get(key) ?? {};
     }
 
@@ -413,13 +416,23 @@ window.__ModuleLoader__.load({
       const timeline = useDiscovery(project || null, version, active);
       const completion = completions.get(project) ?? 0;
       const pending = useRequest("recap-get", project && { project, completion });
+      const snapshots = useRef(new Map());
       const [override, setOverride] = useState(null);
       const [includeExternal, setIncludeExternal] = useState(false);
       const [running, setRunning] = useState("");
       const [feedback, setFeedback] = useState(null);
       const request = useRef(null);
       useEffect(() => () => request.current?.abort(), []);
-      const recap = override?.project === project && override.completion === completion ? override.data : pending.value;
+      const cached = snapshots.current.get(project);
+      const latest = override?.project === project && override.completion === completion ? override.data : pending.value;
+      const recap = latest ?? (cached?.completion === completion ? cached.data : undefined);
+      useEffect(() => {
+        if (!latest) return;
+        const cache = snapshots.current;
+        cache.delete(project);
+        cache.set(project, { completion, data: latest });
+        if (cache.size > 10) cache.delete(cache.keys().next().value);
+      }, [latest, project, completion]);
       async function act(op, input) {
         const controller = new AbortController();
         request.current = controller;
@@ -427,7 +440,7 @@ window.__ModuleLoader__.load({
         setFeedback(null);
         try {
           const result = await call(op, { project, ...input }, controller.signal);
-          setOverride({ project, completion, data: { model: recap.model, ...result } });
+          setOverride({ project, completion, data: { layers: recap.layers, model: recap.model, ...result } });
           if (result.noChanges) setFeedback({ text: result.unreadable
             ? "已读会话没有新内容，另有 " + result.unreadable + " 个会话读取失败。" : "没有新增或变更的消息。" });
           if (op === "recap-track") setFeedback({ text: "已加入下一步。" });
@@ -449,11 +462,11 @@ window.__ModuleLoader__.load({
             projects.map(path => h("option", { key: path, value: path, title: path }, projectLabel(path))))),
         feedback && h("p", { className: feedback.error ? "dpm-error" : "dpm-status",
           role: feedback.error ? "alert" : "status" }, feedback.text),
-        active && project && h(ProjectBrief, { key: "brief:" + project, project, timeline, recap, layers: pending.value?.layers, open, create, act, running }),
+        active && project && h(ProjectBrief, { key: "brief:" + project, project, timeline, recap, layers: recap?.layers, open, create, act, running: running || !latest }),
         active && project && h(Timeline, { key: "timeline:" + project, project, browse, timeline, open, cards: recap?.cards ?? [] }),
         !scanning && !projects.length && h("div", { className: "dpm-empty" }, "有项目会话后，就可以提炼回顾。导入时可填写项目标签。"),
         pending.error && h("p", { className: "dpm-error", role: "alert" }, pending.error),
-        recap && !recap.draft && h("div", { className: "dpm-generate dpm-row" },
+        latest && !recap.draft && h("div", { className: "dpm-generate dpm-row" },
           h("div", null,
             h("label", { className: "dpm-row" }, h("input", { type: "checkbox", checked: includeExternal, disabled: !!running,
               onChange: e => setIncludeExternal(e.target.checked) }), "纳入同项目的本机日志和手动导入会话"),
@@ -463,7 +476,7 @@ window.__ModuleLoader__.load({
             onClick: () => act("recap-generate", { includeExternal }) },
             running === "recap-generate" ? "正在提炼…" : recap.updatedAt ? "提炼新增内容" : "生成回顾"),
           running === "recap-generate" && h("button", { onClick: () => request.current?.abort() }, "取消")),
-        recap?.draft && h(Draft, { key: recap.draft.id, draft: recap.draft, cards: recap.cards, open, busy: !!running, action: act }));
+        latest?.draft && h(Draft, { key: recap.draft.id, draft: recap.draft, cards: recap.cards, open, busy: !!running, action: act }));
     }
 
     const memoryTypes = {
@@ -739,7 +752,7 @@ window.__ModuleLoader__.load({
           const input = JSON.parse(await file.text());
           const info = await call("restore-preview", { file: input });
           if (!window.confirm(info.partial ? "将替换记忆、草稿、项目回顾和收藏笔记，恢复 " + info.memories + " 条记忆、" + info.archived + " 条归档、" +
-            info.projects + " 个项目回顾、" + info.notes + " 条收藏笔记。保留会话和分析设置，关闭记忆召回授权。" :
+            info.projects + " 个项目回顾、" + info.notes + " 条收藏或笔记。保留会话和分析设置，关闭记忆召回授权。" :
             "将覆盖当前插件全部数据，导入 " + info.memories + " 条记忆、" + info.archived + " 条归档、" + info.sessions +
             " 个导入会话和 " + info.projects + " 份项目回顾，并关闭 AI 检索与自动分析授权。请确认已备份当前数据。")) return;
           await call("restore", { file: input, revision: info.revision });
@@ -751,7 +764,7 @@ window.__ModuleLoader__.load({
         h("p", null, "JSON 包含导入的对话、笔记、记忆、版本、草稿和项目回顾。不包含 DSH 原生会话和自动识别的本机日志。文件未加密，请妥善保管。"),
         h("button", { disabled: busy, onClick: () => run() }, "下载完整备份"),
         h("button", { disabled: busy, onClick: () => run(null, true) }, "仅备份记忆与笔记"),
-        h("p", null, "精简备份含记忆、归档、复核时间、版本、组合、草稿、项目回顾、收藏笔记和引用摘录，不含完整会话及 AI 摘要。"),
+        h("p", null, "精简备份含记忆、归档、复核时间、版本、组合、草稿、项目回顾、收藏、笔记和引用摘录，不含完整会话及 AI 摘要。"),
         h("label", null, " 恢复备份 ", h("input", { type: "file", accept: ".json", disabled: busy,
           onChange: e => { const file = e.target.files[0]; e.target.value = ""; if (file) run(file); } })),
         message && h("p", { role: "alert" }, message));
@@ -1151,10 +1164,28 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(null);
       const [handled, setHandled] = useState([]);
       const [error, report] = useState("");
-      async function run(row, op, input, button) {
+      const [undo, setUndo] = useState(null);
+      useEffect(() => {
+        if (!undo || busy) return;
+        const timer = setTimeout(() => setUndo(null), 7000);
+        return () => clearTimeout(timer);
+      }, [undo, busy]);
+      async function reopen() {
+        const { row, revision } = undo;
         setBusy(row); report("");
         try {
-          await call(op, input);
+          await call("recap-complete", { project: row.project, id: row.id, done: false, revision });
+          setHandled(previous => previous.filter(item => item !== row));
+          setUndo(null);
+          onHandled(row.project);
+        } catch (problem) { report(problem.message); }
+        finally { setBusy(null); }
+      }
+      async function run(row, op, input, button) {
+        setBusy(row); report("");
+        let result;
+        try {
+          result = await call(op, input);
         } catch (problem) {
           report(problem.message);
           setBusy(null);
@@ -1165,13 +1196,13 @@ window.__ModuleLoader__.load({
         const id = op === "recap-complete" ? "tasks" : "reviews";
         const count = id === "tasks" ? tasks.length : reviews.length;
         await dismiss(button, count, expanded[id]).catch(() => {});
+        if (op === "recap-complete" && result.revision) setUndo({ row, revision: result.revision });
         setHandled(previous => [...previous, row]);
         setBusy(null);
       }
       async function dismiss(button, count, expanded) {
         if (!button.isConnected || !button.animate || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-        const selector = tasks.length + reviews.length === 1 ? ".pm-attention"
-          : count === 1 ? ".pm-queue" : ".pm-task,.pm-finding";
+        const selector = count === 1 ? ".pm-queue" : ".pm-task,.pm-finding";
         const target = button.closest(selector);
         // When a hidden row will take this slot, keep its space during the fade.
         const frames = count > 2 && !expanded
@@ -1183,16 +1214,19 @@ window.__ModuleLoader__.load({
       if (!request.value) return request.error ? h("small", { role: "alert" }, request.error) : null;
       const tasks = request.value.tasks.filter(row => !handled.includes(row));
       const reviews = request.value.reviews.filter(row => !handled.includes(row));
-      if (!tasks.length && !reviews.length) return null;
+      if (!tasks.length && !reviews.length && !undo && !error) return null;
       function group(id, title, rows, render) {
         if (!rows.length) return null;
-        return h("section", { className: "pm-queue" },
+        return h("section", { className: "pm-queue", key: id },
           h("div", { className: "dpm-row" }, h("h3", null, title), h("strong", { className: "pm-badge" }, rows.length)),
           rows.slice(0, expanded[id] ? rows.length : 2).map(render),
           rows.length > 2 && h("button", { className: "pm-link", onClick: () => expand({ ...expanded, [id]: !expanded[id] }) },
             expanded[id] ? "收起" : "查看其余 " + (rows.length - 2) + " 条"));
       }
       return h("section", { className: "pm-block pm-attention", "aria-label": "需要处理" },
+        undo && h("div", { className: "dpm-row pm-between", role: "status" },
+          h("small", null, "已完成 · ", undo.row.title),
+          h("button", { disabled: !!busy, onClick: reopen }, "撤销完成")),
         group("tasks", "待跟进", tasks, task =>
           h("article", { key: JSON.stringify([task.project, task.id]), className: "pm-task" },
             h("div", null, task.title === task.detail ? h("b", null, task.title) :
@@ -1403,18 +1437,31 @@ window.__ModuleLoader__.load({
         else setReview(n => n + 1);
       }
       const [importSource, setImportSource] = useState("");
-      const [note, setNote] = useState(null);
+      const [drafts, setDrafts] = useState(() => new Map());
+      const [annotations, setAnnotations] = useState(() => new Map());
+      const [filterRevision, updateFilters] = useState(0);
+      const [noted, setNoted] = useState(false);
+      const returnPosition = useRef(null);
+      function draftFor(id, value) {
+        setDrafts(previous => {
+          const next = new Map(previous);
+          if (value === null) next.delete(id);
+          else next.set(id, value);
+          return next;
+        });
+      }
       const [status, setStatus] = useState("");
       const [error, setError] = useState("");
       const [busy, setBusy] = useState(false);
       const reader = useRef(null);
       const hit = useRef(null);
       const list = useRef(null);
-      const filters = { day: dateFilter, source, project, since, saved, offset, version };
-      const baseView = !dateFilter && !source && !project && !since && !saved && !offset;
-      const listing = useRequest("list", view === "library" && !submitted && !baseView && { ...filters, fast: true });
-      const library = useRequest("list", { version, dashboard: true, fast: true });
-      const searching = useRequest("search", view === "library" && submitted && { ...filters, query: submitted });
+      const [scanRevision, updateScan] = useState(0);
+      const filters = { day: dateFilter, source, project, since, saved, noted, offset, version };
+      const baseView = !dateFilter && !source && !project && !since && !saved && !noted && !offset;
+      const listing = useRequest("list", view === "library" && !submitted && !baseView && { ...filters, fast: true }, scanRevision + (saved || noted ? filterRevision : 0));
+      const library = useRequest("list", { version, dashboard: true, fast: true }, scanRevision);
+      const searching = useRequest("search", view === "library" && submitted && { ...filters, query: submitted }, saved || noted ? filterRevision : 0);
       const active = submitted ? searching : baseView ? library : listing;
       const overview = library.value;
       // Keep the current review target stable as more projects arrive.
@@ -1426,7 +1473,28 @@ window.__ModuleLoader__.load({
       const selected = selection;
       const reading = useRequest("open", view === "library" && selected && { ...selected, version });
       const detail = reading.value;
-      const refresh = () => setVersion(n => n + 1);
+      // A newly opened transcript is authoritative, including edits made in another window.
+      useEffect(() => {
+        if (!detail) return;
+        setAnnotations(previous => previous.has(detail.id)
+          ? new Map(previous).set(detail.id, detail.saved) : previous);
+      }, [detail]);
+      const annotation = annotations.has(detail?.id) ? annotations.get(detail.id) : detail?.saved;
+      const favorite = !!annotation && annotation.favorite !== false;
+      const draft = drafts.get(detail?.id);
+      function saveAnnotation(change) {
+        const id = detail.id;
+        action(async () => {
+          const entry = await call("save", { id, ...change });
+          setAnnotations(previous => new Map(previous).set(id, entry));
+          if (change.noteOnly) draftFor(id, null);
+          const removed = !entry || (saved && entry.favorite === false) || (noted && !entry.note);
+          if ((saved || noted) && count === 1 + offset && offset && removed) setOffset(offset - 30);
+          updateFilters(n => n + 1);
+        });
+      }
+      const refresh = () => { setAnnotations(new Map()); setVersion(n => n + 1); };
+      const [summaryRevision, updateSummaries] = useState(0);
       const [auto, configure] = useState(null);
       const [autoMessage, autoReport] = useState("");
       const settings = useRequest("auto-status", { view });
@@ -1439,7 +1507,7 @@ window.__ModuleLoader__.load({
           try {
             const result = await call("auto-step", {}, controller.signal);
             if (controller.signal.aborted) return;
-            if (result.processed) { autoReport("已更新 1 个会话摘要"); refresh(); }
+            if (result.processed) { autoReport("已更新 1 个会话摘要"); updateSummaries(n => n + 1); }
             else if (result.skipped) autoReport(result.skipped + " 个会话无法读取");
           } catch (error) {
             if (!controller.signal.aborted) autoReport(error.message);
@@ -1459,7 +1527,7 @@ window.__ModuleLoader__.load({
           pending = true;
           try {
             const revision = await call("rescan", {}, controller.signal);
-            if (!controller.signal.aborted && revision !== overview.localRevision) refresh();
+            if (!controller.signal.aborted && revision !== overview.localRevision) updateScan(n => n + 1);
           } catch { /* The next scan or manual refresh retries transient host errors. */ }
           finally { pending = false; }
         }
@@ -1482,21 +1550,33 @@ window.__ModuleLoader__.load({
           hit.current?.scrollIntoView({ block: "nearest" });
         }
       }, [detail]);
-      useEffect(() => { if (list.current) list.current.scrollTop = 0; }, [source, project, since, saved, submitted, offset]);
+      useEffect(() => { if (list.current) list.current.scrollTop = 0; }, [source, project, since, saved, noted, dateFilter, submitted, offset]);
 
       useEffect(() => { setAssignProject(null); }, [detail?.id]);
-      function resetSelection() { setOffset(0); setSelection(null); setNote(null); }
+      function resetSelection() { returnPosition.current = null; setOffset(0); setSelection(null); }
+      React.useLayoutEffect(() => {
+        if (!selected && returnPosition.current && view === "library") {
+          const { top, inner, element } = returnPosition.current;
+          returnPosition.current = null;
+          panel.current.scrollTop = top;
+          if (list.current) list.current.scrollTop = inner;
+          if (element?.isConnected) element.focus({ preventScroll: true });
+        }
+      }, [selected, view]);
       const [citation, openEvidence] = useState(null);
       function browse(input = {}) {
-        resetSelection(); setSource(input.source || ""); setProject(input.project || ""); setSaved(false);
+        resetSelection(); setSource(input.source || ""); setProject(input.project || ""); setSaved(false); setNoted(false);
         setSince(input.since || ""); setDateFilter(input.day || ""); setQuery(input.query || ""); setSubmitted(input.query || "");
         if (input.id) setSelection({ id: input.id });
         setView("library");
       }
       function filter(set, value) { set(value); resetSelection(); }
       function select(row, position) {
-        setSelection({ id: row.id, position }); setNote(null);
-        if (panel.current.clientWidth <= 800) panel.current.scrollTop = 0;
+        if (panel.current.clientWidth <= 800) {
+          returnPosition.current = { top: panel.current.scrollTop, inner: list.current.scrollTop, element: document.activeElement };
+          panel.current.scrollTop = 0;
+        }
+        setSelection({ id: row.id, position });
       }
       async function action(run) {
         setBusy(true); setError(""); setStatus("");
@@ -1504,13 +1584,23 @@ window.__ModuleLoader__.load({
         catch (problem) { setError(problem.message); }
         finally { setBusy(false); }
       }
-      const discoveries = useDiscovery("", version, ["home", "discover"].includes(view));
+      const discoveries = useDiscovery("", version, ["home", "discover"].includes(view), summaryRevision);
       const insights = { data: discoveries, navigate: setView, open: openEvidence, browse,
         create: item => { setSeed(item); setView("memory"); } };
       const projectLabel = React.useMemo(() => projectLabels(overview?.projects ?? []), [overview]);
       const currentSource = sources[source]?.name;
       const count = active.value?.total;
-      const savedIds = overview?.saved ?? [];
+      const [savedIds, notedIds] = React.useMemo(() => {
+        const stars = new Set(overview?.saved);
+        const notes = new Set(overview?.noted);
+        for (const [id, entry] of annotations) {
+          if (entry && entry.favorite !== false) stars.add(id);
+          else stars.delete(id);
+          if (entry?.note) notes.add(id);
+          else notes.delete(id);
+        }
+        return [stars, notes];
+      }, [overview, annotations]);
       const moment = value => { setDateFilter(""); return since === value ? "" : value; };
       const sourceLink = detail && /^[a-z0-9-]{1,100}$/i.test(externalId(detail)) &&
         (detail.source === "chatgpt" ? "https://chatgpt.com/c/" + externalId(detail) :
@@ -1573,13 +1663,14 @@ window.__ModuleLoader__.load({
               h("option", { value: "" }, "全部来源"),
               ...Object.entries(sources).map(([key, item]) => h("option", { key, value: key }, item.name))),
             h("button", { "aria-pressed": saved, onClick: () => filter(setSaved, !saved) }, "收藏"),
+            h("button", { "aria-pressed": noted, onClick: () => filter(setNoted, !noted) }, "有笔记"),
             h("select", { value: project, "aria-label": "项目或工作区", onChange: e => filter(setProject, e.target.value) },
               h("option", { value: "" }, "全部项目"),
               (overview?.projects ?? []).map(path => h("option", { key: path, value: path, title: path }, projectLabel(path)))),
             h("button", { "aria-pressed": !!since && since === recent(6), onClick: () => filter(setSince, moment(recent(6))) }, "近 7 天"),
             h("button", { "aria-pressed": !!since && since === recent(29), onClick: () => filter(setSince, moment(recent(29))) }, "近 30 天"),
-            (source || saved || dateFilter || since || project) && h("button", { onClick: () => {
-              setSource(""); setSaved(false); setDateFilter(""); setSince(""); filter(setProject, "");
+            (source || saved || noted || dateFilter || since || project) && h("button", { onClick: () => {
+              setSource(""); setSaved(false); setNoted(false); setDateFilter(""); setSince(""); filter(setProject, "");
             } }, "清除筛选"))),
         (error || active.error || library.error) && h("p", { className: "dpm-error", role: "alert" }, error || active.error || library.error),
         status && h("p", { className: "dpm-status", role: "status" }, status),
@@ -1587,7 +1678,7 @@ window.__ModuleLoader__.load({
         h("div", { className: "dpm-grid", "data-reading": !!selected },
           h("section", { className: "dpm-column", "aria-label": "会话列表" },
             h("div", { className: "dpm-column-head" },
-              h("h2", null, submitted ? "搜索结果" : saved ? "收藏的会话" : currentSource || "最近会话"),
+              h("h2", null, submitted ? "搜索结果" : noted ? "有笔记的会话" : saved ? "收藏的会话" : currentSource || "最近会话"),
               h("small", { role: "status" }, active.loading ? "正在读取…" : count == null ? "" : count + " 个会话"),
               submitted && active.value && h("div", { className: "dpm-search-meta" },
                 "已检索 ", active.value.dshScanned + active.value.importsScanned, " 个会话",
@@ -1596,7 +1687,8 @@ window.__ModuleLoader__.load({
               h("article", { className: "dpm-list-item", key: row.id, "data-selected": selected?.id === row.id },
                 h("button", { className: "dpm-session", onClick: () => select(row, row.hits?.[0]?.position),
                   "aria-pressed": selected?.id === row.id },
-                  h("strong", null, h(Highlight, { text: row.title, query: submitted }), savedIds.includes(row.id) && h("span", { className: "dpm-star", title: "已收藏" }, " ★")),
+                  h("strong", null, h(Highlight, { text: row.title, query: submitted }), savedIds.has(row.id) && h("span", { className: "dpm-star", title: "已收藏" }, " ★"),
+                    drafts.has(row.id) ? h("small", null, " · 草稿") : notedIds.has(row.id) && h("small", null, " · 笔记")),
                   h("span", { className: "dpm-row dpm-meta" }, h(Source, { id: row.source }),
                     row.local && h("small", null, "本机"), h("time", null, day(row.at)), row.project && h("span", { title: row.project }, projectLabel(row.project)),
                     !!row.processed && h("span", { className: "dpm-processed" }, "已处理 " + row.processed + " 条"))),
@@ -1606,13 +1698,13 @@ window.__ModuleLoader__.load({
                     h("span", null, match.role === "user" ? "提问" : "回复"),
                     h("span", null, h(Highlight, { text: match.text, query: submitted }))))))),
               !rows.length && !active.loading && !active.error && !active.value?.scan?.active && h("div", { className: "dpm-empty" },
-                h("strong", null, submitted ? "没有找到相关会话" : saved ? "还没有收藏" : "这里还没有会话"),
+                h("strong", null, submitted ? "没有找到相关会话" : noted ? "没有符合条件的笔记" : saved ? "还没有收藏" : "这里还没有会话"),
                 h("p", null, submitted ? "试试更短的关键词，或清除当前筛选。" :
-                  saved ? "在会话详情里点收藏，就能在这里找到它。" :
+                  noted ? "打开会话后可直接添加笔记。" : saved ? "在会话详情里点收藏，就能在这里找到它。" :
                     (source === "claude-code" || source === "codex") ? "已自动检查默认目录。可在「会话来源」查看路径和识别状态。" :
                     source && source !== "dsh" ? "导入导出包后，正文会出现在搜索中。" : "调整筛选条件，或导入其他来源的会话。"),
-                !submitted && !saved && source !== "dsh" && h("button", { onClick: () => setImportSource(source || "chatgpt") }, source === "claude-code" || source === "codex" ? "查看来源" : "导入会话"))),
-            h(Pager, { offset, total: count ?? 0, move: next => { setSelection(null); setNote(null); setOffset(next); } })),
+                !submitted && !saved && !noted && source !== "dsh" && h("button", { onClick: () => setImportSource(source || "chatgpt") }, source === "claude-code" || source === "codex" ? "查看来源" : "导入会话"))),
+            h(Pager, { offset, total: count ?? 0, move: next => { returnPosition.current = null; setSelection(null); setOffset(next); } })),
           selected && h("section", { className: "dpm-column dpm-reader", "aria-label": "会话详情" },
             detail ? h(React.Fragment, null,
               h("div", { className: "dpm-column-head dpm-detail-head" },
@@ -1624,15 +1716,14 @@ window.__ModuleLoader__.load({
                   h("button", { className: "pm-close-reader", onClick: () => setSelection(null) }, "收起原文"),
                   detail.source === "dsh" && h("button", { className: "dpm-primary", onClick: () => action(() => openDsh(externalId(detail))) }, "打开原会话 ↗"),
                   sourceLink && h("a", { className: "dpm-button", href: sourceLink, target: "_blank", rel: "noreferrer" }, "打开原会话 ↗"),
-                  h("button", { disabled: busy, "aria-pressed": !!detail.saved,
-                    onClick: () => action(async () => {
-                      await call("save", { id: detail.id, note: detail.saved ? null : "" }); setNote(null); refresh();
-                    }) }, detail.saved ? "★ 已收藏" : "☆ 收藏"),
-                  detail.saved && h("button", { onClick: () => setNote(detail.saved.note) }, detail.saved.note ? "编辑笔记" : "添加笔记"),
+                  h("button", { disabled: busy, "aria-pressed": favorite,
+                    onClick: () => saveAnnotation({ favorite: !favorite }) }, favorite ? "★ 已收藏" : "☆ 收藏"),
+                  !draft && h("button", { onClick: () => draftFor(detail.id, {
+                    original: annotation?.note ?? "", text: annotation?.note ?? "" }) }, annotation?.note ? "编辑笔记" : "添加笔记"),
                   detail.source !== "dsh" && !detail.local && h("button", { disabled: busy, onClick: () => setAssignProject(detail.project) }, "设置项目"),
                   detail.source !== "dsh" && !detail.local && h("button", { disabled: busy, className: "dpm-quiet", onClick: () => {
-                    if (window.confirm("移除导入会话及收藏笔记？已提炼的记忆、版本和引用摘录仍将保留。")) action(async () => {
-                      await call("remove", { id: detail.id }); resetSelection(); refresh();
+                    if (window.confirm("移除导入会话及其收藏、笔记和草稿？已提炼的记忆、版本和引用摘录仍将保留。")) action(async () => {
+                      await call("remove", { id: detail.id }); draftFor(detail.id, null); resetSelection(); refresh();
                     });
                   } }, "移除导入记录"))),
               h("div", { className: "dpm-transcript", ref: reader },
@@ -1649,14 +1740,16 @@ window.__ModuleLoader__.load({
                     onChange: e => setAssignProject(e.target.value) }),
                   h("button", { disabled: busy }, "保存项目"),
                   h("button", { type: "button", onClick: () => setAssignProject(null) }, "取消")),
-                note !== null ? h("form", { className: "dpm-note", onSubmit: event => {
+                draft ? h("form", { className: "dpm-note", onSubmit: event => {
                   event.preventDefault();
-                  action(async () => { await call("save", { id: detail.id, note }); setNote(null); refresh(); });
+                  saveAnnotation({ noteOnly: true, original: draft.original, note: draft.text });
                 } },
-                  h("label", null, "收藏笔记", h("textarea", { value: note, maxLength: 2000, onChange: e => setNote(e.target.value) })),
+                  h("label", null, "会话笔记", h("textarea", { value: draft.text, disabled: busy, maxLength: 2000,
+                    onChange: e => draftFor(detail.id, { ...draft, text: e.target.value }) })),
+                  h("small", null, "切换会话会保留草稿，关闭插件前请保存。"),
                   h("div", { className: "dpm-row" }, h("button", { className: "dpm-primary", disabled: busy }, "保存笔记"),
-                    h("button", { type: "button", onClick: () => setNote(null) }, "取消"))) :
-                  detail.saved?.note && h("aside", { className: "dpm-note" }, h("strong", null, "收藏笔记"), h("p", null, detail.saved.note)),
+                    h("button", { type: "button", disabled: busy, onClick: () => draftFor(detail.id, null) }, "取消"))) :
+                  annotation?.note && h("aside", { className: "dpm-note" }, h("strong", null, "会话笔记"), h("p", null, annotation.note)),
                 detail.rows.map(message => h("section", { className: "dpm-message", key: message.position,
                   ref: selected?.position === message.position ? hit : null, "data-hit": selected?.position === message.position },
                   h("div", { className: "dpm-row dpm-message-head" },
@@ -1680,7 +1773,7 @@ window.__ModuleLoader__.load({
           includeImports: overview?.includeImports, close: () => setImportSource(""), changed: refresh,
           imported: (id, info) => {
             setImportSource(""); setStatus(importSummary(info));
-            setView("library"); setDateFilter(""); setSaved(false); setProject(""); setSince(""); setQuery(""); setSubmitted(""); filter(setSource, id); refresh();
+            setView("library"); setDateFilter(""); setSaved(false); setNoted(false); setProject(""); setSince(""); setQuery(""); setSubmitted(""); filter(setSource, id); refresh();
           } }));
     }
 

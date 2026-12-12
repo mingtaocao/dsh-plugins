@@ -20,7 +20,7 @@ const stateSchema = z.object({
   includeImports: z.boolean(),
   memory: memorySchema.optional(),
   recaps: z.record(z.string(), recapSchema).optional(),
-  saved: z.record(z.string(), z.object({ note: z.string() })).optional(),
+  saved: z.record(z.string(), z.object({ note: z.string(), favorite: z.boolean().optional() })).optional(),
   sessions: z.array(z.object({
     id: z.string(), source: z.enum(imports),
     title: z.string(), project: z.string(), at: z.string(),
@@ -129,12 +129,16 @@ export async function install(ctx, local, store) {
     if (row.project !== (surface.session.cwd ?? "")) throw Error("会话工作区已变化，请重试。");
     return { ...row, messages: dshTranscript(surface), ...(history && { contextSummaries: dshContextSummaries(surface) }) };
   }
+  // Existing records predate the flag and were always favorites.
+  function favorite(entry) {
+    return !!entry && entry.favorite !== false;
+  }
   function matches(row, input, data) {
     return (!input.source || row.source === input.source) &&
       (!input.project || row.project === input.project) &&
       (!input.since || row.at >= input.since) &&
       (!input.day || row.at.slice(0, 10) === input.day) &&
-      (!input.saved || Object.hasOwn(data.saved ?? {}, row.id));
+      (!input.saved || favorite(data.saved?.[row.id])) && (!input.noted || !!data.saved?.[row.id]?.note);
   }
 
   async function search(input, { cwd, current, signal, fromAgent = false } = {}) {
@@ -551,7 +555,9 @@ export async function install(ctx, local, store) {
         if (!memorySchema.safeParse(next).success) throw Error("记忆超出容量或格式无效。");
       }
       await saveRecap(latest, project, next);
-      return { allowRecall: !!latest.allowRecall, ...recapView(next), model: model()?.model ?? null };
+      const revision = op === "complete"
+        ? digestOf(readRecap(domain.global.get(), project).cards.find(card => card.id === input.id)) : undefined;
+      return { allowRecall: !!latest.allowRecall, ...recapView(next), model: model()?.model ?? null, revision };
     });
   }
 
@@ -716,7 +722,8 @@ export async function install(ctx, local, store) {
             dashboard: input.dashboard ? overview(rows, data) : undefined,
             total: filtered.length, counts, projects, recapProjects, scan: snapshot.scan, localDirectories: snapshot.statuses, localRevision: snapshot.revision,
             defaultProject: rows.find(row => row.source === "dsh" && row.project)?.project ?? recapProjects[0],
-            overall: rows.length, saved: rows.filter(row => Object.hasOwn(data.saved ?? {}, row.id)).map(row => row.id),
+            noted: rows.filter(row => data.saved?.[row.id]?.note).map(row => row.id),
+            overall: rows.length, saved: rows.filter(row => favorite(data.saved?.[row.id])).map(row => row.id),
             includeImports: data.includeImports, dshAvailable: !!sessionQuery,
           };
         } else if (["open", "session-overview", "summary-preview", "summary-generate"].includes(op)) {
@@ -799,15 +806,21 @@ export async function install(ctx, local, store) {
           });
           value = true;
         } else if (op === "save" && typeof input.id === "string" &&
-          (input.note === null || typeof input.note === "string" && input.note.length <= 2000)) {
+          (typeof input.favorite === "boolean" || input.note === null || typeof input.note === "string" && input.note.length <= 2000)) {
           value = await write(async () => {
             const data = domain.global.get();
             const exists = await externalById(data, input.id) ||
               (input.id.startsWith("dsh:") && (await catalog(request.signal)).some(row => row.id === input.id));
             if (!exists) throw Error("会话已不存在。");
             const saved = { ...data.saved };
-            if (input.note === null) delete saved[input.id];
-            else saved[input.id] = { note: input.note.trim() };
+            const previous = saved[input.id];
+            const editing = typeof input.favorite !== "boolean" && input.note !== null;
+            if (editing && input.noteOnly && input.original !== (previous?.note ?? ""))
+              throw Error("笔记已在其他窗口更新。请先复制草稿，再刷新核对。");
+            const note = editing ? input.note.trim() : previous?.note ?? "";
+            const starred = editing ? !input.noteOnly || favorite(previous) : input.favorite === true;
+            if (!starred && !note) delete saved[input.id];
+            else saved[input.id] = starred ? { note } : { note, favorite: false };
             await domain.global.set({ ...data, saved });
             return saved[input.id] ?? null;
           });
