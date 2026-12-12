@@ -176,6 +176,19 @@ window.__ModuleLoader__.load({
           h("blockquote", null, ref.excerpt))));
     }
 
+    const scopeLabel = scope => scope === "*" ? "全局" : scope || "仅自己";
+    function Scope({ value, change }) {
+      const [project, setProject] = useState(!!value && value !== "*");
+      return h("div", { className: "dpm-row" },
+        h("select", { "aria-label": "适用范围", value: project ? "project" : value || "",
+          onChange: e => { setProject(e.target.value === "project"); change(e.target.value === "project" ? "" : e.target.value); } },
+          h("option", { value: "" }, "仅自己"), h("option", { value: "*" }, "全局"),
+          h("option", { value: "project" }, "指定工作区")),
+        project && h("input", { "aria-label": "工作区完整路径", required: true, list: "dpm-paths",
+          placeholder: "工作区完整路径", maxLength: 4096, value: value || "",
+          onChange: e => change(e.target.value.trim() === "*" ? "" : e.target.value) }));
+    }
+
     function Draft({ draft, cards, open, busy, action, types = categories, personal = false }) {
       const [items, setItems] = useState(() => draft.proposals.map(row => ({ ...row, accepted: !row.replace })));
       const edit = (id, patch) => setItems(current => current.map(row => row.id === id ? { ...row, ...patch } : row));
@@ -199,6 +212,7 @@ window.__ModuleLoader__.load({
             h("label", { className: "dpm-row dpm-draft-check" },
               h("input", { type: "checkbox", checked: row.accepted, disabled: busy, onChange: e => edit(row.id, { accepted: e.target.checked }) }),
               h("strong", null, (previous ? "更新 · " : "") + types[row.category].label)),
+            personal && h(Scope, { value: row.scope ?? previous?.scope, change: scope => edit(row.id, { scope }) }),
             previous && h("div", { className: "dpm-previous" },
               h("strong", null, "现有记录 · ", previous.title), h("p", null, previous.detail),
               h(Evidence, { refs: previous.evidence, open })),
@@ -212,7 +226,7 @@ window.__ModuleLoader__.load({
           chosen.length < items.length && h("small", null, "未选中的条目不会保存，本批消息仍会记为已处理。"),
           h("button", { className: "dpm-primary", disabled: busy || chosen.some(row => !row.title.trim() || !row.detail.trim()),
             onClick: () => action("recap-save", { review: { id: draft.id,
-              items: chosen.map(({ id, title, detail }) => ({ id, title, detail })) } }) },
+              items: chosen.map(({ id, title, detail, scope }) => ({ id, title, detail, scope })) } }) },
             chosen.length ? "保存 " + chosen.length + (personal ? " 条记忆" : " 条回顾") : "标记这批已处理")));
     }
 
@@ -292,7 +306,7 @@ window.__ModuleLoader__.load({
       const text = ["# 个人记忆"];
       for (const [id, type] of Object.entries(memoryTypes)) {
         const lines = cards.filter(card => card.category === id).flatMap(card =>
-          ["### " + card.title, card.detail, "出处：" + card.evidence.map(ref => (sources[evidenceSource(ref)]?.name || "") + " " + ref.title + " #" + ref.position).join("；")]);
+          ["### " + card.title, scopeLabel(card.scope), card.detail, "出处：" + card.evidence.map(ref => (sources[evidenceSource(ref)]?.name || "") + " " + ref.title + " #" + ref.position).join("；")]);
         if (lines.length) text.push("## " + type.label, ...lines);
       }
       return text.join("\n\n") + "\n";
@@ -509,6 +523,7 @@ window.__ModuleLoader__.load({
               editing?.id === card.id ? h("form", { className: "dpm-memory-edit", onSubmit: event => {
                 event.preventDefault(); act(editing.id ? "memory-edit" : "memory-create", { item: editing, ref: editing.ref });
               } },
+                h(Scope, { value: editing.scope, change: scope => setEditing({ ...editing, scope }) }),
                 editing.ref && h("small", null, "来源 · " + editing.title + (editing.clipped ? "（已截取前 600 字，请核对）" : "")),
                 h("select", { value: editing.category, "aria-label": "记忆类别", onChange: e => setEditing({ ...editing, category: e.target.value }) },
                   Object.entries(memoryTypes).map(([key, type]) => h("option", { key, value: key }, type.label))),
@@ -521,6 +536,7 @@ window.__ModuleLoader__.load({
               h(React.Fragment, null,
                 h("div", { className: "dpm-row dpm-memory-card-head" },
                   h("span", { className: "dpm-memory-kind", "data-kind": card.category }, memoryTypes[card.category].label),
+                  h("small", null, scopeLabel(card.scope)),
                   card.at && h("time", { className: "dpm-card-date", dateTime: card.at }, day(card.at))),
                 h("h3", null, card.title), h("p", null, card.detail),
                 h("div", { className: "dpm-memory-card-actions dpm-row" },
@@ -532,7 +548,7 @@ window.__ModuleLoader__.load({
                   !memory.draft && h("details", { className: "dpm-more" },
                     h("summary", { "aria-label": "记忆操作" }, "更多"),
                     h("div", { className: "dpm-row" },
-                      h("button", { onClick: () => setEditing({ id: card.id, category: card.category,
+                      h("button", { onClick: () => setEditing({ id: card.id, scope: card.scope, category: card.category,
                         title: card.title, detail: card.detail }) }, "编辑"),
                       h("button", { disabled: !!running, onClick: () => {
                         if (window.confirm("移除这条个人记忆？")) act("memory-remove", { id: card.id });
@@ -617,6 +633,7 @@ window.__ModuleLoader__.load({
 
       return h("section", { className: "dpm" },
         h("style", null, css),
+        h("datalist", { id: "dpm-paths" }, overview?.recapProjects?.map(path => h("option", { key: path, value: path }))),
         h("header", { className: "dpm-header dpm-row" },
           h("div", null, h("h1", null, "个人记忆")),
           h("div", { className: "dpm-row" },
