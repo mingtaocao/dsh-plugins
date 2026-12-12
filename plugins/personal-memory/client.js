@@ -226,7 +226,7 @@ window.__ModuleLoader__.load({
               h("option", { value: "" }, "新增记忆"),
               cards.filter(card => card.id === row.replace || card.id === same?.id || card.id === row.target)
                 .map(card => h("option", { key: card.id, value: card.id }, "更新 · " + card.title + " · " + scopeLabel(card.scope)))),
-            personal && h(Scope, { value: row.scope ?? previous?.scope, change: scope => edit(row.id, { scope }) }),
+            personal && h(Scope, { key: row.target, value: row.scope ?? previous?.scope, change: scope => edit(row.id, { scope }) }),
             previous && h("div", { className: "dpm-previous" },
               h("strong", null, "现有记录 · ", previous.title), h("p", null, previous.detail),
               h(Evidence, { refs: previous.evidence, open })),
@@ -529,6 +529,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (seed) { setEditing(seed); clearSeed(); closePrepare(); }
       }, [seed]);
+      useEffect(() => { if (pending.value) setCurrent(null); }, [pending.value]);
       const memory = current ?? pending.value;
       const cards = memory?.cards ?? [];
       const [selection, select] = useState([]);
@@ -554,6 +555,7 @@ window.__ModuleLoader__.load({
             setMode("library"); clearTarget();
             if (op === "recap-save") setStatus(result.draft ? "还有 " + result.draft.proposals.length + " 条草稿待审核。" : "这批整理已完成。");
           }
+          if (op === "memory-bundle") setStatus(input.remove ? "组合已删除。" : "组合已保存。");
           if (op === "memory-create") { setCategory(""); setQuery(""); setStatus("记忆已保存。"); }
           if (op === "memory-edit" || op === "memory-create") setEditing(null);
           if (op !== "memory-generate" || result.draft) changed();
@@ -671,7 +673,7 @@ window.__ModuleLoader__.load({
                     try { await navigator.clipboard.writeText(card.title + "\n\n" + card.detail); setStatus("已复制记忆。"); }
                     catch { setProblem("无法访问剪贴板。"); }
                   } }, "复制"),
-                  !memory.draft && h("details", { className: "dpm-more" },
+                  !memory.draft?.proposals.some(p => p.replace === card.id) && h("details", { className: "dpm-more" },
                     h("summary", { "aria-label": "记忆操作" }, "更多"),
                     h("div", { className: "dpm-row" },
                       h("button", { onClick: () => setEditing({ id: card.id, scope: card.scope, category: card.category,
@@ -683,10 +685,15 @@ window.__ModuleLoader__.load({
               "显示更多（" + (shown.length - visible) + "）"),
             !shown.length && h("div", { className: "dpm-memory-empty" }, h("h3", null, pending.loading && !memory
               ? "正在读取记忆…" : cards.length ? "没有符合条件的记忆" : "还没有已确认的记忆"),
-              !cards.length && !pending.loading && h("p", null, "提炼已结束的会话，挑出以后还用得上的经验、规则和做法。")))));
+              !cards.length && !pending.loading && h("p", null, "点击「新建记忆」直接记录，或从会话提炼经验、规则和做法。")))));
     }
 
     function Panel({ openDsh }) {
+      const [revision, setRevision] = useState(0);
+      return h(Workspace, { key: revision, openDsh, restored: () => setRevision(n => n + 1) });
+    }
+
+    function Workspace({ openDsh, restored }) {
       const [view, setView] = useState("memory");
       const [seed, setSeed] = useState(null);
       const [memoryTarget, setMemoryTarget] = useState(null);
@@ -763,7 +770,7 @@ window.__ModuleLoader__.load({
             h("button", { className: "dpm-icon", "aria-label": "刷新会话库", title: "刷新会话库", onClick: refresh }, "↻"),
             h("button", { onClick: () => setImportSource("chatgpt") }, "会话来源"),
             h("button", { "aria-pressed": view === "backup", onClick: () => setView("backup") }, "数据管理"))),
-        view === "backup" && h(Backup, { restored: () => window.location.reload() }),
+        view === "backup" && h(Backup, { restored }),
         h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },
           h("button", { "aria-pressed": view === "memory", onClick: () => setView("memory") }, "记忆库"),
           h("button", { "aria-pressed": view === "extract", onClick: () => setView("extract") }, "记忆提炼"),
@@ -847,7 +854,7 @@ window.__ModuleLoader__.load({
                   detail.saved && h("button", { onClick: () => setNote(detail.saved.note) }, detail.saved.note ? "编辑笔记" : "添加笔记"),
                   detail.source !== "dsh" && h("button", { disabled: busy, onClick: () => setAssignProject(detail.project) }, "设置项目"),
                   detail.source !== "dsh" && h("button", { disabled: busy, className: "dpm-quiet", onClick: () => {
-                    if (window.confirm("从个人记忆移除这份导入会话？")) action(async () => {
+                    if (window.confirm("移除导入会话及收藏笔记？已提炼的记忆、版本和引用摘录仍将保留。")) action(async () => {
                       await call("remove", { id: detail.id }); resetSelection(); refresh();
                     });
                   } }, "移除导入记录"))),

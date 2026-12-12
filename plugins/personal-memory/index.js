@@ -364,14 +364,16 @@ export async function apply(ctx) {
         const { draft, ...saved } = current;
         next = saved;
       } else if (op === "edit" && personal) {
-        if (current.draft) throw Error("请先处理已有草稿。");
+        if (current.draft?.proposals.some(row => row.replace === input.item?.id))
+          throw Error("此记忆有待审核的更新。");
         const edit = memoryEditSchema.safeParse(input.item);
         if (!edit.success || !current.cards.some(card => card.id === edit.data.id)) throw Error("请检查记忆的标题和正文。");
         next = { ...current, cards: current.cards.map(card => card.id === edit.data.id ? { ...card, ...edit.data } : card),
           updatedAt: new Date().toISOString() };
         checkDuplicates(next.cards, new Set([edit.data.id]));
       } else if (op === "remove") {
-        if (current.draft) throw Error("请先处理已有草稿。");
+        if (current.draft && (!personal || current.draft.proposals.some(row => row.replace === input.id)))
+          throw Error("请先处理相关草稿。");
         const bundles = current.bundles?.map(row => ({ ...row, ids: row.ids.filter(id => id !== input.id) }))
           .filter(row => row.ids.length);
         next = { ...current, ...(bundles && { bundles }), cards: current.cards.filter(card => card.id !== input.id),
