@@ -45,6 +45,38 @@ export const analysisSchema = resultSchema.extend({
 });
 export const digestOf = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
+const dayMs = 86_400_000;
+export function reviewStatus(card, now = Date.now()) {
+  const last = card.reviewedAt || card.at;
+  const checked = Date.parse(last);
+  const due = card.remindAt ? Date.parse(card.remindAt) : checked + 90 * dayMs;
+  return { last, due: Number.isFinite(due) ? new Date(due).toISOString() : null,
+    needsReview: !Number.isFinite(due) || due <= now, revision: digestOf(card) };
+}
+
+// The home queue is derived only from saved data. No scan or model request.
+export function attention(data, now = Date.now()) {
+  const tasks = [];
+  for (const [project, recap] of Object.entries(data.recaps ?? {})) {
+    for (const card of recap.cards) {
+      if (card.category !== "followup" || card.completedAt) continue;
+      const { id, title, detail, at } = card;
+      tasks.push({ project, id, title, detail, at, blocked: !!recap.draft, revision: digestOf(card) });
+    }
+  }
+  tasks.sort((a, b) => a.at.localeCompare(b.at));
+  const reviews = [];
+  for (const card of data.memory?.cards ?? []) {
+    if (!card.scope || data.memory.draft?.proposals.some(p => p.replace === card.id)) continue;
+    const status = reviewStatus(card, now);
+    if (!status.needsReview) continue;
+    const { id, title, detail, scope, category } = card;
+    reviews.push({ id, title, detail, scope, category, ...status });
+  }
+  reviews.sort((a, b) => (a.due ?? "").localeCompare(b.due ?? ""));
+  return { tasks, reviews };
+}
+
 export async function ask(runtime, selection, instruction, input, signal) {
   const prepared = await runtime.prepareCall({ ...selection, maxTokens: 2200 }, signal, controls => controls);
   let text = "", done = false;

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { projectIndex, projectKey, memoryLayers } from "./project.js";
 import { openIndex, possibleHit, storageRoot, timelineIndex } from "./read-index.js";
-import { semanticPreview, semanticSearch, discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
+import { attention, digestOf, reviewStatus, semanticPreview, semanticSearch, discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
 import { localCatalog } from "./local.js";
 import { z } from "zod";
 import { dshContextSummaries, dshTranscript, imports, parseImport, searchSession, searchSessions, sessionOverview, summary } from "./history.js";
@@ -42,7 +42,9 @@ function readBackup(file) {
     throw Error("备份格式错误或内容已损坏。");
   const data = parsed.data.data;
   const ids = new Set(data.memory?.cards.map(card => card.id));
-  if (ids.size !== (data.memory?.cards.length ?? 0) || data.memory?.bundles?.some(b => b.ids.some(id => !ids.has(id))))
+  const archived = data.memory?.archived ?? [];
+  if (new Set([...ids, ...archived.map(c => c.id)]).size !== ids.size + archived.length ||
+      ids.size !== (data.memory?.cards.length ?? 0) || data.memory?.bundles?.some(b => b.ids.some(id => !ids.has(id))))
     throw Error("备份中的记忆组合或编号无效。");
   return { ...data, automatic: undefined, allowRecall: false, includeImports: false };
 }
@@ -395,7 +397,14 @@ export async function install(ctx, local, store) {
     const op = input.op.slice(input.op.indexOf("-") + 1);
     if (!personal && (!project || project.length > 4096)) throw Error("请选择项目。");
     const data = domain.global.get();
-    if (op === "get") return { ...(!personal && { layers: memoryLayers(data.memory?.cards ?? [], project) }), allowRecall: !!data.allowRecall, ...recapView(readRecap(data, project)), model: model()?.model ?? null };
+    if (personal && op === "get") {
+      const memory = readRecap(data, null);
+      return { ...recapView(memory), allowRecall: !!data.allowRecall, model: model()?.model ?? null,
+        reviews: Object.fromEntries(memory.cards.map(card => [card.id, reviewStatus(card)])),
+        archiveRevisions: Object.fromEntries((memory.archived ?? []).map(card => [card.id, digestOf(card)])) };
+    }
+    if (op === "get") return { layers: memoryLayers(data.memory?.cards ?? [], project),
+      allowRecall: !!data.allowRecall, ...recapView(readRecap(data, project)), model: model()?.model ?? null };
     if (personal && op === "candidates") return listCandidates(input, data, signal);
     if (personal && op === "preview") {
       const selection = model();
@@ -438,15 +447,40 @@ export async function install(ctx, local, store) {
       } else if (!personal && op === "complete" && typeof input.done === "boolean") {
         if (current.draft) throw Error("请先处理项目草稿。");
         const target = current.cards.find(c => c.id === input.id && c.category === "followup");
-        if (!target || !!target.completedAt === input.done) throw Error("跟进状态已变化，请刷新。");
+        if (!target || (input.revision && input.revision !== digestOf(target)) || !!target.completedAt === input.done) throw Error("跟进状态已变化，请刷新。");
         const at = new Date().toISOString();
         next = { ...current, updatedAt: at, cards: current.cards.map(c => c === target ?
           { ...c, completedAt: input.done ? at : undefined } : c) };
+      } else if (personal && op === "review") {
+        const archived = current.archived ?? [];
+        const restore = input.action === "restore";
+        const card = (restore ? archived : current.cards).find(c => c.id === input.id);
+        if (!card || input.revision !== digestOf(card)) throw Error("记忆已变化，请刷新后再复核。");
+        if (current.draft?.proposals.some(p => p.replace === card.id)) throw Error("请先处理相关草稿。");
+        const at = new Date().toISOString();
+        if (restore) {
+          if (current.cards.length >= 600) throw Error("已达到 600 条记忆上限。");
+          const { archivedAt, ...active } = card;
+          const cards = [{ ...active, reviewedAt: at, remindAt: undefined }, ...current.cards];
+          checkDuplicates(cards, new Set([card.id]));
+          next = { ...current, cards, archived: archived.filter(c => c !== card), updatedAt: at };
+        } else if (input.action === "archive") {
+          if (archived.length >= 600) throw Error("归档已满，请先整理归档。");
+          const bundles = current.bundles?.map(b => ({ ...b, ids: b.ids.filter(id => id !== card.id) }))
+            .filter(b => b.ids.length);
+          next = { ...current, cards: current.cards.filter(c => c !== card), bundles, updatedAt: at,
+            archived: [{ ...card, archivedAt: at }, ...archived] };
+        } else if (input.action === "confirm" || input.action === "later") {
+          const patch = input.action === "confirm" ? { reviewedAt: at, remindAt: undefined } :
+            { remindAt: new Date(Date.now() + 7 * 86400000).toISOString() };
+          next = { ...current, updatedAt: at, cards: current.cards.map(c => c === card ? { ...c, ...patch } : c) };
+        } else throw Error("未知复核操作。");
       } else if (personal && op === "rollback") {
+        if (current.archived?.some(c => c.id === input.id)) throw Error("请先恢复归档记忆。");
         if (current.draft) throw Error("请先处理已有草稿。");
         const entry = current.history?.find(item => item.card.id === input.id && item.savedAt === input.savedAt);
         if (!entry) throw Error("此版本不可用，请刷新。");
-        const cards = [entry.card, ...current.cards.filter(card => card.id !== input.id)];
+        const cards = [{ ...entry.card, reviewedAt: new Date().toISOString(), remindAt: undefined }, ...current.cards.filter(card => card.id !== input.id)];
         checkDuplicates(cards, new Set([input.id]));
         next = { ...current, cards, updatedAt: new Date().toISOString() };
       } else if (personal && op === "bundle") {
@@ -481,8 +515,10 @@ export async function install(ctx, local, store) {
         if (current.draft?.proposals.some(row => row.replace === input.item?.id))
           throw Error("此记忆有待审核的更新。");
         const edit = memoryEditSchema.safeParse(input.item);
-        if (!edit.success || !current.cards.some(card => card.id === edit.data.id)) throw Error("请检查记忆的标题和正文。");
-        next = { ...current, cards: current.cards.map(card => card.id === edit.data.id ? { ...card, ...edit.data } : card),
+        const original = edit.success && current.cards.find(card => card.id === edit.data.id);
+        if (!original) throw Error("请检查记忆的标题和正文。");
+        if (input.item.revision && input.item.revision !== digestOf(original)) throw Error("记忆已变化，请刷新后再编辑。");
+        next = { ...current, cards: current.cards.map(card => card.id === edit.data.id ? { ...card, ...edit.data, reviewedAt: new Date().toISOString(), remindAt: undefined } : card),
           updatedAt: new Date().toISOString() };
         checkDuplicates(next.cards, new Set([edit.data.id]));
       } else if (op === "remove") {
@@ -495,7 +531,7 @@ export async function install(ctx, local, store) {
       } else throw Error("未知回顾操作。");
       if (personal) {
         const retained = new Set(next.cards);
-        const versions = current.cards.filter(card => !retained.has(card)).map(card => ({ card, savedAt: next.updatedAt }));
+        const versions = op === "review" ? [] : current.cards.filter(card => !retained.has(card)).map(card => ({ card, savedAt: next.updatedAt }));
         next.history = [...versions, ...(current.history ?? [])].slice(0, 200);
         if (!memorySchema.safeParse(next).success) throw Error("记忆超出容量或格式无效。");
       }
@@ -522,7 +558,8 @@ export async function install(ctx, local, store) {
         } else input = await request.json();
         op = input.op;
         let value;
-        if (op === "auto-status") value = autoStatus();
+        if (op === "attention") value = attention(domain.global.get());
+        else if (op === "auto-status") value = autoStatus();
         else if (op === "clear-analyses") {
           value = await write(async () => {
             autoController?.abort();
@@ -572,7 +609,7 @@ export async function install(ctx, local, store) {
             const current = domain.global.get();
             const revision = checksum(current);
             if (op === "restore-preview") return { revision, partial, sessions: data.sessions.length,
-              notes: Object.keys(data.saved ?? {}).length, memories: data.memory?.cards.length ?? 0,
+              notes: Object.keys(data.saved ?? {}).length, memories: data.memory?.cards.length ?? 0, archived: data.memory?.archived?.length ?? 0,
               projects: Object.keys(data.recaps ?? {}).length };
             if (generating.size || input.revision !== revision) throw Error("数据正在变化，请重新预览。");
             autoController?.abort();
@@ -594,7 +631,7 @@ export async function install(ctx, local, store) {
           }
           const data = domain.global.get();
           value = { ...timeline.status(), scan: local.progress?.(), root: storageRoot(), imported: data.sessions.length,
-            analyses: data.analyses?.length ?? 0, memories: data.memory?.cards.length ?? 0,
+            analyses: data.analyses?.length ?? 0, memories: data.memory?.cards.length ?? 0, archived: data.memory?.archived?.length ?? 0,
             projects: Object.keys(data.recaps ?? {}).length };
         } else if (typeof op === "string" && /^(?:memory|recap)-/.test(op)) value = await recapRequest(input, request.signal);
         else if (op === "discover") {

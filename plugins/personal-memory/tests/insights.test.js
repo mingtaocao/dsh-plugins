@@ -56,3 +56,28 @@ test("weekly counts span seven UTC dates and preserve the busiest exact workspac
   assert.deepEqual(overview(rows,{},Date.parse("2026-12-12T23:55Z")).weekly,
     { count:2, projects:1, sources:2, top:["/demo",2] });
 });
+
+import { attention, reviewStatus } from "../insights.js";
+test("review becomes due after exactly 90 days, with explicit reminders taking priority", () => {
+  const now = Date.parse("2026-04-01T00:00:00Z");
+  const card = { at: "2026-01-01T00:00:00Z" };
+  assert.equal(reviewStatus(card, now - 1).needsReview, false);
+  assert.equal(reviewStatus(card, now).needsReview, true);
+  assert.equal(reviewStatus({ ...card, reviewedAt: "2026-03-02" }, now).needsReview, false);
+  assert.equal(reviewStatus({ ...card, remindAt: "2026-04-08" }, now).needsReview, false);
+  assert.equal(reviewStatus({ at: "" }, now).needsReview, true);
+});
+
+test("attention skips private, archived, draft replacements and finished work", () => {
+  const card = { id: "visible", scope: "*", at: "2025-01-01" };
+  const task = { ...card, category: "followup" };
+  const data = {
+    memory: { cards: [card, { ...card, id: "draft" }, { ...card, scope: "", id: "private" }],
+      archived: [{ ...card, id: "archive" }], draft: { proposals: [{ replace: "draft" }] } },
+    recaps: { "/a/demo": { cards: [task, { ...task, completedAt: "2026-01-01" }] },
+      "/b/demo": { draft: {}, cards: [{ ...task, at: "2024-12-01" }] } },
+  };
+  const queue = attention(data, Date.parse("2026-01-01"));
+  assert.deepEqual(queue.reviews.map(c => c.id), ["visible"]);
+  assert.deepEqual(queue.tasks.map(c => [c.project, c.blocked]), [["/b/demo", true], ["/a/demo", false]]);
+});

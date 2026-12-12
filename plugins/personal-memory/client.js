@@ -700,7 +700,7 @@ window.__ModuleLoader__.load({
           h("p", null, "原始会话 · DSH 和本机日志保留在来源目录，另有 ", info.imported, " 个手动导入会话。"),
           h("p", null, "中间数据 · ", info.entries, " 条索引记录，", info.analyses, " 份 AI 摘要。"),
           h("small", null, info.path || "当前仅使用内存索引，重启后重新生成。"),
-          h("p", null, "已沉淀 · ", info.memories, " 条个人记忆，", info.projects, " 个项目回顾。"),
+          h("p", null, "已沉淀 · ", info.memories, " 条个人记忆，", info.archived, " 条归档，", info.projects, " 个项目回顾。"),
           h("small", null, "宿主数据目录 ", info.root, " · 导入、摘要、记忆和笔记由 DSH 保存。"),
           h("p", { role: "status" }, busy || info.scan?.active ? "正在扫描本机日志…" : info.pending ? "后台更新中，剩余 " + info.pending : "索引任务已结束",
             info.failed ? " · 失败 " + info.failed : ""),
@@ -728,9 +728,9 @@ window.__ModuleLoader__.load({
           }
           const input = JSON.parse(await file.text());
           const info = await call("restore-preview", { file: input });
-          if (!window.confirm(info.partial ? "将替换记忆、草稿、项目回顾和收藏笔记，恢复 " + info.memories + " 条记忆、" +
+          if (!window.confirm(info.partial ? "将替换记忆、草稿、项目回顾和收藏笔记，恢复 " + info.memories + " 条记忆、" + info.archived + " 条归档、" +
             info.projects + " 个项目回顾、" + info.notes + " 条收藏笔记。保留会话和分析设置，关闭记忆召回授权。" :
-            "将覆盖当前插件全部数据，导入 " + info.memories + " 条记忆、" + info.sessions +
+            "将覆盖当前插件全部数据，导入 " + info.memories + " 条记忆、" + info.archived + " 条归档、" + info.sessions +
             " 个导入会话和 " + info.projects + " 份项目回顾，并关闭 AI 检索与自动分析授权。请确认已备份当前数据。")) return;
           await call("restore", { file: input, revision: info.revision });
           restored();
@@ -741,7 +741,7 @@ window.__ModuleLoader__.load({
         h("p", null, "JSON 包含导入的对话、笔记、记忆、版本、草稿和项目回顾。不包含 DSH 原生会话和自动识别的本机日志。文件未加密，请妥善保管。"),
         h("button", { disabled: busy, onClick: () => run() }, "下载完整备份"),
         h("button", { disabled: busy, onClick: () => run(null, true) }, "仅备份记忆与笔记"),
-        h("p", null, "精简备份含记忆、版本、组合、草稿、项目回顾、收藏笔记和引用摘录，不含完整会话及 AI 摘要。"),
+        h("p", null, "精简备份含记忆、归档、复核时间、版本、组合、草稿、项目回顾、收藏笔记和引用摘录，不含完整会话及 AI 摘要。"),
         h("label", null, " 恢复备份 ", h("input", { type: "file", accept: ".json", disabled: busy,
           onChange: e => { const file = e.target.files[0]; e.target.value = ""; if (file) run(file); } })),
         message && h("p", { role: "alert" }, message));
@@ -792,7 +792,7 @@ window.__ModuleLoader__.load({
       const request = useRef(null);
       useEffect(() => () => request.current?.abort(), []);
       useEffect(() => {
-        if (seed) { setEditing(seed); clearSeed(); closePrepare(); }
+        if (seed) { setCategory(""); setQuery(""); setVisible(12); setEditing(seed); clearSeed(); closePrepare(); }
       }, [seed]);
       useEffect(() => { if (pending.value) setCurrent(null); }, [pending.value]);
       const memory = current ?? pending.value;
@@ -801,8 +801,11 @@ window.__ModuleLoader__.load({
       const [name, rename] = useState("");
       const selected = cards.filter(card => selection.includes(card.id));
       const bundles = memory?.bundles ?? [];
-      const shown = cards.filter(card => (!category || card.category === category) &&
+      const due = cards.filter(card => memory.reviews?.[card.id]?.needsReview);
+      const shown = (category === "due" ? due : cards).filter(card => (!category || category === "due" || card.category === category) &&
         (card.title + " " + card.detail).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+      // Keep the requested editor visible even when the card is on a later page.
+      const page = editing ? [editing, ...shown.filter(c => c.id !== editing.id).slice(0, visible)] : shown.slice(0, visible);
       const view = extracting ? memory?.draft ? "review" : "prepare" : "library";
       const modelName = memory?.model;
 
@@ -818,8 +821,12 @@ window.__ModuleLoader__.load({
             setStatus(result.unreadable ? "没有新消息，另有 " + result.unreadable + " 个会话读取失败。" : "所选范围没有新的消息。");
           } else if (op === "recap-save" || op === "recap-discard") {
             setMode("library"); clearTarget();
-            if (op === "recap-track") setFeedback({ text: "已加入下一步。" });
-          if (op === "recap-save") setStatus(result.draft ? "还有 " + result.draft.proposals.length + " 条草稿待审核。" : "这批整理已完成。");
+            if (op === "recap-save") setStatus(result.draft ? "还有 " + result.draft.proposals.length + " 条草稿待审核。" : "这批整理已完成。");
+          }
+          if (op === "memory-review") {
+            setStatus({ archive: "已归档，停止检索和推荐。", restore: "已恢复至原适用范围。",
+              confirm: "已确认，90 天后复核。", later: "已推迟 7 天。" }[input.action]);
+            if (input.action === "archive") select(selection.filter(id => id !== input.id));
           }
           if (op === "memory-bundle") setStatus(input.remove ? "组合已删除。" : "组合已保存。");
           if (op === "memory-create") { setCategory(""); setQuery(""); setStatus("记忆已保存。"); }
@@ -849,7 +856,7 @@ window.__ModuleLoader__.load({
           h("h2", null, view === "review" ? "审核提炼结果" : view === "prepare" ? "提炼会话" : "已沉淀的记忆"),
           h("div", { className: "dpm-row" },
             view === "library" && h("button", { disabled: !memory || !!running || !!editing,
-              onClick: () => setEditing({ id: "", title: "", detail: "", category: category || "experience" }) }, "新建记忆"),
+              onClick: () => setEditing({ id: "", title: "", detail: "", category: memoryTypes[category] ? category : "experience" }) }, "新建记忆"),
             view === "library" && h("label", { className: "dpm-row" },
               h("input", { type: "checkbox", disabled: !memory || !!running, checked: !!memory?.allowRecall,
                 onChange: e => act("memory-permission", { enabled: e.target.checked }) }), "允许 AI 检索已确认记忆"),
@@ -868,6 +875,16 @@ window.__ModuleLoader__.load({
           onGenerate: input => act("memory-generate", input), onCancel: () => request.current?.abort() }),
         view === "review" && memory?.draft && h(Draft, { key: memory.draft.id, draft: memory.draft, cards, open,
           busy: !!running, action: act, types: memoryTypes, personal: true }),
+        view === "library" && !!memory?.archived?.length && h("details", { className: "pm-block" },
+          h("summary", null, "已归档 · " + memory.archived.length),
+          h("p", null, "归档记忆不参与 AI 检索、推荐和组合。恢复后沿用原范围，需重新加入组合。"),
+          memory.archived.map(card => h("article", { key: card.id, className: "pm-finding" },
+            h("b", null, card.title), h("small", null, "　", scopeLabel(card.scope), " · ", day(card.archivedAt)),
+            h("p", null, card.detail), h(Evidence, { refs: card.evidence, open }),
+            h("button", { disabled: !!running, onClick: () => {
+              if (window.confirm("恢复这条记忆到原适用范围（" + scopeLabel(card.scope) + "）？恢复后会按现有授权参与检索。"))
+                act("memory-review", { id: card.id, revision: memory.archiveRevisions[card.id], action: "restore" });
+            } }, "恢复记忆")))),
         view === "library" && !!memory?.history?.length && h("details", null,
           h("summary", null, "历史版本与已删除记忆 · " + memory.history.length),
           memory.history.map(({ card, savedAt }, i) => h("details", { key: i },
@@ -879,6 +896,8 @@ window.__ModuleLoader__.load({
         view === "library" && h("div", { className: "dpm-memory-grid" },
           h("nav", { className: "dpm-memory-types", "aria-label": "记忆分类" },
             h("button", { "aria-pressed": !category, onClick: () => { setCategory(""); setVisible(12); } }, "全部", h("small", null, cards.length)),
+            h("button", { "aria-pressed": category === "due", onClick: () => { setCategory("due"); setVisible(12); } },
+              "待复核", h("small", null, due.length)),
             ...Object.entries(memoryTypes).map(([key, type]) => h("button", {
               key, "aria-pressed": category === key, title: type.description, onClick: () => { setCategory(key); setVisible(12); },
             }, type.label, h("small", null, cards.filter(card => card.category === key).length)))),
@@ -914,7 +933,7 @@ window.__ModuleLoader__.load({
                 } }, "删除组合"))),
             cards.length > 0 && h("input", { className: "dpm-memory-search", type: "search", value: query,
               "aria-label": "搜索已保存记忆", placeholder: "搜索标题或正文", onChange: e => { setQuery(e.target.value); setVisible(12); } }),
-            (editing?.id === "" ? [editing, ...shown.slice(0, visible)] : shown.slice(0, visible)).map(card => h("article", { key: card.id, className: "dpm-memory-card" },
+            page.map(card => h("article", { key: card.id, className: "dpm-memory-card" },
               editing?.id === card.id ? h("form", { className: "dpm-memory-edit", onSubmit: event => {
                 event.preventDefault(); act(editing.id ? "memory-edit" : "memory-create", { item: editing, ref: editing.ref });
               } },
@@ -936,6 +955,13 @@ window.__ModuleLoader__.load({
                   h("small", null, scopeLabel(card.scope)),
                   card.at && h("time", { className: "dpm-card-date", dateTime: card.at }, day(card.at))),
                 h("h3", null, card.title), h("p", null, card.detail),
+                memory.reviews?.[card.id] && h("div", { className: "dpm-row" },
+                  h("small", null, memory.reviews[card.id].needsReview ? "待复核" :
+                    "下次复核 " + day(memory.reviews[card.id].due)),
+                  memory.reviews[card.id].needsReview && !memory.draft?.proposals.some(p => p.replace === card.id) &&
+                    ["confirm", "later"].map(action => h("button", { key: action, disabled: !!running,
+                      onClick: () => act("memory-review", { id: card.id, revision: memory.reviews[card.id].revision, action }) },
+                    action === "confirm" ? "仍然适用" : "7 天后提醒"))),
                 h("div", { className: "dpm-memory-card-actions dpm-row" },
                   h(Evidence, { refs: card.evidence, open }),
                   h("button", { onClick: async () => {
@@ -945,8 +971,12 @@ window.__ModuleLoader__.load({
                   !memory.draft?.proposals.some(p => p.replace === card.id) && h("details", { className: "dpm-more" },
                     h("summary", { "aria-label": "记忆操作" }, "更多"),
                     h("div", { className: "dpm-row" },
-                      h("button", { onClick: () => setEditing({ id: card.id, scope: card.scope, category: card.category,
+                      h("button", { onClick: () => setEditing({ id: card.id, revision: memory.reviews?.[card.id]?.revision, scope: card.scope, category: card.category,
                         title: card.title, detail: card.detail }) }, "编辑"),
+                      h("button", { disabled: !!running, onClick: () => {
+                        if (window.confirm("归档后停止检索和推荐，并从组合移除。可以在记忆库恢复。"))
+                          act("memory-review", { id: card.id, action: "archive", revision: memory.reviews?.[card.id]?.revision });
+                      } }, "归档"),
                       h("button", { disabled: !!running, onClick: () => {
                         if (window.confirm("移除这条个人记忆？")) act("memory-remove", { id: card.id });
                       } }, "移除"))))))),
@@ -998,17 +1028,18 @@ window.__ModuleLoader__.load({
       const [limit, more] = useState(10);
       if (!data.value) return h("p", { role: "status" }, data.error || "正在整理近期会话…");
       const { items, sessions, topics, failed } = data.value;
-      const filtered = items.filter(item => !kind || item.kind === kind);
+      const repeated = items.filter(item => item.kind === "重复问题");
+      const filtered = brief && repeated.length ? repeated : items.filter(item => !kind || item.kind === kind);
       const recentRows = sessions.filter(row => row.at >= recent(6));
       const projects = new Set(recentRows.map(row => row.project).filter(Boolean));
       return h("section", { className: "pm-block" },
         h("div", { className: "dpm-row pm-between" },
-          h("h3", null, brief ? "值得关注" : "智能发现"),
+          h("h3", null, brief ? repeated.length ? "反复出现的问题 · " + repeated.length : "近期线索" : "智能发现"),
           brief && h("button", { onClick: () => navigate("discover") }, "查看全部 ", items.length, " 条 →")),
         h("small", null, "最近 ", sessions.length, " 个会话 · 其中近 7 天涉及 ", projects.size, " 个项目",
           data.value.pending ? " · 后台更新 " + data.value.pending : "", data.error,
-          failed ? " · 读取失败 " + failed : "", " · 待跟进仅表示未见完成记录"),
-        topics.length > 0 && h("div", { className: "dpm-row" }, "近期主题",
+          failed ? " · 读取失败 " + failed : "", brief && repeated.length ? " · 提及次数不代表问题仍未解决" : " · 待跟进仅表示未见完成记录"),
+        !brief && topics.length > 0 && h("div", { className: "dpm-row" }, "近期主题",
           topics.map(([topic, count]) => h("details", { key: topic },
             h("summary", null, topic, " × ", count),
             sessions.filter(s => s.topics?.includes(topic)).map(s =>
@@ -1020,10 +1051,10 @@ window.__ModuleLoader__.load({
           const ref = item.refs[0];
           return h("details", { key: item.kind + item.text, className: "pm-finding" },
             h("summary", null, h("strong", null, item.kind), "　", item.text.slice(0, 90), item.text.length > 90 && "…",
-              h("small", null, "　", item.refs.length, " 个出处")),
+              h("small", null, "　", item.refs.length, " 个会话 · ", new Set(item.refs.map(r => r.source)).size, " 个来源")),
             h("p", null, item.text),
             item.refs.map(c => h("div", { className: "dpm-row", key: c.sessionId },
-              h(Source, { id: c.source }), h("small", null, c.ai ? "AI 归纳" : "原话线索"),
+              h(Source, { id: c.source }), h("small", null, day(c.at), " · ", c.project || "未分配项目", " · ", c.ai ? "AI 归纳" : "原话线索"),
               h("button", { onClick: () => open(c) }, c.title.slice(0, 42), " #", c.position))),
             h("div", { className: "dpm-row" }, h("button", { onClick: () => browse({ id: ref.sessionId }) }, "查看完整会话"),
               h("button", { onClick: () => create({ id: "", title: item.text.slice(0, 45), detail: item.text, ref,
@@ -1032,7 +1063,52 @@ window.__ModuleLoader__.load({
         !brief && filtered.length > limit && h("button", { onClick: () => more(limit + 10) }, "显示更多"));
     }
 
-    function Home({ overview, browse, navigate, project, insights }) {
+    function Attention({ project, create, refresh }) {
+      const request = useRequest("attention", {});
+      const [expanded, expand] = useState({});
+      const [busy, setBusy] = useState(false);
+      const [error, report] = useState("");
+      async function run(op, input) {
+        setBusy(true); report("");
+        try { await call(op, input); refresh(); }
+        catch (problem) { report(problem.message); }
+        finally { setBusy(false); }
+      }
+      if (!request.value) return request.error ? h("small", { role: "alert" }, request.error) : null;
+      const { tasks, reviews } = request.value;
+      if (!tasks.length && !reviews.length) return null;
+      function group(id, title, rows, render) {
+        if (!rows.length) return null;
+        return h("section", { className: "pm-block" },
+          h("div", { className: "dpm-row pm-between" }, h("h3", null, title), h("strong", null, rows.length)),
+          rows.slice(0, expanded[id] ? rows.length : 3).map(render),
+          rows.length > 3 && h("button", { onClick: () => expand({ ...expanded, [id]: !expanded[id] }) },
+            expanded[id] ? "收起" : "查看其余 " + (rows.length - 3) + " 条"));
+      }
+      return h("section", { className: "pm-columns pm-attention", "aria-label": "需要处理" },
+        group("tasks", "待跟进", tasks, task =>
+          h("article", { key: JSON.stringify([task.project, task.id]), className: "pm-finding" },
+            h("small", null, task.project, " · ", day(task.at)),
+            h("p", null, h("b", null, task.title), task.title !== task.detail && "　" + task.detail),
+            h("div", { className: "dpm-row" },
+              h("button", { onClick: () => project(task.project) }, task.blocked ? "先审核项目草稿" : "查看项目"),
+              !task.blocked && h("button", { disabled: busy, onClick: () => run("recap-complete", {
+                project: task.project, id: task.id, revision: task.revision, done: true }) }, "标记完成")))),
+        group("reviews", "记忆待复核", reviews, card =>
+          h("details", { key: card.id, className: "pm-finding" },
+            h("summary", null, h("b", null, card.title), " · ", scopeLabel(card.scope)),
+            h("p", null, card.detail),
+            h("small", null, card.due ? "上次确认 " + day(card.last) + " · 复核日 " + day(card.due) : "缺少确认日期"),
+            h("div", { className: "dpm-row" },
+              h("button", { disabled: busy, onClick: () => run("memory-review", {
+                id: card.id, revision: card.revision, action: "confirm" }) }, "仍然适用"),
+              h("button", { disabled: busy, onClick: () => create(card) }, "更新内容"),
+              h("button", { disabled: busy, onClick: () => run("memory-review", {
+                id: card.id, revision: card.revision, action: "later" }) }, "7 天后提醒")))),
+        error && h("p", { role: "alert", className: "dpm-error" }, error));
+    }
+
+    function Home({ refresh, overview, browse, navigate, project, insights }) {
       const info = overview.dashboard;
       const week = info.weekly;
       const [term, setTerm] = useState("");
@@ -1048,6 +1124,7 @@ window.__ModuleLoader__.load({
             "讨论最多 · ", projectName(week.top[0]), "（", week.top[1], "）→")),
         info.pending !== null && h("button", { className: "pm-notice", onClick: () => navigate("extract") },
           info.pending ? info.pending + " 条记忆草稿待审核 →" : "查看上次提炼结果 →"),
+        h(Attention, { project, create: insights.create, refresh }),
         h(Discoveries, { ...insights, brief: true }),
         h("div", { className: "pm-columns" },
           h(Activity, { info, browse }),
@@ -1227,7 +1304,7 @@ window.__ModuleLoader__.load({
           h("button", { "aria-pressed": view === "library", onClick: () => setView("library") }, "会话收件箱",
             overview && h("small", null, overview.overall))),
         view === "discover" && h(Discoveries, insights),
-        view === "home" && (overview ? h(Home, { overview, insights, browse, navigate: setView,
+        view === "home" && (overview ? h(Home, { refresh, overview, insights, browse, navigate: setView,
           project: path => { setRecapProject(path); setView("recap"); } }) : h("p", null, library.error || "正在汇总会话…")),
         h("div", { hidden: view !== "memory" && view !== "extract" },
           h(Memory, { extracting: view === "extract", navigate: setView, seed, clearSeed: () => setSeed(null), version, counts: overview?.counts ?? {}, target: memoryTarget,
@@ -1505,6 +1582,7 @@ window.__ModuleLoader__.load({
       .pm-home,.pm-block {display:grid;gap:12px;min-width:0;align-content:start}
       .pm-columns {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:14px}
       .pm-block {border:1px solid var(--pm-line);border-radius:12px;padding:14px}
+      .pm-attention p {margin:5px 0}
       .pm-brief {overflow-wrap:anywhere}
       .pm-brief .pm-block {background:var(--pm-wash);gap:8px}
       .pm-brief p {margin:5px 0}

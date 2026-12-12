@@ -556,3 +556,74 @@ test("track a verified message, prevent duplicates, complete, restore and reopen
   const reopened = await call("recap-complete", { ...complete, done: false });
   assert.deepEqual(reopened.cards, [task]);
 });
+
+test("reviews can be deferred or confirmed without changing history, stale review and edit fail", async () => {
+  const original = { ...card("old"), scope: "*", at: "2001-01-01" };
+  const { call } = await fixture({ memory: { cards: [original], seen: {} } });
+  const { reviews: [due] } = await call("attention");
+  assert.equal(due.id, original.id);
+  const before = Date.now();
+  await call("memory-review", { ...due, action: "later" });
+  const later = await call("memory-get");
+  assert.equal(later.history.length, 0);
+  assert.equal(later.reviews.old.needsReview, false);
+  const reminder = Date.parse(later.cards[0].remindAt);
+  assert.ok(reminder >= before + 7 * 86400000 && reminder <= Date.now() + 7 * 86400000);
+  assert.equal((await call("attention")).reviews.length, 0);
+  await assert.rejects(call("memory-review", { ...due, action: "archive" }), /已变化/);
+  await assert.rejects(call("memory-edit", { item: { ...due, title: "过时" } }), /已变化/);
+  await call("memory-review", { id: original.id, revision: later.reviews.old.revision, action: "confirm" });
+  const checked = await call("memory-get");
+  assert.equal(checked.history.length, 0);
+  assert.equal(checked.cards[0].remindAt, undefined);
+  assert.equal(Date.parse(checked.reviews.old.due) - Date.parse(checked.cards[0].reviewedAt), 90 * 86400000);
+  await call("memory-edit", { item: { ...original, title: "已修改", revision: checked.reviews.old.revision } });
+  const edited = await call("memory-get");
+  assert.equal(edited.history.length, 1);
+  assert.equal(edited.history[0].card.title, original.title);
+});
+
+test("archive removes active recall and bundle membership, survives both backups, restores exact scope", async () => {
+  const original = { ...card("rule"), scope: "/demo", at: "2001-01-01" };
+  const { call, recall } = await fixture({ allowRecall: true, memory: {
+    cards: [original], seen: {}, bundles: [{ name: "工作", ids: ["rule"] }] } });
+  assert.equal((await recall("/demo")).items.length, 1);
+  const { reviews: [due] } = await call("attention");
+  await call("memory-review", { ...due, action: "archive" });
+  assert.deepEqual((await recall("/demo")).items, []);
+  assert.deepEqual((await call("recap-get", { project: "/demo" })).layers.workspace, []);
+  assert.deepEqual((await call("attention")).reviews, []);
+  const saved = await call("memory-get");
+  assert.deepEqual(saved.bundles, []);
+  assert.deepEqual(saved.history, []);
+  assert.equal(saved.archived[0].id, original.id);
+  for (const knowledge of [false, true]) {
+    const file = await call("backup", { knowledge });
+    const preview = await call("restore-preview", { file });
+    assert.equal(preview.archived, 1);
+    await call("restore", { file, revision: preview.revision });
+    assert.deepEqual((await call("memory-get")).archived, saved.archived);
+  }
+  await call("memory-review", { id: original.id, revision: saved.archiveRevisions.rule, action: "restore" });
+  const restored = await call("memory-get");
+  assert.equal(restored.cards[0].scope, original.scope);
+  assert.deepEqual(restored.archived, []);
+  assert.equal(restored.allowRecall, false);
+  await call("memory-permission", { enabled: true });
+  assert.equal((await recall("/demo")).items.length, 1);
+  assert.equal((await recall("/other")).items.length, 0);
+});
+
+test("archived rules survive draft approval and cannot overwrite a new same-scope rule", async () => {
+  const original = { ...card("prior"), scope: "*", archivedAt: new Date().toISOString() };
+  const draft = { id: "draft", proposals: [card("another")], seen: {}, model: "test", scanned: 1,
+    remaining: 0, unreadable: 0 };
+  const { call } = await fixture({ memory: { cards: [], archived: [original], seen: {}, draft } });
+  await call("memory-save", { review: { id: "draft", items: [{ id: "another", title: original.title,
+    detail: "新内容", scope: "*" }] } });
+  const state = await call("memory-get");
+  assert.deepEqual(state.archived, [original]);
+  await assert.rejects(call("memory-review", { action: "restore", id: "prior",
+    revision: state.archiveRevisions.prior }), /同名/);
+  assert.deepEqual((await call("memory-get")).archived, [original]);
+});
