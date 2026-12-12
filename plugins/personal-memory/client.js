@@ -437,7 +437,7 @@ window.__ModuleLoader__.load({
         request.current = controller; setRunning(op); setProblem(""); setStatus("");
         try {
           const result = await call(op.replace("recap-", "memory-"), input, controller.signal);
-          setCurrent({ model: modelName, ...result });
+          setCurrent({ allowRecall: memory?.allowRecall, model: modelName, ...result });
           if (op === "memory-generate" && result.draft) {
             clearTarget(); setMode("review");
           } else if (result.noChanges) {
@@ -471,6 +471,9 @@ window.__ModuleLoader__.load({
         h("div", { className: "dpm-memory-head dpm-row" },
           h("h2", null, view === "review" ? "审核提炼结果" : view === "prepare" ? "提炼会话" : "已沉淀的记忆"),
           h("div", { className: "dpm-row" },
+            view === "library" && h("label", { className: "dpm-row" },
+              h("input", { type: "checkbox", disabled: !memory || !!running, checked: !!memory?.allowRecall,
+                onChange: e => act("memory-permission", { enabled: e.target.checked }) }), "允许 AI 检索已确认记忆"),
             view === "library" && cards.length > 0 && h("details", { className: "dpm-more" },
               h("summary", { "aria-label": "记忆库操作" }, "更多"),
               h("div", null, h("button", { onClick: event => {
