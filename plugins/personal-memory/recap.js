@@ -33,7 +33,14 @@ export const recapSchema = z.object({
       position: z.number().int() })).optional(),
   }).optional(),
 });
-export const memorySchema = recapSchema.extend({ cards: z.array(cardSchema).max(600) });
+export const bundleSchema = z.object({
+  name: z.string().trim().min(1).max(60),
+  ids: z.array(z.string()).min(1).max(600),
+});
+export const memorySchema = recapSchema.extend({
+  cards: z.array(cardSchema).max(600),
+  bundles: z.array(bundleSchema).max(100).optional(),
+});
 export const memoryEditSchema = z.object({ id: z.string(), category: memoryCategories, scope, ...textSchema });
 function outputSchema(categories) {
   return z.object({
@@ -239,7 +246,7 @@ export function approveRecap(recap, review, now = new Date().toISOString(), maxC
   }
   const cards = [...accepted, ...recap.cards.filter(card => !replaced.has(card.id))];
   if (cards.length > maxCards) throw Error("已达到 " + maxCards + " 条保存上限。请先整理旧记录。");
-  return { cards, seen: { ...recap.seen, ...recap.draft.seen }, updatedAt: now };
+  return { ...(recap.bundles && { bundles: recap.bundles }), cards, seen: { ...recap.seen, ...recap.draft.seen }, updatedAt: now };
 }
 
 export function recapView({ seen, draft, ...rest }) {

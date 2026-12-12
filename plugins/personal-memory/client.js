@@ -445,6 +445,10 @@ window.__ModuleLoader__.load({
       }, [seed]);
       const memory = current ?? pending.value;
       const cards = memory?.cards ?? [];
+      const [selection, select] = useState([]);
+      const [name, rename] = useState("");
+      const selected = cards.filter(card => selection.includes(card.id));
+      const bundles = memory?.bundles ?? [];
       const shown = cards.filter(card => (!category || card.category === category) &&
         (card.title + " " + card.detail).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
       const view = target && mode === "library" ? memory?.draft ? "review" : "prepare" : mode;
@@ -478,8 +482,8 @@ window.__ModuleLoader__.load({
         clearTarget(); setMode("library"); setProblem(""); setStatus("");
       }
 
-      function exportCards() {
-        const url = URL.createObjectURL(new Blob([memoryMarkdown(cards)], { type: "text/markdown;charset=utf-8" }));
+      function exportCards(rows = cards) {
+        const url = URL.createObjectURL(new Blob([memoryMarkdown(rows)], { type: "text/markdown;charset=utf-8" }));
         const link = document.createElement("a");
         link.href = url; link.download = "personal-memory.md";
         document.body.append(link); link.click(); link.remove();
@@ -517,6 +521,32 @@ window.__ModuleLoader__.load({
               key, "aria-pressed": category === key, title: type.description, onClick: () => { setCategory(key); setVisible(12); },
             }, type.label, h("small", null, cards.filter(card => card.category === key).length)))),
           h("div", { className: "dpm-memory-list" },
+            bundles.length > 0 && h("div", { className: "dpm-row" }, "记忆组合",
+              bundles.map(bundle => h("button", { key: bundle.name, onClick: () => {
+                select(bundle.ids); rename(bundle.name);
+              } }, bundle.name, " · ", bundle.ids.length))),
+            cards.length > 0 && h("div", { className: "dpm-row" },
+              h("button", { onClick: () => select(shown.map(card => card.id)) }, "全选筛选结果"),
+              !!selected.length && h(React.Fragment, null,
+                h("button", { onClick: () => { select([]); rename(""); } }, "清空选择（" + selected.length + "）"),
+                h("button", { onClick: async () => {
+                  try {
+                    await navigator.clipboard.writeText(selected.map(card => "## " + card.title + " · " +
+                      scopeLabel(card.scope) + "\n" + card.detail).join("\n\n"));
+                    setStatus("已复制 " + selected.length + " 条记忆。");
+                  } catch { setProblem("无法访问剪贴板。"); }
+                } }, "复制所选"),
+                h("button", { onClick: () => exportCards(selected) }, "导出所选"),
+                h("input", { value: name, placeholder: "组合名称", maxLength: 60, "aria-label": "组合名称",
+                  onChange: e => rename(e.target.value) }),
+                h("button", { disabled: !name.trim() || !!running, onClick: () => {
+                  if (!bundles.some(b => b.name === name.trim()) || window.confirm("更新同名组合？"))
+                    act("memory-bundle", { bundle: { name, ids: selected.map(card => card.id) } });
+                } }, "保存组合"),
+                bundles.some(b => b.name === name.trim()) && h("button", { disabled: !!running, onClick: () => {
+                  if (window.confirm("只删除组合，保留记忆？")) act("memory-bundle", {
+                    bundle: bundles.find(b => b.name === name.trim()), remove: true });
+                } }, "删除组合"))),
             cards.length > 0 && h("input", { className: "dpm-memory-search", type: "search", value: query,
               "aria-label": "搜索已保存记忆", placeholder: "搜索标题或正文", onChange: e => { setQuery(e.target.value); setVisible(12); } }),
             (editing?.id === "" ? [editing, ...shown.slice(0, visible)] : shown.slice(0, visible)).map(card => h("article", { key: card.id, className: "dpm-memory-card" },
@@ -535,6 +565,8 @@ window.__ModuleLoader__.load({
                   h("button", { type: "button", onClick: () => setEditing(null) }, "取消"))) :
               h(React.Fragment, null,
                 h("div", { className: "dpm-row dpm-memory-card-head" },
+                  h("input", { type: "checkbox", "aria-label": "选择 " + card.title, checked: selection.includes(card.id),
+                    onChange: e => select(e.target.checked ? [...selection, card.id] : selection.filter(id => id !== card.id)) }),
                   h("span", { className: "dpm-memory-kind", "data-kind": card.category }, memoryTypes[card.category].label),
                   h("small", null, scopeLabel(card.scope)),
                   card.at && h("time", { className: "dpm-card-date", dateTime: card.at }, day(card.at))),

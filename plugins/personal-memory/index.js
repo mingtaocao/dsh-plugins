@@ -3,7 +3,7 @@ import { z } from "zod";
 import { dshContextSummaries, dshTranscript, imports, parseImport, searchSession, searchSessions, sessionOverview, summary } from "./history.js";
 import { maxUploadBytes, parseFiles } from "./imports.js";
 
-import { approveRecap, collectChanges, describeCandidate, emptyRecap, fingerprintBatch, generateProposals, memoryEditSchema, memorySchema, previewMessages, projectMatches, recapSchema, recapView, reviewSchema } from "./recap.js";
+import { bundleSchema, approveRecap, collectChanges, describeCandidate, emptyRecap, fingerprintBatch, generateProposals, memoryEditSchema, memorySchema, previewMessages, projectMatches, recapSchema, recapView, reviewSchema } from "./recap.js";
 
 export const inject = ["storageDomain", "connection"];
 const route = "/api/dsh-personal-memory";
@@ -312,7 +312,19 @@ export async function apply(ctx) {
         return { ...recapView(current), allowRecall: input.enabled };
       }
       let next;
-      if (personal && op === "create") {
+      if (personal && op === "bundle") {
+        const parsed = bundleSchema.safeParse(input.bundle);
+        if (!parsed.success) throw Error("请填写组合名称并选择记忆。");
+        const bundle = parsed.data;
+        const bundles = (current.bundles ?? []).filter(row => row.name !== bundle.name);
+        if (!input.remove) {
+          if (bundles.length >= 100) throw Error("最多保存 100 个组合。");
+          const ids = new Set(bundle.ids);
+          if (current.cards.filter(card => ids.has(card.id)).length !== ids.size) throw Error("记忆已变化，请刷新。");
+          bundles.push({ name: bundle.name, ids: [...ids] });
+        }
+        next = { ...current, bundles };
+      } else if (personal && op === "create") {
         const parsed = memoryEditSchema.safeParse({ ...input.item, id: randomUUID() });
         if (!parsed.success) throw Error("请填写有效标题和正文。");
         if (current.cards.length >= 600) throw Error("已达到 600 条上限。");
@@ -335,7 +347,9 @@ export async function apply(ctx) {
           updatedAt: new Date().toISOString() };
       } else if (op === "remove") {
         if (current.draft) throw Error("请先处理已有草稿。");
-        next = { ...current, cards: current.cards.filter(card => card.id !== input.id),
+        const bundles = current.bundles?.map(row => ({ ...row, ids: row.ids.filter(id => id !== input.id) }))
+          .filter(row => row.ids.length);
+        next = { ...current, ...(bundles && { bundles }), cards: current.cards.filter(card => card.id !== input.id),
           updatedAt: new Date().toISOString() };
       } else throw Error("未知回顾操作。");
       await saveRecap(latest, project, next);
