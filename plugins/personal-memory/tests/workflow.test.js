@@ -245,3 +245,36 @@ test("project timeline joins agents only for the selected path", async () => {
   assert.deepEqual(value.sessions.map(row => row.source), ["claude-code","codex"]);
   assert.equal(value.items[0].refs.length,2);
 });
+
+test("automatic analysis is off by default, pinned to a provider/model, scoped and disabled by restore", async () => {
+  const sessions = ["codex", "claude-code"].map(source => ({
+    id: source + ":sample", title:"讨论", source, project: "", at: "", messages:[{role:"user", text: source, at:""}],
+  }));
+  const calls = [];
+  let model = "test";
+  const { call } = await fixture({ sessions }, {
+    agentDefaultModel: {currentSelection: () => ({ provider: "mock", model })},
+    llm: { prepareCall: async () => ({ async *stream({messages}) {
+      calls.push(JSON.parse(messages[1].content[0].text));
+      yield {type:"text-delta",text:JSON.stringify({summary:"测试",topics:[],facts:[]})};
+      yield {type:"finish"};
+    } }) },
+  });
+  assert.equal((await call("auto-step")).processed,0);
+  await assert.rejects(call("auto-settings",{sources:["codex"],provider:"unknown",model}),/重新授权/);
+  await call("auto-settings",{sources:["claude-code"],provider:"mock",model});
+  model = "other";
+  assert.equal((await call("auto-status")).paused,true);
+  assert.equal((await call("auto-step")).processed,0);
+  model = "test";
+  assert.equal((await call("auto-step")).processed,1);
+  assert.equal((await call("auto-step")).processed,0);
+  assert.deepEqual(calls.map(messages=>messages[0].text),["claude-code"]);
+  const file = await call("backup");
+  const {revision} = await call("restore-preview",{file});
+  await call("restore",{file,revision});
+  assert.deepEqual((await call("auto-status")).sources,[]);
+  assert.equal((await call("auto-status")).cached,1);
+  assert.equal((await call("clear-analyses")).cached,0);
+  assert.equal((await call("list")).overall,2);
+});

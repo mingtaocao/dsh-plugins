@@ -396,7 +396,7 @@ window.__ModuleLoader__.load({
         (batch.loading || result.loading) && h("p", { role: "status" }, "正在处理…"),
         (batch.error || result.error) && h("p", { role: "alert" }, batch.error || result.error),
         batch.value && h("details", { open: true },
-          h("summary", null, "发送给 " + batch.value.model + " · 约 " + batch.value.tokens + " tokens · 未包含 " + batch.value.remaining + " 条"),
+          h("summary", null, (batch.value.incremental ? "只发送新增摘录给 " : "发送给 ") + batch.value.model + " · 约 " + batch.value.tokens + " tokens · 未包含 " + batch.value.remaining + " 条"),
           batch.value.messages.map(m => h("p", { key: m.position }, m.role, " #", m.position, " · ", m.text)),
           h("button", { disabled: !!confirmed, onClick: () => confirm(batch.value.previewId) }, "确认发送并保存摘要")));
     }
@@ -535,6 +535,40 @@ window.__ModuleLoader__.load({
                 h("blockquote", null, sample.excerpt))) : h("p", null, "这个 session 暂无待处理的用户指令。")))));
     }
 
+    function Automation({ settings, update }) {
+      const [chosen, choose] = useState(settings.sources);
+      const [problem, report] = useState("");
+      const [busy, wait] = useState(false);
+      async function save(list) {
+        if (list.length && !window.confirm("允许自动发送以下来源的用户与助手消息摘录给 " +
+          settings.provider + " / " + settings.model + "？可能产生费用。\n" + list.map(id => sources[id].name).join("、"))) return;
+        wait(true); report("");
+        try {
+          const result = await call("auto-settings", { sources: list, provider: settings.provider, model: settings.model });
+          choose(result.sources); update(result);
+        } catch (error) { report(error.message); }
+        finally { wait(false); }
+      }
+      return h("section", { className: "pm-block" },
+        h("h3", null, "自动分析 · ", settings.paused ? "模型变化，已暂停" : settings.sources.length ? "已启用" : "已关闭"),
+        h("small", null, settings.model ? settings.provider + " / " + settings.model : "请先配置默认模型"),
+        h("p", null, "概览或智能发现可见时，每分钟从授权来源最近 10 个会话中分析至多 1 个。会自动发送双方摘录，包含对应来源的本机与导入记录。结果保存在本地，需人工确认才能存为记忆。"),
+        h("div", { className: "dpm-row" }, Object.entries(sources).map(([key, source]) =>
+          h("label", { key }, h("input", { type: "checkbox", checked: chosen.includes(key), disabled: busy,
+            onChange: e => choose(e.target.checked ? [...chosen, key] : chosen.filter(k => k !== key)) }), source.name))),
+        h("div", { className: "dpm-row" },
+          h("button", { disabled: busy || !chosen.length || !settings.model, onClick: () => save(chosen) }, "确认授权"),
+          settings.sources.length > 0 && h("button", { disabled: busy, onClick: () => save([]) }, "停止自动分析")),
+        h("button", { disabled: busy || !settings.cached, onClick: async () => {
+          if (!window.confirm("停止自动分析并清空所有 AI 摘要？已确认记忆和原始会话将保留。")) return;
+          wait(true);
+          try { update(await call("clear-analyses")); choose([]); }
+          catch (error) { report(error.message); }
+          finally { wait(false); }
+        } }, "清空 AI 摘要缓存（" + settings.cached + "）"),
+        problem && h("p", {role:"alert"}, problem));
+    }
+
     function Backup({ restored }) {
       const [busy, setBusy] = useState(false);
       const [message, report] = useState("");
@@ -552,7 +586,7 @@ window.__ModuleLoader__.load({
           const input = JSON.parse(await file.text());
           const info = await call("restore-preview", { file: input });
           if (!window.confirm("将覆盖当前插件全部数据，导入 " + info.memories + " 条记忆、" + info.sessions +
-            " 个导入会话和 " + info.projects + " 份项目回顾，并关闭 AI 读取授权。请确认已备份当前数据。")) return;
+            " 个导入会话和 " + info.projects + " 份项目回顾，并关闭 AI 检索与自动分析授权。请确认已备份当前数据。")) return;
           await call("restore", { file: input, revision: info.revision });
           restored();
         } catch (error) { report(error.message); }
@@ -826,7 +860,10 @@ window.__ModuleLoader__.load({
         h("small", null, "最近 ", sessions.length, " 个可读会话 · 其中近 7 天涉及 ", projects.size, " 个项目",
           failed ? " · 读取失败 " + failed : "", " · 待跟进仅表示未见完成记录"),
         topics.length > 0 && h("div", { className: "dpm-row" }, "近期主题",
-          topics.map(([topic, count]) => h("span", { key: topic }, topic + " × " + count))),
+          topics.map(([topic, count]) => h("details", { key: topic },
+            h("summary", null, topic, " × ", count),
+            sessions.filter(s => s.topics?.includes(topic)).map(s =>
+              h("button", { key:s.id, onClick: () => browse({id:s.id}) }, s.title.slice(0, 40)))))),
         !brief && h("div", { className: "dpm-row" }, ["", ...new Set(items.map(i => i.kind))].map(name =>
           h("button", { key: name, "aria-pressed": kind === name, onClick: () => { choose(name); more(10); } }, name || "全部"))),
         !filtered.length && h("small", null, "暂无匹配线索。可打开会话生成摘要，整理问题、方案和决策。"),
@@ -848,12 +885,18 @@ window.__ModuleLoader__.load({
 
     function Home({ overview, browse, navigate, project, insights }) {
       const info = overview.dashboard;
+      const week = info.weekly;
       const [term, setTerm] = useState("");
       return h("div", { className: "pm-home" },
         h("form", { className: "dpm-search dpm-row", onSubmit: e => { e.preventDefault(); browse({ query: term.trim() }); } },
           h("input", { type: "search", maxLength: 240, placeholder: "找回一次讨论、项目或原话", "aria-label": "搜索全部会话",
             value: term, onChange: e => setTerm(e.target.value) }),
           h("button", { className: "dpm-primary" }, "搜索会话")),
+        week.count > 0 && h("div", { className: "pm-week dpm-row" },
+          h("strong", null, "近 7 天"),
+          h("span", null, week.sources, " 个来源 · ", week.count, " 个会话 · ", week.projects, " 个项目"),
+          week.top && h("button", { title: week.top[0], onClick: () => browse({project:week.top[0], since:recent(6)}) },
+            "讨论最多 · ", projectName(week.top[0]), "（", week.top[1], "）→")),
         info.pending !== null && h("button", { className: "pm-notice", onClick: () => navigate("extract") },
           info.pending ? info.pending + " 条记忆草稿待审核 →" : "查看上次提炼结果 →"),
         h(Discoveries, { ...insights, brief: true }),
@@ -914,6 +957,28 @@ window.__ModuleLoader__.load({
       const reading = useRequest("open", view === "library" && selected && { ...selected, version });
       const detail = reading.value;
       const refresh = () => setVersion(n => n + 1);
+      const [auto, configure] = useState(null);
+      const [autoMessage, autoReport] = useState("");
+      const settings = useRequest("auto-status", { view });
+      useEffect(() => { if (settings.value) configure(settings.value); }, [settings.value]);
+      useEffect(() => {
+        if (!auto?.sources.length || auto.paused || !["home","discover"].includes(view)) return;
+        const controller = new AbortController();
+        async function step() {
+          if (document.hidden) return;
+          try {
+            const result = await call("auto-step", {}, controller.signal);
+            if (controller.signal.aborted) return;
+            if (result.processed) { autoReport("已更新 1 个会话摘要"); refresh(); }
+            else if (result.skipped) autoReport(result.skipped + " 个会话无法读取");
+          } catch (error) {
+            if (!controller.signal.aborted) autoReport(error.message);
+          }
+        }
+        const timer = setInterval(step, 61000);
+        step();
+        return () => { clearInterval(timer); controller.abort(); };
+      }, [auto, view]);
       // Only refresh an idle inbox. Keep the open reader, edits and review selection stable.
       useEffect(() => {
         if (view !== "library" || !overview || selected || importSource || busy || submitted) return;
@@ -991,7 +1056,11 @@ window.__ModuleLoader__.load({
             h("button", { className: "dpm-icon", "aria-label": "刷新会话库", title: "重新扫描本机目录并刷新会话库", disabled: busy, onClick: () => action(rescan) }, "↻"),
             h("button", { onClick: () => setImportSource("chatgpt") }, "会话来源"),
             h("button", { "aria-pressed": view === "backup", onClick: () => setView("backup") }, "数据管理"))),
-        view === "backup" && h(Backup, { restored }),
+        view === "backup" && h(React.Fragment, null,
+          settings.value ? h(Automation, { settings: auto ?? settings.value, update: configure }) : h("p", null, settings.error || "读取设置…"),
+          h(Backup, { restored })),
+        auto?.sources.length > 0 && view !== "backup" && h("small", { role: "status" },
+          auto.paused ? "自动分析已暂停，请在数据管理中重新授权。" : "自动分析已开启 · " + (autoMessage || auto.model)),
         h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },
           h("button", { "aria-pressed": view === "home", onClick: () => setView("home") }, "概览"),
           h("button", { "aria-pressed": view === "discover", onClick: () => setView("discover") }, "智能发现"),
@@ -1283,6 +1352,8 @@ window.__ModuleLoader__.load({
       .dpm-filters select {font-size:12px;max-width:190px}
       .dpm-source {display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
       .dpm-dot {width:7px;height:7px;border-radius:50%;display:inline-block;flex:none}
+      .pm-week {background:var(--pm-wash);padding:10px 14px;border-radius:10px}
+      .pm-week button {margin-left:auto;max-width:100%;overflow-wrap:anywhere}
       .pm-finding {overflow-wrap:anywhere;border-top:1px solid var(--pm-line);padding-top:10px}
       .pm-finding summary {cursor:pointer}
       .pm-finding strong {color:var(--pm-accent)}

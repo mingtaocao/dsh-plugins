@@ -1,5 +1,9 @@
 // Aggregate before pagination. The day keys match the inbox's ISO day filters.
-export function overview(rows, data) {
+export function overview(rows, data, now = Date.now()) {
+  const start = new Date(now - 6 * 86400000).toISOString().slice(0, 10);
+  const end = new Date(now).toISOString().slice(0, 10);
+  const week = new Map(), agents = new Set();
+  let weeklyCount = 0;
   const dates = new Map(), projects = new Map();
   for (const row of rows) {
     const date = row.at?.slice(0, 10);
@@ -8,13 +12,19 @@ export function overview(rows, data) {
       const counts = dates.get(date);
       counts[row.source] = (counts[row.source] || 0) + 1;
     }
+    if (date >= start && date <= end) {
+      weeklyCount++;
+      agents.add(row.source);
+      if (row.project) week.set(row.project, (week.get(row.project) || 0) + 1);
+    }
     if (!row.project) continue;
     if (!projects.has(row.project)) projects.set(row.project, { path: row.project, at: row.at, counts: {}, total: 0 });
     const p = projects.get(row.project);
     p.total++;
     p.counts[row.source] = (p.counts[row.source] || 0) + 1;
   }
-  return { dates: Object.fromEntries(dates), projects: [...projects.values()],
+  return { weekly: { count: weeklyCount, projects: week.size, sources: agents.size,
+      top: [...week].sort((a,b) => b[1] - a[1])[0] }, dates: Object.fromEntries(dates), projects: [...projects.values()],
     pending: data.memory?.draft ? data.memory.draft.proposals.length : null,
     memories: data.memory?.cards.length || 0 };
 }
@@ -29,6 +39,7 @@ const finding = z.object({ kind: z.enum(kinds), text: z.string().trim().min(1).m
 const resultSchema = z.object({ summary: z.string().trim().min(1).max(1600),
   topics: z.array(z.string().trim().min(1).max(40)).max(5), facts: z.array(finding).max(12) });
 export const analysisSchema = resultSchema.extend({
+  length: z.number().int().nonnegative().optional(), provider: z.string().optional(),
   id: z.string(), model: z.string(), at: z.string(), digest: z.string(),
   remaining: z.number().int().nonnegative(), seen: z.record(z.string(), z.string()),
 });
@@ -53,20 +64,27 @@ export async function ask(runtime, selection, instruction, input, signal) {
 }
 
 export function transcriptDigest(row) {
-  return digestOf(row.messages.map(m => [m.position, m.role, m.text, m.at]));
+  const hash = createHash("sha256");
+  for (const m of row.messages) hash.update(JSON.stringify([m.position, m.role, m.text, m.at]));
+  return hash.digest("hex");
 }
 
 export async function prepareAnalysis(row, selection, prior, signal) {
-  const batch = await collectChanges([row], {}, () => row, signal);
+  const append = prior?.length && prior.length < row.messages.length &&
+    prior.provider === selection.provider && prior.model === selection.model &&
+    transcriptDigest({ messages: row.messages.slice(0, prior.length) }) === prior.digest;
+  const subset = append ? { ...row, messages: row.messages.slice(prior.length).map((m,i) =>
+    ({ ...m, position: m.position ?? prior.length + i + 1 })) } : row;
+  const batch = await collectChanges([subset], {}, () => subset, signal);
   const digest = transcriptDigest(row);
   const messages = [...batch.refs.values()].reverse().map(({ position, role, excerpt }) => ({ position, role, text: excerpt }));
-  const previewId = fingerprintBatch(batch.refs, [row.id], selection, digest);
-  return { previewId, messages, digest, model: selection.model, remaining: batch.remaining,
-    cached: prior?.digest === digest && prior.model === selection.model && prior.remaining === 0,
+  const previewId = fingerprintBatch(batch.refs, [row.id], selection, [digest, append ? prior.at : ""]);
+  return { previewId, messages, digest, model: selection.model, remaining: batch.remaining + (append ? prior.remaining : 0), incremental: !!append,
+    cached: prior?.digest === digest && prior.model === selection.model && prior.provider === selection.provider,
     tokens: Math.ceil(JSON.stringify(messages).length * 0.8) + 250 };
 }
 
-export async function analyze(runtime, selection, row, batch, signal) {
+export async function analyze(runtime, selection, row, batch, signal, prior) {
   const text = await ask(runtime, selection,
     '从双方会话提取目标、问题、解决方案和变化。只给 JSON {"summary":"中文摘要","topics":["主题"],"facts":[{"kind":"问题","text":"结论","position":1}]}。主题最多5个，每个40字以内。事实最多12条，每条400字以内。position 必须是依据消息的编号。kind 只能为 ' +
     kinds.join("、") + "。只有用户明确反馈成功才可标为已验证，AI 提议仅为建议。待跟进仅表示未见完成记录。", batch.messages, signal);
@@ -77,7 +95,13 @@ export async function analyze(runtime, selection, row, batch, signal) {
     const m = batch.messages.find(msg => msg.position === f.position);
     return m && (m.role === "user" || ["建议","进展","问题"].includes(f.kind));
   });
-  return { ...result, facts, at: new Date().toISOString(), id: row.id, model: selection.model,
+  if (batch.incremental && prior) {
+    result.summary = (prior.summary + "\n续 · " + result.summary).slice(-1600);
+    result.topics = [...new Set([...result.topics, ...prior.topics])].slice(0, 5);
+    facts.unshift(...prior.facts);
+  }
+  return { ...result, facts: facts.slice(-12), at: new Date().toISOString(), id: row.id,
+    length: row.messages.length, provider: selection.provider, model: selection.model,
     digest: batch.digest, remaining: batch.remaining, seen: {} };
 }
 
@@ -100,22 +124,28 @@ function localFacts(row) {
   return facts;
 }
 
+export function summarizeRow(row, saved) {
+  const ai = saved && saved.digest === transcriptDigest(row) ? saved : null;
+  const { id, title, source, project, at } = row;
+  return { id, title, source, project, at, summary: ai?.summary, topics: ai?.topics,
+    facts: ai?.facts ?? localFacts(row) };
+}
+
 export function discover(transcripts, analyses = []) {
   const groups = new Map(), topics = new Map(), sessions = [];
   const index = new Map(analyses.map(item => [item.id, item]));
   for (const row of transcripts) {
-    const saved = index.get(row.id);
-    const ai = saved && saved.digest === transcriptDigest(row) ? saved : null;
-    const facts = ai?.facts ?? localFacts(row);
-    const { id, title, source, project, at } = row;
-    sessions.push({ id, title, source, project, at, summary: ai?.summary, facts });
-    for (const topic of new Set(ai?.topics ?? [])) topics.set(topic, (topics.get(topic) || 0) + 1);
+    const session = row.messages ? summarizeRow(row, index.get(row.id)) : row;
+    const { id, title, source, project, at, facts } = session;
+    sessions.push(session);
+    for (const topic of new Set(session.topics ?? [])) topics.set(topic, (topics.get(topic) || 0) + 1);
     for (const fact of facts) {
       const key = fact.kind + ":" + fact.text.toLowerCase().replace(/[\s\p{P}]+/gu, "");
+      if (key.endsWith(":")) continue;
       if (!groups.has(key)) groups.set(key, { kind: fact.kind, text: fact.text, refs: [] });
       const group = groups.get(key);
       if (!group.refs.some(ref => ref.sessionId === id)) group.refs.push({
-        sessionId: id, title, source, at, project, position: fact.position, ai: !!ai,
+        sessionId: id, title, source, at, project, position: fact.position, ai: !!session.summary,
       });
     }
   }

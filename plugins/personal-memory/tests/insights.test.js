@@ -36,3 +36,23 @@ test("semantic requests exclude private and unrelated records and reject fabrica
   assert.deepEqual(await semanticSearch(runtime(2), {}, preview,signal),["1"]);
   await assert.rejects(semanticSearch(runtime(3), {}, preview,signal),/无效/);
 });
+
+import { prepareAnalysis } from "../insights.js";
+test("incremental summary only sends appended content and invalidates on edits", async () => {
+  const model = {provider:"mock",model:"one"};
+  const signal = new AbortController().signal;
+  const row = { id:"dsh:sample", source:"dsh", title:"会话", at:"", messages:[{role:"user",text:"内容"}] };
+  const prior = { ...model, digest: transcriptDigest(row), length:1, at:"", remaining:0 };
+  row.messages.push({role:"assistant",text:"新增"});
+  const next = await prepareAnalysis(row,model,prior,signal);
+  assert.deepEqual(next.messages,[{position:2,role:"assistant",text:"新增"}]);
+  row.messages[0].text = "改过";
+  assert.equal((await prepareAnalysis(row,model,prior,signal)).messages.length,2);
+});
+
+test("weekly counts span seven UTC dates and preserve the busiest exact workspace", () => {
+  const rows = ["2026-12-05","2026-12-06","2026-12-12","2026-12-13",""].map((at,i) =>
+    ({at, source:i === 1 ? "dsh" : "codex", project:"/demo"}));
+  assert.deepEqual(overview(rows,{},Date.parse("2026-12-12T23:55Z")).weekly,
+    { count:2, projects:1, sources:2, top:["/demo",2] });
+});

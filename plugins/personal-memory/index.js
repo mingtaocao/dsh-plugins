@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { semanticPreview, semanticSearch, discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
+import { summarizeRow, semanticPreview, semanticSearch, discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
 import { localCatalog } from "./local.js";
 import { z } from "zod";
 import { dshContextSummaries, dshTranscript, imports, parseImport, searchSession, searchSessions, sessionOverview, summary } from "./history.js";
@@ -10,6 +10,7 @@ import { checkDuplicates, relatedCards, bundleSchema, approveRecap, collectChang
 export const inject = ["storageDomain", "connection"];
 const route = "/api/dsh-personal-memory";
 const stateSchema = z.object({
+  automatic: z.object({ sources: z.array(z.enum(["dsh", ...imports])), provider: z.string(), model: z.string() }).optional(),
   analyses: z.array(analysisSchema).max(300).optional(),
   allowRecall: z.boolean().optional(),
   includeImports: z.boolean(),
@@ -40,7 +41,7 @@ function readBackup(file) {
   const ids = new Set(data.memory?.cards.map(card => card.id));
   if (ids.size !== (data.memory?.cards.length ?? 0) || data.memory?.bundles?.some(b => b.ids.some(id => !ids.has(id))))
     throw Error("备份中的记忆组合或编号无效。");
-  return { ...data, allowRecall: false, includeImports: false };
+  return { ...data, automatic: undefined, allowRecall: false, includeImports: false };
 }
 
 export async function apply(ctx) {
@@ -78,9 +79,13 @@ export async function install(ctx, local) {
     writes = next.catch(() => {});
     return next;
   }
-  function storeAnalysis(result, prior) {
+  let autoController;
+  let autoNext = 0;
+  ctx.effect(() => () => autoController?.abort());
+  function storeAnalysis(result, prior, signal) {
     return write(async () => {
       const data = domain.global.get();
+      signal?.throwIfAborted();
       const saved = data.analyses ?? [];
       if (saved.find(item => item.id === result.id)?.at !== prior?.at) throw Error("已有更新的摘要，请刷新。");
       await domain.global.set({ ...data, analyses: [result, ...saved.filter(a => a.id !== result.id)].slice(0, 300) });
@@ -247,6 +252,43 @@ export async function install(ctx, local) {
   const memoryIds = z.array(z.string().min(1).max(4096)).min(1).max(20);
   const readTranscript = row => row.local ? local.read(row.id) : row.source === "dsh" ? readDsh(row) : row;
   const readHistory = row => row.local ? local.read(row.id) : row.source === "dsh" ? readDsh(row, true) : row;
+
+  function autoStatus() {
+    const selection = model();
+    const saved = domain.global.get().automatic;
+    return { cached: domain.global.get().analyses?.length ?? 0, sources: saved?.sources ?? [], model: selection?.model, provider: selection?.provider,
+      paused: !!saved?.sources.length && (saved.model !== selection?.model || saved.provider !== selection?.provider) };
+  }
+
+  async function autoStep(requestSignal) {
+    const status = autoStatus();
+    if (!status.sources.length || status.paused || autoController || Date.now() < autoNext) return { processed: 0 };
+    const controller = autoController = new AbortController();
+    const signal = AbortSignal.any([controller.signal, requestSignal, AbortSignal.timeout(100000)]);
+    autoNext = Date.now() + 60000;
+    try {
+      const data = domain.global.get();
+      const selection = model();
+      const native = status.sources.includes("dsh") ? await catalog(signal) : [];
+      const external = status.sources.some(s => s !== "dsh") ? await externalRows(data) : [];
+      const rows = [...native, ...external].filter(row => status.sources.includes(row.source)).sort(byDate).slice(0, 10);
+      let skipped = 0;
+      for (const row of rows) {
+        signal.throwIfAborted();
+        let transcript;
+        try { transcript = await readHistory(row); } catch { skipped++; continue; }
+        const prior = data.analyses?.find(item => item.id === row.id);
+        const batch = await prepareAnalysis(transcript, selection, prior, signal);
+        if (batch.cached || !batch.messages.length) continue;
+        signal.throwIfAborted();
+        if (autoStatus().paused) throw Error("默认模型已改变，请重新授权。");
+        const result = await analyze(ctx.get("llm"), selection, transcript, batch, signal, prior);
+        await storeAnalysis(result, prior, signal);
+        return { processed: 1, skipped };
+      }
+      return { processed: 0, skipped };
+    } finally { autoController = null; }
+  }
 
   async function listCandidates(input, data, signal) {
     const rows = [...await catalog(signal), ...await externalRows(data)].filter(row =>
@@ -446,7 +488,27 @@ export async function install(ctx, local) {
         } else input = await request.json();
         op = input.op;
         let value;
-        if (op === "semantic-preview" || op === "semantic-search") {
+        if (op === "auto-status") value = autoStatus();
+        else if (op === "clear-analyses") {
+          value = await write(async () => {
+            autoController?.abort();
+            await domain.global.set({ ...domain.global.get(), analyses: [], automatic: undefined });
+            return autoStatus();
+          });
+        }
+        else if (op === "auto-step") value = await autoStep(request.signal);
+        else if (op === "auto-settings") {
+          const sources = z.array(z.enum(["dsh", ...imports])).max(6).parse(input.sources);
+          value = await write(async () => {
+            const selection = model();
+            if (sources.length && (!selection || selection.provider !== input.provider || selection.model !== input.model))
+              throw Error("请确认默认模型并重新授权。");
+            autoController?.abort();
+            const automatic = sources.length ? { sources, model: selection.model, provider: selection.provider } : undefined;
+            await domain.global.set({ ...domain.global.get(), automatic });
+            return autoStatus();
+          });
+        } else if (op === "semantic-preview" || op === "semantic-search") {
           const selection = model();
           if (!selection) throw Error("请先在 DSH 中选择默认模型。");
           const preview = semanticPreview(domain.global.get().memory?.cards ?? [], input, selection);
@@ -466,6 +528,7 @@ export async function install(ctx, local) {
             if (op === "restore-preview") return { revision, sessions: data.sessions.length,
               memories: data.memory?.cards.length ?? 0, projects: Object.keys(data.recaps ?? {}).length };
             if (generating.size || input.revision !== revision) throw Error("数据正在变化，请重新预览。");
+            autoController?.abort();
             await domain.global.set(data);
             return true;
           });
@@ -481,10 +544,13 @@ export async function install(ctx, local) {
           let failed = 0;
           for (const candidate of candidates) {
             request.signal.throwIfAborted();
-            try { transcripts.push(await readHistory(candidate)); }
+            try {
+              const row = await readHistory(candidate);
+              transcripts.push(summarizeRow(row, data.analyses?.find(a => a.id === row.id)));
+            }
             catch { failed++; }
           }
-          value = { ...discover(transcripts, data.analyses), total: rows.length, failed };
+          value = { ...discover(transcripts), total: rows.length, failed };
         }
         else if (op === "rescan") value = (await local.list(true)).revision;
         else if (op === "list") {
@@ -533,7 +599,7 @@ export async function install(ctx, local) {
             const batch = await prepareAnalysis(row, selection, prior, signal);
             if (op === "summary-preview") return Response.json({ ok: true, value: batch });
             if (input.previewId !== batch.previewId || !batch.messages.length) throw Error("请重新预览会话。");
-            const result = batch.cached ? prior : await analyze(ctx.get("llm"), selection, row, batch, signal);
+            const result = batch.cached ? prior : await analyze(ctx.get("llm"), selection, row, batch, signal, prior);
             if (!batch.cached) await storeAnalysis(result, prior);
             return Response.json({ ok: true, value: result });
           }
