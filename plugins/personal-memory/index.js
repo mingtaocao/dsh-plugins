@@ -141,12 +141,13 @@ export async function apply(ctx) {
         if (!data.allowRecall) return { enabled: false, items: [] };
         const { query } = querySchema.parse(args);
         const terms = [...new Set(query.toLowerCase().split(/\s+/u))];
-        const cards = data.memory?.cards ?? [];
-        const items = cards.map(({ id, category, title, detail }) => ({
-          id, category, title, detail,
+        const cards = (data.memory?.cards ?? []).filter(card => card.scope &&
+          (card.scope === "*" || card.scope === session.header.cwd));
+        const items = cards.map(({ id, category, title, detail, scope }) => ({
+          id, category, title, detail, scope,
           score: terms.reduce((sum, term) => sum + (title.toLowerCase().includes(term) ? 3 :
             detail.toLowerCase().includes(term) ? 1 : 0), 0),
-        })).filter(row => row.score).sort((a, b) => b.score - a.score).slice(0, 10);
+        })).filter(row => row.score).sort((a, b) => Number(a.scope === "*") - Number(b.scope === "*") || b.score - a.score).slice(0, 10);
         return { enabled: true, items };
       },
     });

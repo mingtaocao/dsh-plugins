@@ -15,9 +15,10 @@ const textSchema = {
   title: z.string().trim().min(1).max(120),
   detail: z.string().trim().min(1).max(600),
 };
+const scope = z.string().trim().max(4096).optional(); // empty: local only, *: global, otherwise exact cwd
 const cardSchema = z.object({
   id: z.string(), category: categorySchema, ...textSchema,
-  origin: z.enum(["manual", "message"]).optional(),
+  scope, origin: z.enum(["manual", "message"]).optional(),
   evidence: z.array(evidenceSchema).max(4), at: z.string(),
 });
 const proposalSchema = cardSchema.extend({ replace: z.string().optional() });
@@ -33,7 +34,7 @@ export const recapSchema = z.object({
   }).optional(),
 });
 export const memorySchema = recapSchema.extend({ cards: z.array(cardSchema).max(600) });
-export const memoryEditSchema = z.object({ id: z.string(), category: memoryCategories, ...textSchema });
+export const memoryEditSchema = z.object({ id: z.string(), category: memoryCategories, scope, ...textSchema });
 function outputSchema(categories) {
   return z.object({
     items: z.array(z.object({
@@ -47,7 +48,7 @@ const projectOutput = outputSchema(projectCategories);
 const memoryOutput = outputSchema(memoryCategories);
 export const reviewSchema = z.object({
   id: z.string(),
-  items: z.array(z.object({ id: z.string(), ...textSchema })).max(15),
+  items: z.array(z.object({ id: z.string(), scope, ...textSchema })).max(15),
 });
 export const emptyRecap = () => ({ cards: [], seen: {} });
 
@@ -234,7 +235,7 @@ export function approveRecap(recap, review, now = new Date().toISOString(), maxC
     const edit = edits.get(proposal.id);
     if (!edit) continue;
     if (replace) replaced.add(replace);
-    accepted.push({ ...proposal, ...edit, id: replace ?? proposal.id });
+    accepted.push({ scope: recap.cards.find(card => card.id === replace)?.scope, ...proposal, ...edit, id: replace ?? proposal.id });
   }
   const cards = [...accepted, ...recap.cards.filter(card => !replaced.has(card.id))];
   if (cards.length > maxCards) throw Error("已达到 " + maxCards + " 条保存上限。请先整理旧记录。");
