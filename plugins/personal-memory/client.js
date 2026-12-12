@@ -345,21 +345,27 @@ window.__ModuleLoader__.load({
       workflow: "可能有常用流程",
     };
 
-    function Summary({ id }) {
+    function Summary({ id, cached, open }) {
       const [preview, show] = useState(false);
       const [confirmed, confirm] = useState("");
       const batch = useRequest("summary-preview", preview && { id });
       const result = useRequest("summary-generate", confirmed && { id, previewId: confirmed });
+      const analysis = result.value || cached;
+      if (analysis) return h("section", null,
+        h("small", null, "AI 摘要 · ", analysis.model, " · ", analysis.topics.join(" / "),
+          analysis.remaining > 0 && " · 未包含 " + analysis.remaining + " 条"),
+        h("blockquote", null, analysis.summary),
+        analysis.facts.map((fact, i) => h("p", { key: i },
+          h("button", { onClick: () => open(fact.position) }, fact.kind, " #", fact.position), " ", fact.text)));
       if (!preview) return h("button", { onClick: () => show(true) }, "预览 AI 摘要请求");
       return h("section", null,
         h("button", { onClick: () => { show(false); confirm(""); } }, "关闭摘要"),
         (batch.loading || result.loading) && h("p", { role: "status" }, "正在处理…"),
         (batch.error || result.error) && h("p", { role: "alert" }, batch.error || result.error),
-        result.value ? h("blockquote", null, "AI 摘要（仅本次查看）\n", result.value) :
-          batch.value && h("details", { open: true },
-            h("summary", null, "发送给 " + batch.value.model + " 的双方摘录 · 未包含 " + batch.value.remaining + " 条"),
-            batch.value.messages.map((m, i) => h("p", { key: i }, m.role, " · ", m.text)),
-            h("button", { disabled: !!confirmed, onClick: () => confirm(batch.value.previewId) }, "确认发送并生成摘要")));
+        batch.value && h("details", { open: true },
+          h("summary", null, "发送给 " + batch.value.model + " · 约 " + batch.value.tokens + " tokens · 未包含 " + batch.value.remaining + " 条"),
+          batch.value.messages.map(m => h("p", { key: m.position }, m.role, " #", m.position, " · ", m.text)),
+          h("button", { disabled: !!confirmed, onClick: () => confirm(batch.value.previewId) }, "确认发送并保存摘要")));
     }
 
     function Context({ citation, close }) {
@@ -383,7 +389,7 @@ window.__ModuleLoader__.load({
       const checkpoints = info.contextSummaries;
       return h("section", { className: "dpm-session-overview", "aria-label": "会话摘要" },
         h("h3", null, "会话摘要"),
-        id && h(Summary, { key: id, id }),
+        id && h(Summary, { key: id, id, cached: info.analysis, open }),
         info.turns?.length > 0 && h("details", null, h("summary", null, "后续提问 · 最近 " + info.turns.length + " 条"),
           info.turns.map(turn => h("div", { key: turn.position },
             h("button", { onClick: () => open(turn.position) }, "#" + turn.position + " " + turn.text)))),

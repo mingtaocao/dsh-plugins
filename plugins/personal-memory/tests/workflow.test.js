@@ -106,7 +106,9 @@ test("summary and extraction have distinct previews, validated before model call
       async *stream({ messages, tools }) {
         calls.push(JSON.parse(messages[1].content[0].text));
         const output = { items: [{ category: "rule", title: "语言", detail: "使用中文", evidence: ["m1"] }] };
-        yield { type: "text-delta", text: tools.length ? JSON.stringify(output) : "中文偏好" };
+        yield { type: "text-delta", text: tools.length ? JSON.stringify(output) : JSON.stringify({
+          summary: "中文偏好", topics: ["语言"], facts: [{kind:"偏好", text:"中文", position:1},
+            {kind:"已验证", text:"不能信任助手自述", position:2}, {kind:"问题", text:"越界", position:99}] }) };
         yield { type: "finish", reason: { kind: "stop" } };
       },
     }) },
@@ -119,7 +121,12 @@ test("summary and extraction have distinct previews, validated before model call
   const { previewId } = await call("memory-preview", { sessionIds });
   await assert.rejects(call("memory-generate", { sessionIds, previewId }), /确认/);
   assert.equal(calls.length, 0);
-  assert.equal(await call("summary-generate", { id, previewId: preview.previewId }), "中文偏好");
+  const result = await call("summary-generate", { id, previewId: preview.previewId });
+  assert.equal(result.summary, "中文偏好");
+  assert.equal(result.facts.length, 1);
+  await call("summary-generate", { id, previewId: preview.previewId });
+  assert.equal(calls.length, 1);
+  assert.deepEqual((await call("open", {id})).overview.analysis, result);
   const { draft } = await call("memory-generate", { sessionIds, previewId, includeExternal: true });
   assert.equal(draft.proposals[0].title, "语言");
   assert.deepEqual(calls[1].messages.map(m => m.role), ["user"]);
