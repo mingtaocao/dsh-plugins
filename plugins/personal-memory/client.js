@@ -482,6 +482,37 @@ window.__ModuleLoader__.load({
                 h("blockquote", null, sample.excerpt))) : h("p", null, "这个 session 暂无待处理的用户指令。")))));
     }
 
+    function Backup({ restored }) {
+      const [busy, setBusy] = useState(false);
+      const [message, report] = useState("");
+      async function run(file) {
+        setBusy(true); report("");
+        try {
+          if (!file) {
+            const data = await call("backup");
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
+            link.download = "personal-memory-" + Date.now() + ".json";
+            link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1500);
+            return;
+          }
+          const input = JSON.parse(await file.text());
+          const info = await call("restore-preview", { file: input });
+          if (!window.confirm("将覆盖当前插件全部数据，导入 " + info.memories + " 条记忆、" + info.sessions +
+            " 个导入会话和 " + info.projects + " 份项目回顾，并关闭 AI 读取授权。请确认已备份当前数据。")) return;
+          await call("restore", { file: input, revision: info.revision });
+          restored();
+        } catch (error) { report(error.message); }
+        finally { setBusy(false); }
+      }
+      return h("section", null, h("h2", null, "备份与恢复"),
+        h("p", null, "JSON 包含导入的对话、笔记、记忆、版本、草稿和项目回顾。DSH 原生会话由宿主管理。文件未加密，请妥善保管。"),
+        h("button", { disabled: busy, onClick: () => run() }, "下载完整备份"),
+        h("label", null, " 恢复备份 ", h("input", { type: "file", accept: ".json", disabled: busy,
+          onChange: e => { const file = e.target.files[0]; e.target.value = ""; if (file) run(file); } })),
+        message && h("p", { role: "alert" }, message));
+    }
+
     function Memory({ extracting, navigate, seed, clearSeed, version, counts, target, clearTarget, open, changed }) {
       const pending = useRequest("memory-get", { version });
       const [current, setCurrent] = useState(null);
@@ -569,6 +600,14 @@ window.__ModuleLoader__.load({
           onGenerate: input => act("memory-generate", input), onCancel: () => request.current?.abort() }),
         view === "review" && memory?.draft && h(Draft, { key: memory.draft.id, draft: memory.draft, cards, open,
           busy: !!running, action: act, types: memoryTypes, personal: true }),
+        view === "library" && !!memory?.history?.length && h("details", null,
+          h("summary", null, "历史版本与已删除记忆 · " + memory.history.length),
+          memory.history.map(({ card, savedAt }, i) => h("details", { key: i },
+            h("summary", null, card.title, " · ", savedAt),
+            h("p", null, scopeLabel(card.scope), " · ", card.detail),
+            h("button", { disabled: !!running || !!memory.draft, onClick: () => {
+              if (window.confirm("恢复该版本及其适用范围？")) act("memory-rollback", { id: card.id, savedAt });
+            } }, "恢复此版本")))),
         view === "library" && h("div", { className: "dpm-memory-grid" },
           h("nav", { className: "dpm-memory-types", "aria-label": "记忆分类" },
             h("button", { "aria-pressed": !category, onClick: () => { setCategory(""); setVisible(12); } }, "全部", h("small", null, cards.length)),
@@ -723,11 +762,8 @@ window.__ModuleLoader__.load({
           h("div", { className: "dpm-row" },
             h("button", { className: "dpm-icon", "aria-label": "刷新会话库", title: "刷新会话库", onClick: refresh }, "↻"),
             h("button", { onClick: () => setImportSource("chatgpt") }, "会话来源"),
-            h("details", { className: "dpm-more" }, h("summary", { "aria-label": "更多选项" }, "更多"),
-              h("div", null, h("button", { "aria-pressed": view === "recap", onClick: event => {
-                event.currentTarget.closest("details").open = false;
-                setView(view === "recap" ? "memory" : "recap");
-              } }, "项目回顾"))))),
+            h("button", { "aria-pressed": view === "backup", onClick: () => setView("backup") }, "数据管理"))),
+        view === "backup" && h(Backup, { restored: () => window.location.reload() }),
         h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },
           h("button", { "aria-pressed": view === "memory", onClick: () => setView("memory") }, "记忆库"),
           h("button", { "aria-pressed": view === "extract", onClick: () => setView("extract") }, "记忆提炼"),

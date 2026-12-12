@@ -38,7 +38,8 @@ export const bundleSchema = z.object({
   ids: z.array(z.string()).min(1).max(600),
 });
 export const memorySchema = recapSchema.extend({
-  cards: z.array(cardSchema).max(600),
+  cards: z.array(cardSchema.extend({ category: memoryCategories })).max(600),
+  history: z.array(z.object({ card: cardSchema.extend({ category: memoryCategories }), savedAt: z.string() })).max(200).optional(),
   bundles: z.array(bundleSchema).max(100).optional(),
 });
 export const memoryEditSchema = z.object({ id: z.string(), category: memoryCategories, scope, ...textSchema });

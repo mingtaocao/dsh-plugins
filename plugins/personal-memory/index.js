@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { dshContextSummaries, dshTranscript, imports, parseImport, searchSession, searchSessions, sessionOverview, summary } from "./history.js";
 import { maxUploadBytes, parseFiles } from "./imports.js";
@@ -24,6 +24,21 @@ const pageSize = 30;
 const dshLimit = 16;
 const byDate = (a, b) => b.at.localeCompare(a.at);
 const pageOffset = value => Number.isSafeInteger(value) && value > 0 ? value : 0;
+
+const checksum = data => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+const backupSchema = z.object({ format: z.literal("dsh-personal-memory/1"), checksum: z.string(), data: stateSchema });
+function readBackup(file) {
+  const parsed = backupSchema.safeParse(file);
+  if (!parsed.success || checksum(file.data) !== file.checksum || file.data.sessions.length > 3000 ||
+      file.data.sessions.some(row => !row.id.startsWith(row.source + ":")) ||
+      file.data.memory?.draft?.proposals.some(row => !["rule", "experience", "reusable"].includes(row.category)))
+    throw Error("备份格式错误或内容已损坏。");
+  const data = parsed.data.data;
+  const ids = new Set(data.memory?.cards.map(card => card.id));
+  if (ids.size !== (data.memory?.cards.length ?? 0) || data.memory?.bundles?.some(b => b.ids.some(id => !ids.has(id))))
+    throw Error("备份中的记忆组合或编号无效。");
+  return { ...data, allowRecall: false, includeImports: false };
+}
 
 export async function apply(ctx) {
   const domain = await ctx.storageDomain.open({
@@ -313,7 +328,14 @@ export async function apply(ctx) {
         return { ...recapView(current), allowRecall: input.enabled };
       }
       let next;
-      if (personal && op === "bundle") {
+      if (personal && op === "rollback") {
+        if (current.draft) throw Error("请先处理已有草稿。");
+        const entry = current.history?.find(item => item.card.id === input.id && item.savedAt === input.savedAt);
+        if (!entry) throw Error("此版本不可用，请刷新。");
+        const cards = [entry.card, ...current.cards.filter(card => card.id !== input.id)];
+        checkDuplicates(cards, new Set([input.id]));
+        next = { ...current, cards, updatedAt: new Date().toISOString() };
+      } else if (personal && op === "bundle") {
         const parsed = bundleSchema.safeParse(input.bundle);
         if (!parsed.success) throw Error("请填写组合名称并选择记忆。");
         const bundle = parsed.data;
@@ -355,6 +377,12 @@ export async function apply(ctx) {
         next = { ...current, ...(bundles && { bundles }), cards: current.cards.filter(card => card.id !== input.id),
           updatedAt: new Date().toISOString() };
       } else throw Error("未知回顾操作。");
+      if (personal) {
+        const retained = new Set(next.cards);
+        const versions = current.cards.filter(card => !retained.has(card)).map(card => ({ card, savedAt: next.updatedAt }));
+        next.history = [...versions, ...(current.history ?? [])].slice(0, 200);
+        if (!memorySchema.safeParse(next).success) throw Error("记忆超出容量或格式无效。");
+      }
       await saveRecap(latest, project, next);
       return { allowRecall: !!latest.allowRecall, ...recapView(next), model: model()?.model ?? null };
     });
@@ -378,7 +406,20 @@ export async function apply(ctx) {
         } else input = await request.json();
         op = input.op;
         let value;
-        if (typeof op === "string" && /^(?:memory|recap)-/.test(op)) value = await recapRequest(input, request.signal);
+        if (op === "backup") {
+          const data = domain.global.get();
+          value = { format: "dsh-personal-memory/1", checksum: checksum(data), data };
+        } else if (op === "restore-preview" || op === "restore") {
+          const data = readBackup(input.file);
+          value = await write(async () => {
+            const revision = checksum(domain.global.get());
+            if (op === "restore-preview") return { revision, sessions: data.sessions.length,
+              memories: data.memory?.cards.length ?? 0, projects: Object.keys(data.recaps ?? {}).length };
+            if (generating.size || input.revision !== revision) throw Error("数据正在变化，请重新预览。");
+            await domain.global.set(data);
+            return true;
+          });
+        } else if (typeof op === "string" && /^(?:memory|recap)-/.test(op)) value = await recapRequest(input, request.signal);
         else if (op === "list") {
           const data = domain.global.get();
           const rows = [...data.sessions.map(summary), ...await catalog(request.signal)].sort(byDate);
