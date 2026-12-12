@@ -304,7 +304,7 @@ window.__ModuleLoader__.load({
       const { sessions, total, failed, pending } = timeline.value;
       const agents = [...new Set(sessions.map(s => s.source))];
       const filtered = sessions.filter(s => !kind || s.source === kind);
-      const context = ["# " + projectName(project), ...cards.map(c => categories[c.category].label + " · " + c.title + " — " + c.detail),
+      const context = ["# " + projectName(project), ...cards.map(c => (c.completedAt ? "跟进已完成" : categories[c.category].label) + " · " + c.title + " — " + c.detail),
         "近期讨论（未核实）", ...filtered.slice(0, 5).map(s => day(s.at) + " · " + sources[s.source].name + " · " + (s.summary || s.title))].join("\n\n");
       return h("section", { className: "pm-block" },
         h("div", { className: "dpm-row pm-between" }, h("h3", null, "项目时间线"),
@@ -327,7 +327,80 @@ window.__ModuleLoader__.load({
           } }, "复制项目上下文"), h("small", { role: "status" }, status)));
     }
 
-    function Recap({ active, scanning, browse, version, project, projects, chooseProject, open }) {
+    function ProjectBrief({ project, timeline, recap, layers, open, create, act, running }) {
+      const [expanded, expand] = useState({});
+      const [draft, edit] = useState(null);
+      const cards = recap?.cards ?? [];
+      const { brief, items, sessions, total } = timeline.value ?? {};
+      const busy = !!running || !!recap?.draft || !recap;
+      const recorded = new Set(cards.flatMap(c => c.evidence.map(e => JSON.stringify([e.sessionId, e.position]))));
+      const done = cards.filter(c => c.category === "followup" && c.completedAt);
+      function saved(card) {
+        return h("article", { key: card.id, className: "pm-finding dpm-recap-card" },
+          h("small", null, card.completedAt ? "已完成 · " + day(card.completedAt) : "已确认 · " + day(card.at)),
+          h("p", null, h("b", null, card.title), card.title !== card.detail && "　" + card.detail),
+          h("div", { className: "dpm-row" },
+            card.category === "followup" && h("button", { disabled: busy, onClick: () =>
+              act("recap-complete", { id: card.id, done: !card.completedAt }) }, card.completedAt ? "重新打开" : "标记完成"),
+            h(Evidence, { refs: card.evidence, open }),
+            h("button", { className: "dpm-remove-card", disabled: busy, onClick: () => {
+              if (window.confirm("移除这条已保存的回顾？")) act("recap-remove", { id: card.id });
+            } }, "移除")));
+      }
+      function signal(item) {
+        const ref = item.refs[0];
+        const key = JSON.stringify([ref.sessionId, ref.position, item.kind, item.text]);
+        return h("details", { key, className: "pm-finding" },
+          h("summary", null, h("small", null, "待核实 · ", item.refs.length, " 个会话　"),
+            item.text.slice(0, 75), item.text.length > 75 && "…"),
+          item.text.length > 75 && h("p", null, item.text),
+          item.refs.map(r => h("div", { key: r.sessionId, className: "dpm-row" },
+            h(Source, { id: r.source }), h("small", null, day(r.at), r.ai ? " · AI 归纳" : " · 用户原话"),
+            h("button", { onClick: () => open(r) }, r.title.slice(0, 32), " #", r.position))),
+          h("div", { className: "dpm-row" },
+            h("button", { disabled: busy, onClick: () => edit({ key, detail: item.text }) }, "加入待跟进"),
+            h("button", { onClick: () => create({ id: "", title: item.text.slice(0, 45), detail: item.text,
+              category: item.kind === "决策" ? "rule" : "experience", scope: project === "*" ? "" : project, ref }) }, "编辑后存为记忆")),
+          draft?.key === key && h("form", { onSubmit: e => {
+            e.preventDefault();
+            act("recap-track", { ref, detail: draft.detail });
+          } },
+            h("textarea", { required: true, maxLength: 600, rows: 3, style: { width: "100%" },
+              "aria-label": "下一步行动", value: draft.detail, onChange: e => edit({ key, detail: e.target.value }) }),
+            h("small", null, "关联首条出处，确认后保存到当前项目。"),
+            h("div", { className: "dpm-row" },
+              h("button", { disabled: busy || !draft.detail.trim() }, "确认跟进"),
+              h("button", { type: "button", onClick: () => edit(null) }, "取消"))));
+      }
+      const lanes = [["followup", "下一步"], ["question", "待核实问题"], ["progress", "项目进展"], ["decision", "关键决策"]];
+      return h("section", { className: "pm-block pm-brief", "aria-label": "项目概况" },
+        h("div", { className: "dpm-row pm-between" }, h("h3", null, "项目概况"),
+          brief && h("small", null, total, " 个会话 · ", brief.days, " 个活跃日", brief.latest && " · 最近 " + day(brief.latest))),
+        brief && h("div", { className: "dpm-row" }, Object.entries(brief.sources).map(([id, count]) =>
+          h("span", { key: id }, h(Source, { id }), " ", count))),
+        h("small", null, "已确认记录来自项目回顾。", brief && "待核实线索取自最近 " + sessions.length + " 个会话，问题可能已经解决。"),
+        h("div", { className: "pm-columns" }, lanes.map(([id, label]) => {
+          const confirmed = cards.filter(c => c.category === id && !c.completedAt);
+          const signals = (brief?.groups[id] ?? []).map(i => items[i]).filter(item =>
+            !item.refs.some(r => recorded.has(JSON.stringify([r.sessionId, r.position]))));
+          const count = confirmed.length + signals.length;
+          const limit = expanded[id] ? count : 2;
+          return h("section", { key: id, className: "pm-block" },
+            h("div", { className: "dpm-row pm-between" }, h("h3", null, label), h("small", null, count)),
+            !count && h("small", null, timeline.error ? "线索读取失败" : !brief || timeline.value.scanning || timeline.value.pending ? "正在汇总…" : "暂无记录"),
+            confirmed.slice(0, limit).map(saved), signals.slice(0, Math.max(0, limit - confirmed.length)).map(signal),
+            count > 2 && h("button", { onClick: () => expand({ ...expanded, [id]: !expanded[id] }) },
+              expanded[id] ? "收起" : "查看全部 " + count + " 条"));
+        })),
+        done.length > 0 && h("details", null, h("summary", null, "已完成的跟进 · ", done.length), done.map(saved)),
+        layers && h("div", { className: "pm-columns" }, [["workspace", "项目长期记忆"], ["global", "全局长期记忆"]].map(([key, label]) =>
+          h("details", { key, className: "pm-finding" }, h("summary", null, label, " · ", layers[key].length),
+            !layers[key].length && h("small", null, "可在记忆库设置适用范围。"),
+            layers[key].map(c => h("article", { key: c.id }, h("p", null, h("b", null, c.title), "　", c.detail),
+              h(Evidence, { refs: c.evidence, open })))))));
+    }
+
+    function Recap({ active, scanning, browse, create, version, project, projects, chooseProject, open }) {
       const timeline = useDiscovery(project || null, version, active);
       const pending = useRequest("recap-get", project && { project });
       const [override, setOverride] = useState(null);
@@ -347,6 +420,7 @@ window.__ModuleLoader__.load({
           setOverride({ project, data: { model: recap.model, ...result } });
           if (result.noChanges) setFeedback({ text: result.unreadable
             ? "已读会话没有新内容，另有 " + result.unreadable + " 个会话读取失败。" : "没有新增或变更的消息。" });
+          if (op === "recap-track") setFeedback({ text: "已加入下一步。" });
           if (op === "recap-save") setFeedback({ text: "项目回顾已保存。" });
         } catch (error) {
           if (!controller.signal.aborted) setFeedback({ text: error.message, error: true });
@@ -363,11 +437,12 @@ window.__ModuleLoader__.load({
             onChange: e => { setFeedback(null); setOverride(null); setIncludeExternal(false); chooseProject(e.target.value); } },
             h("option", { value: "", disabled: true }, "选择项目"),
             projects.map(path => h("option", { key: path, value: path, title: path }, projectName(path))))),
-        active && project && h(Timeline, { key: project, project, browse, timeline, open, cards: recap?.cards ?? [] }),
-        !scanning && !projects.length && h("div", { className: "dpm-empty" }, "有项目会话后，就可以提炼回顾。导入时可填写项目标签。"),
-        pending.error && h("p", { className: "dpm-error", role: "alert" }, pending.error),
         feedback && h("p", { className: feedback.error ? "dpm-error" : "dpm-status",
           role: feedback.error ? "alert" : "status" }, feedback.text),
+        active && project && h(ProjectBrief, { key: "brief:" + project, project, timeline, recap, layers: pending.value?.layers, open, create, act, running }),
+        active && project && h(Timeline, { key: "timeline:" + project, project, browse, timeline, open, cards: recap?.cards ?? [] }),
+        !scanning && !projects.length && h("div", { className: "dpm-empty" }, "有项目会话后，就可以提炼回顾。导入时可填写项目标签。"),
+        pending.error && h("p", { className: "dpm-error", role: "alert" }, pending.error),
         recap && !recap.draft && h("div", { className: "dpm-generate dpm-row" },
           h("div", null,
             h("label", { className: "dpm-row" }, h("input", { type: "checkbox", checked: includeExternal, disabled: !!running,
@@ -378,21 +453,7 @@ window.__ModuleLoader__.load({
             onClick: () => act("recap-generate", { includeExternal }) },
             running === "recap-generate" ? "正在提炼…" : recap.updatedAt ? "提炼新增内容" : "生成回顾"),
           running === "recap-generate" && h("button", { onClick: () => request.current?.abort() }, "取消")),
-        recap?.draft && h(Draft, { key: recap.draft.id, draft: recap.draft, cards: recap.cards, open, busy: !!running, action: act }),
-        recap && h("div", { className: "dpm-recap-columns" }, Object.entries(categories).map(([id, category]) => {
-          const cards = recap.cards.filter(card => card.category === id);
-          return h("section", { className: "dpm-recap-section", "data-category": id, key: id },
-            h("header", { className: "dpm-category-head dpm-row" },
-              h("h3", null, category.label), h("small", null, cards.length)),
-            !cards.length && h("p", { className: "dpm-empty-line" }, category.empty),
-            cards.map(card => h("article", { className: "dpm-recap-card", key: card.id },
-              h("h4", null, card.title), h("p", null, card.detail),
-              card.at && h("time", { className: "dpm-card-date", dateTime: card.at }, day(card.at)),
-              h(Evidence, { refs: card.evidence, open }),
-              !recap.draft && h("button", { className: "dpm-remove-card", disabled: !!running, onClick: () => {
-                if (window.confirm("移除这条已保存的回顾？")) act("recap-remove", { id: card.id });
-              } }, "移除"))));
-        })));
+        recap?.draft && h(Draft, { key: recap.draft.id, draft: recap.draft, cards: recap.cards, open, busy: !!running, action: act }));
     }
 
     const memoryTypes = {
@@ -757,7 +818,8 @@ window.__ModuleLoader__.load({
             setStatus(result.unreadable ? "没有新消息，另有 " + result.unreadable + " 个会话读取失败。" : "所选范围没有新的消息。");
           } else if (op === "recap-save" || op === "recap-discard") {
             setMode("library"); clearTarget();
-            if (op === "recap-save") setStatus(result.draft ? "还有 " + result.draft.proposals.length + " 条草稿待审核。" : "这批整理已完成。");
+            if (op === "recap-track") setFeedback({ text: "已加入下一步。" });
+          if (op === "recap-save") setStatus(result.draft ? "还有 " + result.draft.proposals.length + " 条草稿待审核。" : "这批整理已完成。");
           }
           if (op === "memory-bundle") setStatus(input.remove ? "组合已删除。" : "组合已保存。");
           if (op === "memory-create") { setCategory(""); setQuery(""); setStatus("记忆已保存。"); }
@@ -1171,7 +1233,7 @@ window.__ModuleLoader__.load({
           h(Memory, { extracting: view === "extract", navigate: setView, seed, clearSeed: () => setSeed(null), version, counts: overview?.counts ?? {}, target: memoryTarget,
             clearTarget: () => setMemoryTarget(null), open: openEvidence, changed: refresh })),
         h("div", { className: "dpm-recap-view", hidden: view !== "recap" },
-          overview && h(Recap, { active: view === "recap", scanning: overview.scan?.active, browse, version, project: recapProject || overview.defaultProject || "",
+          overview && h(Recap, { active: view === "recap", create: insights.create, scanning: overview.scan?.active, browse, version, project: recapProject || overview.defaultProject || "",
             projects: overview.recapProjects ?? [], chooseProject: setRecapProject, open: openEvidence }),
           !overview && h("p", { className: "dpm-empty-line", role: library.error ? "alert" : "status" }, library.error || "正在读取项目…")),
         view === "library" && h(React.Fragment, null,
@@ -1340,19 +1402,6 @@ window.__ModuleLoader__.load({
       .dpm-draft-check {color:var(--pm-muted);font-size:12px}
       .dpm-previous {padding:8px 10px;background:var(--pm-wash);border-radius:7px}
       .dpm-previous p {margin:4px 0;white-space:pre-wrap;overflow-wrap:anywhere}
-      .dpm-recap-columns {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-      .dpm-recap-section {--pm-category:#5379d9;min-width:0;min-height:115px;overflow:hidden;
-        border:1px solid var(--pm-line);background:var(--pm-paper);border-radius:10px}
-      .dpm-recap-section[data-category=progress] {--pm-category:#2b8a69}
-      .dpm-recap-section[data-category=followup] {--pm-category:#b2772b}
-      .dpm-category-head {gap:7px;padding:9px 12px;border-bottom:1px solid var(--pm-line);
-        background:color-mix(in srgb,var(--pm-category) 6%,var(--pm-paper))}
-      .dpm-category-head::before {content:"";width:7px;height:7px;border-radius:50%;background:var(--pm-category)}
-      .dpm-category-head small {margin-inline-start:auto;font-variant-numeric:tabular-nums}
-      .dpm-recap-section h3,.dpm-recap-card h4 {margin:0;font-size:13px;font-weight:650}
-      .dpm-recap-section > .dpm-empty-line {padding:0 12px}
-      .dpm-recap-card {padding:12px;overflow-wrap:anywhere}
-      .dpm-recap-card + .dpm-recap-card {border-top:1px solid var(--pm-line)}
       .dpm-recap-card p {margin:4px 0 6px;white-space:pre-wrap}
       .dpm-card-date {color:var(--pm-muted);font-size:11px}
       .dpm-empty-line {color:var(--pm-muted);margin:8px 0}
@@ -1456,6 +1505,10 @@ window.__ModuleLoader__.load({
       .pm-home,.pm-block {display:grid;gap:12px;min-width:0;align-content:start}
       .pm-columns {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:14px}
       .pm-block {border:1px solid var(--pm-line);border-radius:12px;padding:14px}
+      .pm-brief {overflow-wrap:anywhere}
+      .pm-brief .pm-block {background:var(--pm-wash);gap:8px}
+      .pm-brief p {margin:5px 0}
+      .pm-brief summary {cursor:pointer}
       .pm-block h3 {margin:0;font-size:15px}
       .pm-between {justify-content:space-between}
       .dpm .pm-line {display:flex;justify-content:space-between;align-items:center;gap:10px;text-align:left;border:none;min-width:0}
@@ -1532,8 +1585,6 @@ window.__ModuleLoader__.load({
         .dpm-memory-grid {grid-template-columns:1fr}
         .dpm-memory-types {display:flex;flex-wrap:wrap}
         .dpm-memory-types button {gap:6px}
-        .dpm-recap-columns {grid-template-columns:1fr}
-        .dpm-recap-section {min-height:auto}
         .dpm-grid {grid-template-columns:1fr;flex:none;min-height:0}
         .dpm-list,.dpm-transcript {max-height:60vh}
         .dpm-column {min-height:160px}

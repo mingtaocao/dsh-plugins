@@ -23,7 +23,7 @@ const cardSchema = z.object({
 });
 const proposalSchema = cardSchema.extend({ replace: z.string().optional() });
 export const recapSchema = z.object({
-  cards: z.array(cardSchema).max(120),
+  cards: z.array(cardSchema.extend({ completedAt: z.string().optional() })).max(120),
   seen: z.record(z.string(), z.string()),
   updatedAt: z.string().optional(),
   draft: z.object({

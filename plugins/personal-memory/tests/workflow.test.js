@@ -304,10 +304,12 @@ test("40 sessions: first paint precedes reads, duplicate requests share 30 jobs,
   assert.equal(first.sessions[0].title, "记录0");
   assert.equal(reads, 0);
   const [a,b] = await Promise.all([call("discover"), call("discover", { project: "/demo" })]);
-  assert.deepEqual(a, b);
+  const { brief, ...shared } = b;
+  assert.deepEqual(a, shared);
+  assert.equal(brief.sources.codex, 40);
   assert.equal(a.sessions[0].summary, "先发布");
   assert.equal(reads, 30);
-  assert.deepEqual(await call("discover", { project: "/demo", fast: true }), a);
+  assert.deepEqual(await call("discover", { project: "/demo", fast: true }), b);
   assert.equal(reads, 30);
   version++;
   const changed = await call("discover");
@@ -484,4 +486,73 @@ test("interrupted scan resumes from committed SQLite files, without pruning unse
   assert.equal(updated.rows.find(r => r.id === "claude-code:0").messages, 2);
   assert.ok(updated.revision > preview.revision);
   await restarted.close();
+});
+
+test("project overview indexes all dates, keeps AI text out of aggregate, refreshes changed signals", async () => {
+  const store = await openIndex("");
+  const project = "/a/demo";
+  const sessions = ["决定采用蓝色", "测试通过", "如何处理冲突？", "下一步发布", "怎么调试？"].map((text, i) => ({
+    id: "chatgpt:" + i, source: "chatgpt", project: i === 4 ? "/b/demo" : project,
+    at: "2026-01-0" + (i + 1), title: text, messages: [{ role: "user", text, at: "" }],
+  }));
+  const analyses = [{ id: sessions[0].id, digest: transcriptDigest(sessions[0]), summary: "模型摘要",
+    facts: [{ kind: "进展", text: "私有分析", position: 1 }], topics: [], seen: {}, remaining: 0, at: "", model: "test" }];
+  const { call } = await fixture({ sessions, analyses }, undefined, localCatalog([]), store);
+  const first = await call("discover", { project });
+  assert.equal(first.brief.days, 4);
+  assert.deepEqual(first.brief.sources, { chatgpt: 4 });
+  assert.equal(first.brief.groups.progress.length, 2);
+  assert.equal(first.brief.groups.decision.length, 0);
+  const keys = store.keys().filter(k => k.startsWith("project:"));
+  assert.equal(keys.length, 1);
+  const cache = store.get(keys[0]);
+  assert.ok(!JSON.stringify(cache).includes("私有分析"));
+  assert.deepEqual(await call("discover", { project }), first);
+  assert.equal(store.get(keys[0]), cache);
+  await call("clear-analyses");
+  const updated = await call("discover", { project });
+  assert.notEqual(store.get(keys[0]).version, cache.version);
+  assert.equal(updated.brief.groups.decision.length, 1);
+  assert.equal(updated.brief.groups.progress.length, 1);
+  assert.equal(updated.brief.groups.question.length, 1);
+  assert.equal(updated.brief.groups.followup.length, 1);
+  await call("remove", { id: "chatgpt:3" });
+  const last = await call("discover", { project });
+  assert.equal(last.brief.days, 3);
+  assert.equal(last.brief.groups.followup.length, 0);
+});
+
+test("project memory layers exclude private, same leaf and other workspaces", async () => {
+  const cards = ["/a/demo", "/b/demo", "demo", "*", ""].map(scope => ({ ...card(scope || "私有"), scope }));
+  const { call } = await fixture({ memory: { cards, seen: {} } });
+  const { layers } = await call("recap-get", { project: "/a/demo" });
+  assert.deepEqual(layers.workspace.map(c => c.scope), ["/a/demo"]);
+  assert.deepEqual(layers.global.map(c => c.scope), ["*"]);
+  assert.deepEqual((await call("recap-get", { project: "*" })).layers.workspace, []);
+});
+
+test("track a verified message, prevent duplicates, complete, restore and reopen", async () => {
+  const project = "/one";
+  const sessions = [{ id: "codex:task", source: "codex", title: "测试", project, at: "",
+    messages: [{ role: "user", text: "如何部署？", position: 9, at: "" }] }];
+  const { call } = await fixture({ sessions });
+  const ref = { sessionId: sessions[0].id, position: 9, excerpt: "伪造" };
+  const input = { project, ref, detail: "验证部署" };
+  await assert.rejects(call("recap-track", { ...input, project: "/two" }), /不属于/);
+  await assert.rejects(call("recap-track", { ...input, ref: { ...ref, position: 1 } }), /不可用/);
+  const { cards: [task] } = await call("recap-track", input);
+  assert.equal(task.evidence[0].excerpt, "如何部署？");
+  assert.equal(task.category, "followup");
+  await assert.rejects(call("recap-track", input), /已记录/);
+  const complete = { project, id: task.id, done: true };
+  const done = await call("recap-complete", complete);
+  assert.ok(done.cards[0].completedAt);
+  await assert.rejects(call("recap-complete", complete), /已变化/);
+  const file = await call("backup", { knowledge: true });
+  await call("recap-remove", { project, id: task.id });
+  const { revision } = await call("restore-preview", { file });
+  await call("restore", { file, revision });
+  assert.deepEqual((await call("recap-get", { project })).cards, done.cards);
+  const reopened = await call("recap-complete", { ...complete, done: false });
+  assert.deepEqual(reopened.cards, [task]);
 });

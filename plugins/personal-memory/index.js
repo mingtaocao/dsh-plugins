@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { projectIndex, projectKey, memoryLayers } from "./project.js";
 import { openIndex, possibleHit, storageRoot, timelineIndex } from "./read-index.js";
 import { semanticPreview, semanticSearch, discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
 import { localCatalog } from "./local.js";
@@ -367,7 +368,7 @@ export async function install(ctx, local, store) {
       }
       const { refs, remaining, unreadable } = batch;
       if (!refs.size) return { ...recapView(recap), noChanges: true, unreadable };
-      const proposals = await generateProposals(ctx.get("llm"), selection, batch.related ?? recap.cards, refs, signal, project === null ? "memory" : "project");
+      const proposals = await generateProposals(ctx.get("llm"), selection, batch.related ?? recap.cards.filter(c => !c.completedAt), refs, signal, project === null ? "memory" : "project");
       signal.throwIfAborted();
       return await write(async () => {
         const latest = domain.global.get();
@@ -394,7 +395,7 @@ export async function install(ctx, local, store) {
     const op = input.op.slice(input.op.indexOf("-") + 1);
     if (!personal && (!project || project.length > 4096)) throw Error("请选择项目。");
     const data = domain.global.get();
-    if (op === "get") return { allowRecall: !!data.allowRecall, ...recapView(readRecap(data, project)), model: model()?.model ?? null };
+    if (op === "get") return { ...(!personal && { layers: memoryLayers(data.memory?.cards ?? [], project) }), allowRecall: !!data.allowRecall, ...recapView(readRecap(data, project)), model: model()?.model ?? null };
     if (personal && op === "candidates") return listCandidates(input, data, signal);
     if (personal && op === "preview") {
       const selection = model();
@@ -403,10 +404,14 @@ export async function install(ctx, local, store) {
     }
     if (op === "generate") return generate(project, input, signal);
     let citation;
-    if (personal && op === "create" && input.ref) {
+    if ((personal && op === "create" || !personal && op === "track") && input.ref) {
       const { sessionId, position } = input.ref;
       const source = await externalById(data, sessionId) ??
         (await titles((await catalog(signal)).filter(row => row.id === sessionId), signal))[0];
+      if (!personal) {
+        const paths = [...new Set((await catalog(signal)).map(row => row.project).filter(Boolean))];
+        if (!source || !projectMatches(project, paths, source)) throw Error("会话不属于此项目。");
+      }
       const transcript = source && await readHistory(source);
       const message = transcript?.messages.find((m, i) => (m.position ?? i + 1) === position);
       if (!message) throw Error("原消息不可用，请刷新。");
@@ -420,7 +425,24 @@ export async function install(ctx, local, store) {
         return { ...recapView(current), allowRecall: input.enabled };
       }
       let next;
-      if (personal && op === "rollback") {
+      if (!personal && op === "track" && citation) {
+        if (current.draft) throw Error("请先处理项目草稿。");
+        const detail = z.string().trim().min(1).max(600).parse(input.detail);
+        if (current.cards.length >= 120) throw Error("项目回顾已满，请先整理。");
+        if (current.cards.some(c => c.category === "followup" && c.evidence.some(e =>
+          e.sessionId === citation.sessionId && e.position === citation.position))) throw Error("这条消息已记录。");
+        const at = new Date().toISOString();
+        const card = { id: randomUUID(), category: "followup", title: detail.slice(0, 45),
+          detail, at, evidence: [citation] };
+        next = { ...current, cards: [card, ...current.cards], updatedAt: at };
+      } else if (!personal && op === "complete" && typeof input.done === "boolean") {
+        if (current.draft) throw Error("请先处理项目草稿。");
+        const target = current.cards.find(c => c.id === input.id && c.category === "followup");
+        if (!target || !!target.completedAt === input.done) throw Error("跟进状态已变化，请刷新。");
+        const at = new Date().toISOString();
+        next = { ...current, updatedAt: at, cards: current.cards.map(c => c === target ?
+          { ...c, completedAt: input.done ? at : undefined } : c) };
+      } else if (personal && op === "rollback") {
         if (current.draft) throw Error("请先处理已有草稿。");
         const entry = current.history?.find(item => item.card.id === input.id && item.savedAt === input.savedAt);
         if (!entry) throw Error("此版本不可用，请刷新。");
@@ -591,7 +613,10 @@ export async function install(ctx, local, store) {
             request.signal.throwIfAborted();
             results = collect();
           }
-          value = { ...discover(results.map(r => r.session)), scanning: !!snapshot.scan?.active, total: rows.length,
+          const discovery = discover(results.map(r => r.session));
+          const brief = input.project ? projectIndex(store, input.project, rows, discovery,
+            rows.length > 0 && !snapshot.scan?.active && !results.some(r => r.pending || r.failed)) : undefined;
+          value = { ...discovery, brief, scanning: !!snapshot.scan?.active, total: rows.length,
             pending: results.filter(r => r.pending).length, failed: results.filter(r => r.failed).length };
         }
         else if (op === "rescan") {
@@ -609,6 +634,10 @@ export async function install(ctx, local, store) {
           const recapProjects = projects.filter(project => dshProjects.includes(project) || !dshProjects.some(path =>
             projectMatches(path, dshProjects, { project, source: "chatgpt" })));
           for (const project of Object.keys(data.recaps ?? {})) if (!recapProjects.includes(project)) recapProjects.push(project);
+          if (input.dashboard && !snapshot.scan?.active && sessionQuery) {
+            const valid = new Set(recapProjects.map(projectKey));
+            for (const key of store.keys()) if (key.startsWith("project:") && !valid.has(key)) store.delete(key);
+          }
           const processed = new Map();
           for (const key of Object.keys(data.memory?.seen ?? {})) {
             const id = key.slice(0, key.lastIndexOf(":"));
