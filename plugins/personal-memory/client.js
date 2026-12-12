@@ -256,7 +256,39 @@ window.__ModuleLoader__.load({
             chosen.length ? "保存 " + chosen.length + (personal ? " 条记忆" : " 条回顾") : later.length ? "保存待审草稿" : "标记这批已处理")));
     }
 
-    function Recap({ project, projects, chooseProject, open }) {
+    function Timeline({ project, browse, cards, open, version }) {
+      const timeline = useRequest("discover", { project, version });
+      const [kind, pick] = useState("");
+      const [limit, more] = useState(5);
+      const [status, report] = useState("");
+      if (!timeline.value) return h("p", null, timeline.error || "正在关联项目会话…");
+      const { sessions, total, failed } = timeline.value;
+      const agents = [...new Set(sessions.map(s => s.source))];
+      const filtered = sessions.filter(s => !kind || s.source === kind);
+      const context = ["# " + projectName(project), ...cards.map(c => categories[c.category].label + " · " + c.title + " — " + c.detail),
+        "近期讨论（未核实）", ...filtered.slice(0, 5).map(s => day(s.at) + " · " + sources[s.source].name + " · " + (s.summary || s.title))].join("\n\n");
+      return h("section", { className: "pm-block" },
+        h("div", { className: "dpm-row pm-between" }, h("h3", null, "项目时间线"),
+          h("small", null, "最近 ", sessions.length, " / ", total, " 个会话", failed ? " · 读取失败 " + failed : "")),
+        h("small", { style: { overflowWrap: "anywhere" } }, project),
+        h("div", { className: "dpm-row" }, ["", ...agents].map(id => h("button", { key: id, "aria-pressed": id === kind,
+          onClick: () => { pick(id); more(5); } }, id ? h(Source, { id }) : "全部来源"))),
+        filtered.slice(0, limit).map(s => h("article", { className: "pm-finding", key: s.id },
+          h("div", { className: "dpm-row" }, h("small", null, day(s.at)), h(Source, { id: s.source }),
+            h("button", { onClick: () => browse({ id: s.id, project: s.project }) }, s.title.slice(0, 60))),
+          s.summary && h("p", null, s.summary),
+          s.facts.filter(f => ["决策","进展","待跟进","已验证"].includes(f.kind)).map((f,i) =>
+            h("p", { key: i }, h("button", { onClick: () => open({ sessionId: s.id, position: f.position }) }, f.kind, " #", f.position), " ", f.text)))),
+        filtered.length > limit && h("button", { onClick: () => more(limit + 5) }, "更早的讨论"),
+        h("details", null, h("summary", null, "接续工作 · 预览项目上下文"),
+          h("p", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere" } }, context),
+          h("button", { onClick: async () => {
+            try { await navigator.clipboard.writeText(context); report("已复制"); }
+            catch { report("请选中上文手动复制"); }
+          } }, "复制项目上下文"), h("small", { role: "status" }, status)));
+    }
+
+    function Recap({ active, browse, version, project, projects, chooseProject, open }) {
       const pending = useRequest("recap-get", project && { project });
       const [override, setOverride] = useState(null);
       const [includeExternal, setIncludeExternal] = useState(false);
@@ -291,6 +323,7 @@ window.__ModuleLoader__.load({
             onChange: e => { setFeedback(null); setOverride(null); setIncludeExternal(false); chooseProject(e.target.value); } },
             h("option", { value: "", disabled: true }, "选择项目"),
             projects.map(path => h("option", { key: path, value: path, title: path }, projectName(path))))),
+        active && project && h(Timeline, { key: project, project, browse, version, open, cards: recap?.cards ?? [] }),
         !projects.length && h("div", { className: "dpm-empty" }, "有项目会话后，就可以提炼回顾。导入时可填写项目标签。"),
         pending.error && h("p", { className: "dpm-error", role: "alert" }, pending.error),
         feedback && h("p", { className: feedback.error ? "dpm-error" : "dpm-status",
@@ -927,7 +960,7 @@ window.__ModuleLoader__.load({
           h("button", { "aria-pressed": view === "discover", onClick: () => setView("discover") }, "智能发现"),
           h("button", { "aria-pressed": view === "memory", onClick: () => setView("memory") }, "记忆库"),
           h("button", { "aria-pressed": view === "extract", onClick: () => setView("extract") }, "记忆提炼"),
-          h("button", { "aria-pressed": view === "recap", onClick: () => setView("recap") }, "项目回顾"),
+          h("button", { "aria-pressed": view === "recap", onClick: () => setView("recap") }, "项目空间"),
           h("button", { "aria-pressed": view === "library", onClick: () => setView("library") }, "会话收件箱",
             overview && h("small", null, overview.overall))),
         view === "discover" && h(Discoveries, insights),
@@ -937,7 +970,7 @@ window.__ModuleLoader__.load({
           h(Memory, { extracting: view === "extract", navigate: setView, seed, clearSeed: () => setSeed(null), version, counts: overview?.counts ?? {}, target: memoryTarget,
             clearTarget: () => setMemoryTarget(null), open: openEvidence, changed: refresh })),
         h("div", { className: "dpm-recap-view", hidden: view !== "recap" },
-          overview && h(Recap, { project: recapProject || overview.defaultProject || "",
+          overview && h(Recap, { active: view === "recap", browse, version, project: recapProject || overview.defaultProject || "",
             projects: overview.recapProjects ?? [], chooseProject: setRecapProject, open: openEvidence }),
           !overview && h("p", { className: "dpm-empty-line", role: library.error ? "alert" : "status" }, library.error || "正在读取项目…")),
         view === "library" && h(React.Fragment, null,

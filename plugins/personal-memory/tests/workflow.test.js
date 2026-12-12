@@ -234,3 +234,14 @@ test("symlinks inside a log tree do not expand the scanned roots", { skip: proce
   await symlink(outside, path.join(dir, "link.jsonl"));
   assert.equal((await localCatalog(roots).list()).rows.length, 0);
 });
+
+test("project timeline joins agents only for the selected path", async () => {
+  const sessions = ["codex", "claude-code", "chatgpt"].map((source, i) => ({
+    id: source + ":example", source, title: "测试", at: "2026-12-0" + (i + 1),
+    project: i === 2 ? "/b/demo" : "/a/demo", messages: [{role:"user",text:"下一步做什么",at:""}],
+  }));
+  const { call } = await fixture({ sessions });
+  const value = await call("discover", { project: "/a/demo" });
+  assert.deepEqual(value.sessions.map(row => row.source), ["claude-code","codex"]);
+  assert.equal(value.items[0].refs.length,2);
+});

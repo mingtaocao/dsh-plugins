@@ -462,8 +462,10 @@ export async function install(ctx, local) {
         } else if (typeof op === "string" && /^(?:memory|recap)-/.test(op)) value = await recapRequest(input, request.signal);
         else if (op === "discover") {
           const data = domain.global.get();
-          const rows = [...await catalog(request.signal), ...await externalRows(data)]
-            .filter(row => !input.project || row.project === input.project).sort(byDate);
+          const native = await catalog(request.signal);
+          const paths = [...new Set(native.map(row => row.project).filter(Boolean))];
+          const rows = [...native, ...await externalRows(data)]
+            .filter(row => !input.project || projectMatches(input.project, paths, row)).sort(byDate);
           const candidates = await titles(rows.slice(0, 30), request.signal);
           const transcripts = [];
           let failed = 0;
