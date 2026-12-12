@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { summarizeRow, semanticPreview, semanticSearch, discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
+import { openIndex, possibleHit, storageRoot, timelineIndex } from "./read-index.js";
+import { semanticPreview, semanticSearch, discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
 import { localCatalog } from "./local.js";
 import { z } from "zod";
 import { dshContextSummaries, dshTranscript, imports, parseImport, searchSession, searchSessions, sessionOverview, summary } from "./history.js";
@@ -30,6 +31,7 @@ const byDate = (a, b) => b.at.localeCompare(a.at);
 const pageOffset = value => Number.isSafeInteger(value) && value > 0 ? value : 0;
 
 const checksum = data => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+const knowledge = ({ memory, recaps, saved }) => ({ memory, recaps, saved });
 const backupSchema = z.object({ format: z.literal("dsh-personal-memory/1"), checksum: z.string(), data: stateSchema });
 function readBackup(file) {
   const parsed = backupSchema.safeParse(file);
@@ -45,10 +47,12 @@ function readBackup(file) {
 }
 
 export async function apply(ctx) {
-  return install(ctx, localCatalog());
+  const store = await openIndex();
+  return install(ctx, localCatalog(undefined, store), store);
 }
 
-export async function install(ctx, local) {
+export async function install(ctx, local, store) {
+  store ??= await openIndex("");
   async function externalRows(data, snapshot) {
     const { rows } = snapshot ?? await local.list();
     const ids = new Set(rows.map(row => row.id));
@@ -144,6 +148,10 @@ export async function install(ctx, local) {
       for (const row of imported) {
         signal?.throwIfAborted();
         try {
+          if (row.local) {
+            const entry = store.get("local:" + row.id);
+            if (entry && entry.version === local.stamp?.(row.id) && !possibleHit(row, entry, query)) continue;
+          }
           const group = searchSession(row.local ? await local.read(row.id, signal) : row, query);
           if (group) groups.push(group);
         } catch { signal?.throwIfAborted(); externalSkipped++; }
@@ -252,6 +260,9 @@ export async function install(ctx, local) {
   const memoryIds = z.array(z.string().min(1).max(4096)).min(1).max(20);
   const readTranscript = row => row.local ? local.read(row.id) : row.source === "dsh" ? readDsh(row) : row;
   const readHistory = row => row.local ? local.read(row.id) : row.source === "dsh" ? readDsh(row, true) : row;
+  const timeline = timelineIndex(store, local, readHistory);
+  ctx.effect(() => () => timeline.close());
+
 
   function autoStatus() {
     const selection = model();
@@ -520,18 +531,47 @@ export async function install(ctx, local) {
           }
         } else if (op === "backup") {
           const data = domain.global.get();
-          value = { format: "dsh-personal-memory/1", checksum: checksum(data), data };
+          const payload = input.knowledge ? knowledge(data) : data;
+          value = { format: input.knowledge ? "dsh-personal-knowledge/1" : "dsh-personal-memory/1",
+            checksum: checksum(payload), data: payload };
         } else if (op === "restore-preview" || op === "restore") {
-          const data = readBackup(input.file);
+          const partial = input.file?.format === "dsh-personal-knowledge/1";
+          let file = input.file;
+          if (partial) {
+            if (!file.data || checksum(file.data) !== file.checksum ||
+              Object.keys(file.data).some(k => !["memory", "recaps", "saved"].includes(k)))
+              throw Error("记忆备份已损坏。");
+            const payload = { ...file.data, sessions: [], includeImports: false };
+            file = { format: "dsh-personal-memory/1", data: payload, checksum: checksum(payload) };
+          }
+          const data = readBackup(file);
           value = await write(async () => {
-            const revision = checksum(domain.global.get());
-            if (op === "restore-preview") return { revision, sessions: data.sessions.length,
-              memories: data.memory?.cards.length ?? 0, projects: Object.keys(data.recaps ?? {}).length };
+            const current = domain.global.get();
+            const revision = checksum(current);
+            if (op === "restore-preview") return { revision, partial, sessions: data.sessions.length,
+              notes: Object.keys(data.saved ?? {}).length, memories: data.memory?.cards.length ?? 0,
+              projects: Object.keys(data.recaps ?? {}).length };
             if (generating.size || input.revision !== revision) throw Error("数据正在变化，请重新预览。");
             autoController?.abort();
-            await domain.global.set(data);
+            await domain.global.set(partial ? { ...current, ...knowledge(data), allowRecall: false } : data);
+            if (!partial) {
+              await local.reset?.();
+              timeline.clear();
+            }
             return true;
           });
+        } else if (op === "index-status" || op === "index-rebuild") {
+          if (op === "index-rebuild") {
+            await local.reset?.();
+            timeline.clear();
+            const data = domain.global.get();
+            const rows = [...await catalog(request.signal), ...await externalRows(data)].sort(byDate);
+            for (const row of rows) timeline.lookup(row);
+          }
+          const data = domain.global.get();
+          value = { ...timeline.status(), root: storageRoot(), imported: data.sessions.length,
+            analyses: data.analyses?.length ?? 0, memories: data.memory?.cards.length ?? 0,
+            projects: Object.keys(data.recaps ?? {}).length };
         } else if (typeof op === "string" && /^(?:memory|recap)-/.test(op)) value = await recapRequest(input, request.signal);
         else if (op === "discover") {
           const data = domain.global.get();
@@ -540,24 +580,27 @@ export async function install(ctx, local) {
           const rows = [...native, ...await externalRows(data)]
             .filter(row => !input.project || projectMatches(input.project, paths, row)).sort(byDate);
           const candidates = await titles(rows.slice(0, 30), request.signal);
-          const transcripts = [];
-          let failed = 0;
-          for (const candidate of candidates) {
+          const analyses = new Map(data.analyses?.map(a => [a.id, a]));
+          const collect = () => candidates.map(row => timeline.lookup(row, analyses.get(row.id)));
+          let results = collect();
+          if (!input.fast && results.some(r => r.pending)) {
+            await Promise.all(results.map(r => r.pending));
             request.signal.throwIfAborted();
-            try {
-              const row = await readHistory(candidate);
-              transcripts.push(summarizeRow(row, data.analyses?.find(a => a.id === row.id)));
-            }
-            catch { failed++; }
+            results = collect();
           }
-          value = { ...discover(transcripts), total: rows.length, failed };
+          value = { ...discover(results.map(r => r.session)), total: rows.length,
+            pending: results.filter(r => r.pending).length, failed: results.filter(r => r.failed).length };
         }
-        else if (op === "rescan") value = (await local.list(true)).revision;
+        else if (op === "rescan") {
+          if (input.refresh) timeline.retry();
+          value = (await local.list(true)).revision;
+        }
         else if (op === "list") {
           const data = domain.global.get();
           const snapshot = await local.list();
           const external = await externalRows(data, snapshot);
           const rows = [...external.map(row => row.local ? row : summary(row)), ...await catalog(request.signal)].sort(byDate);
+          if (input.dashboard) timeline.prune(rows, !!sessionQuery);
           const projects = [...new Set(rows.map(row => row.project).filter(Boolean))].sort();
           const dshProjects = [...new Set(rows.filter(row => row.source === "dsh").map(row => row.project).filter(Boolean))];
           const recapProjects = projects.filter(project => dshProjects.includes(project) || !dshProjects.some(path =>
@@ -656,6 +699,7 @@ export async function install(ctx, local) {
             const saved = { ...data.saved };
             if (!data.sessions.some(row => row.id === input.id)) return;
             delete saved[input.id];
+            timeline.remove(input.id);
             return domain.global.set({ ...data, saved, analyses: data.analyses?.filter(a => a.id !== input.id), sessions: data.sessions.filter(row => row.id !== input.id) });
           });
           value = true;

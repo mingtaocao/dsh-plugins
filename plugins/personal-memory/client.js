@@ -256,20 +256,46 @@ window.__ModuleLoader__.load({
             chosen.length ? "保存 " + chosen.length + (personal ? " 条记忆" : " 条回顾") : later.length ? "保存待审草稿" : "标记这批已处理")));
     }
 
-    function Timeline({ project, browse, cards, open, version }) {
-      const timeline = useRequest("discover", { project, version });
+    // Keep a small workspace-local cache. Restoring a backup remounts Workspace.
+    function useDiscovery(project, version, active) {
+      const cache = useRef(new Map());
+      const [, redraw] = useState(0);
+      const key = JSON.stringify([version, project]);
+      useEffect(() => {
+        if (project == null) return;
+        const controller = new AbortController();
+        let timer;
+        async function update() {
+          let result;
+          try {
+            const value = await call("discover", { project, fast: true }, controller.signal);
+            result = { value };
+          } catch (error) { result = { value: cache.current.get(key)?.value, error: error.message }; }
+          if (controller.signal.aborted) return;
+          cache.current.set(key, result);
+          if (cache.current.size > 10) cache.current.delete(cache.current.keys().next().value);
+          redraw(n => n + 1);
+          if (active && !result.error && result.value.pending) timer = setTimeout(update, 600);
+        }
+        if (active || !cache.current.has(key)) update();
+        return () => { controller.abort(); clearTimeout(timer); };
+      }, [key, active]);
+      return cache.current.get(key) ?? {};
+    }
+
+    function Timeline({ project, browse, cards, open, timeline }) {
       const [kind, pick] = useState("");
       const [limit, more] = useState(5);
       const [status, report] = useState("");
       if (!timeline.value) return h("p", null, timeline.error || "正在关联项目会话…");
-      const { sessions, total, failed } = timeline.value;
+      const { sessions, total, failed, pending } = timeline.value;
       const agents = [...new Set(sessions.map(s => s.source))];
       const filtered = sessions.filter(s => !kind || s.source === kind);
       const context = ["# " + projectName(project), ...cards.map(c => categories[c.category].label + " · " + c.title + " — " + c.detail),
         "近期讨论（未核实）", ...filtered.slice(0, 5).map(s => day(s.at) + " · " + sources[s.source].name + " · " + (s.summary || s.title))].join("\n\n");
       return h("section", { className: "pm-block" },
         h("div", { className: "dpm-row pm-between" }, h("h3", null, "项目时间线"),
-          h("small", null, "最近 ", sessions.length, " / ", total, " 个会话", failed ? " · 读取失败 " + failed : "")),
+          h("small", null, "最近 ", sessions.length, " / ", total, " 个会话", pending ? " · 后台更新 " + pending : "", timeline.error, failed ? " · 读取失败 " + failed : "")),
         h("small", { style: { overflowWrap: "anywhere" } }, project),
         h("div", { className: "dpm-row" }, ["", ...agents].map(id => h("button", { key: id, "aria-pressed": id === kind,
           onClick: () => { pick(id); more(5); } }, id ? h(Source, { id }) : "全部来源"))),
@@ -289,6 +315,7 @@ window.__ModuleLoader__.load({
     }
 
     function Recap({ active, browse, version, project, projects, chooseProject, open }) {
+      const timeline = useDiscovery(project || null, version, active);
       const pending = useRequest("recap-get", project && { project });
       const [override, setOverride] = useState(null);
       const [includeExternal, setIncludeExternal] = useState(false);
@@ -323,7 +350,7 @@ window.__ModuleLoader__.load({
             onChange: e => { setFeedback(null); setOverride(null); setIncludeExternal(false); chooseProject(e.target.value); } },
             h("option", { value: "", disabled: true }, "选择项目"),
             projects.map(path => h("option", { key: path, value: path, title: path }, projectName(path))))),
-        active && project && h(Timeline, { key: project, project, browse, version, open, cards: recap?.cards ?? [] }),
+        active && project && h(Timeline, { key: project, project, browse, timeline, open, cards: recap?.cards ?? [] }),
         !projects.length && h("div", { className: "dpm-empty" }, "有项目会话后，就可以提炼回顾。导入时可填写项目标签。"),
         pending.error && h("p", { className: "dpm-error", role: "alert" }, pending.error),
         feedback && h("p", { className: feedback.error ? "dpm-error" : "dpm-status",
@@ -569,23 +596,64 @@ window.__ModuleLoader__.load({
         problem && h("p", {role:"alert"}, problem));
     }
 
+    function Storage({ refresh }) {
+      const [info, update] = useState(null);
+      const [busy, running] = useState(false);
+      const [message, report] = useState("");
+      useEffect(() => {
+        const controller = new AbortController();
+        let timer;
+        async function check() {
+          try {
+            const value = await call("index-status", {}, controller.signal);
+            if (controller.signal.aborted) return;
+            update(value);
+            if (value.pending) timer = setTimeout(check, 1000);
+          } catch (error) { if (!controller.signal.aborted) report(error.message); }
+        }
+        if (!busy) check();
+        return () => { controller.abort(); clearTimeout(timer); };
+      }, [busy]);
+      async function rebuild() {
+        running(true); report("");
+        try { update(await call("index-rebuild")); refresh(); }
+        catch (error) { report(error.message); }
+        finally { running(false); }
+      }
+      return h("section", { className: "pm-block", style: { overflowWrap: "anywhere" } },
+        h("h2", null, "本机数据与索引"),
+        info && h(React.Fragment, null,
+          h("p", null, "原始会话 · DSH 和本机日志保留在来源目录，另有 ", info.imported, " 个手动导入会话。"),
+          h("p", null, "中间数据 · ", info.entries, " 条索引记录，", info.analyses, " 份 AI 摘要。"),
+          h("small", null, info.path || "当前仅使用内存索引，重启后重新生成。"),
+          h("p", null, "已沉淀 · ", info.memories, " 条个人记忆，", info.projects, " 个项目回顾。"),
+          h("small", null, "宿主数据目录 ", info.root, " · 导入、摘要、记忆和笔记由 DSH 保存。"),
+          h("p", { role: "status" }, busy ? "正在重新扫描日志…" : info.pending ? "后台更新中，剩余 " + info.pending : "索引任务已结束",
+            info.failed ? " · 失败 " + info.failed : ""),
+          h("button", { disabled: busy || !!info.pending, onClick: rebuild }, "重建本机索引"),
+          h("small", null, " 重新读取会话，不调用模型，保留原文、AI 摘要和记忆。")),
+        message && h("p", { role: "alert" }, message));
+    }
+
     function Backup({ restored }) {
       const [busy, setBusy] = useState(false);
       const [message, report] = useState("");
-      async function run(file) {
+      async function run(file, knowledge = false) {
         setBusy(true); report("");
         try {
           if (!file) {
-            const data = await call("backup");
+            const data = await call("backup", { knowledge });
             const link = document.createElement("a");
             link.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
-            link.download = "personal-memory-" + Date.now() + ".json";
+            link.download = (knowledge ? "personal-knowledge-" : "personal-memory-") + Date.now() + ".json";
             link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1500);
             return;
           }
           const input = JSON.parse(await file.text());
           const info = await call("restore-preview", { file: input });
-          if (!window.confirm("将覆盖当前插件全部数据，导入 " + info.memories + " 条记忆、" + info.sessions +
+          if (!window.confirm(info.partial ? "将替换记忆、草稿、项目回顾和收藏笔记，恢复 " + info.memories + " 条记忆、" +
+            info.projects + " 个项目回顾、" + info.notes + " 条收藏笔记。保留会话和分析设置，关闭记忆召回授权。" :
+            "将覆盖当前插件全部数据，导入 " + info.memories + " 条记忆、" + info.sessions +
             " 个导入会话和 " + info.projects + " 份项目回顾，并关闭 AI 检索与自动分析授权。请确认已备份当前数据。")) return;
           await call("restore", { file: input, revision: info.revision });
           restored();
@@ -595,6 +663,8 @@ window.__ModuleLoader__.load({
       return h("section", null, h("h2", null, "备份与恢复"),
         h("p", null, "JSON 包含导入的对话、笔记、记忆、版本、草稿和项目回顾。不包含 DSH 原生会话和自动识别的本机日志。文件未加密，请妥善保管。"),
         h("button", { disabled: busy, onClick: () => run() }, "下载完整备份"),
+        h("button", { disabled: busy, onClick: () => run(null, true) }, "仅备份记忆与笔记"),
+        h("p", null, "精简备份含记忆、版本、组合、草稿、项目回顾、收藏笔记和引用摘录，不含完整会话及 AI 摘要。"),
         h("label", null, " 恢复备份 ", h("input", { type: "file", accept: ".json", disabled: busy,
           onChange: e => { const file = e.target.files[0]; e.target.value = ""; if (file) run(file); } })),
         message && h("p", { role: "alert" }, message));
@@ -857,7 +927,8 @@ window.__ModuleLoader__.load({
         h("div", { className: "dpm-row pm-between" },
           h("h3", null, brief ? "值得关注" : "智能发现"),
           brief && h("button", { onClick: () => navigate("discover") }, "查看全部 ", items.length, " 条 →")),
-        h("small", null, "最近 ", sessions.length, " 个可读会话 · 其中近 7 天涉及 ", projects.size, " 个项目",
+        h("small", null, "最近 ", sessions.length, " 个会话 · 其中近 7 天涉及 ", projects.size, " 个项目",
+          data.value.pending ? " · 后台更新 " + data.value.pending : "", data.error,
           failed ? " · 读取失败 " + failed : "", " · 待跟进仅表示未见完成记录"),
         topics.length > 0 && h("div", { className: "dpm-row" }, "近期主题",
           topics.map(([topic, count]) => h("details", { key: topic },
@@ -866,7 +937,7 @@ window.__ModuleLoader__.load({
               h("button", { key:s.id, onClick: () => browse({id:s.id}) }, s.title.slice(0, 40)))))),
         !brief && h("div", { className: "dpm-row" }, ["", ...new Set(items.map(i => i.kind))].map(name =>
           h("button", { key: name, "aria-pressed": kind === name, onClick: () => { choose(name); more(10); } }, name || "全部"))),
-        !filtered.length && h("small", null, "暂无匹配线索。可打开会话生成摘要，整理问题、方案和决策。"),
+        !data.value.pending && !filtered.length && h("small", null, "暂无匹配线索。可打开会话生成摘要，整理问题、方案和决策。"),
         filtered.slice(0, brief ? 3 : limit).map(item => {
           const ref = item.refs[0];
           return h("details", { key: item.kind + item.text, className: "pm-finding" },
@@ -1002,7 +1073,7 @@ window.__ModuleLoader__.load({
         };
       }, [view, overview, selected, importSource, busy, submitted]);
       async function rescan() {
-        await call("rescan");
+        await call("rescan", { refresh: true });
         refresh();
       }
 
@@ -1034,7 +1105,7 @@ window.__ModuleLoader__.load({
         catch (problem) { setError(problem.message); }
         finally { setBusy(false); }
       }
-      const discoveries = useRequest("discover", ["home", "discover"].includes(view) && { version });
+      const discoveries = useDiscovery("", version, ["home", "discover"].includes(view));
       const insights = { data: discoveries, navigate: setView, open: openEvidence, browse,
         create: item => { setSeed(item); setView("memory"); } };
       const currentSource = sources[source]?.name;
@@ -1058,7 +1129,7 @@ window.__ModuleLoader__.load({
             h("button", { "aria-pressed": view === "backup", onClick: () => setView("backup") }, "数据管理"))),
         view === "backup" && h(React.Fragment, null,
           settings.value ? h(Automation, { settings: auto ?? settings.value, update: configure }) : h("p", null, settings.error || "读取设置…"),
-          h(Backup, { restored })),
+          h(Storage, { refresh }), h(Backup, { restored })),
         auto?.sources.length > 0 && view !== "backup" && h("small", { role: "status" },
           auto.paused ? "自动分析已暂停，请在数据管理中重新授权。" : "自动分析已开启 · " + (autoMessage || auto.model)),
         h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },

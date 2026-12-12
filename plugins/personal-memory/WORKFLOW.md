@@ -16,7 +16,7 @@
 - 工具注册参考同版 @deepseek-ai/dsh-tools/lib/index.js 的 register。真实账号模型生成、对话中的工具调度、桌面端及大容量恢复仍待验收。
 
 ## 默认目录识别
-DSH Host 负责发现 Claude Code、Codex 的 JSONL，Web 面板只按会话编号读取。扫描与导入共用解析规则，索引只缓存元数据，不写回源文件。已有同编号导入记录以本机实时内容优先，失去本机来源时回退导入副本。手动导入授权不覆盖本机日志。验收包括缺失目录、Windows 与 macOS 路径、子代理过滤、追加、移除、去重、搜索、收藏与提炼预览。
+DSH Host 负责发现 Claude Code、Codex 的 JSONL，Web 面板只按会话编号读取。扫描与导入共用解析规则，索引保存元数据、指纹、本地线索与搜索过滤数据，不写回源文件。已有同编号导入记录以本机实时内容优先，失去本机来源时回退导入副本。手动导入授权不覆盖本机日志。验收包括缺失目录、Windows 与 macOS 路径、子代理过滤、追加、移除、去重、搜索、收藏与提炼预览。
 
 参考 CC Switch 的 [Claude Code](https://github.com/farion1231/cc-switch/blob/662e21c58219f436115913241dc422b348319d10/src-tauri/src/session_manager/providers/claude.rs) 与 [Codex](https://github.com/farion1231/cc-switch/blob/662e21c58219f436115913241dc422b348319d10/src-tauri/src/session_manager/providers/codex.rs) 默认目录发现方式。插件沿用自身 JSONL 解析器和 Node 文件 API。
 
@@ -35,3 +35,10 @@ Linux 隔离 DSH Web 0.2.2-rc.5 使用虚构的 Claude Code、Codex 日志进行
 - Linux、Node 24、DSH Web 0.2.2-rc.5 隔离 Profile，使用虚构 Claude Code 和 Codex 日志。在 Chromium 验证默认概览、跨来源重复问题、365 天热力图日期筛选、从发现进入记忆编辑、项目时间线及默认关闭的自动分析设置。550px 面板未出现整体横向溢出。
 - 自动化用例覆盖多页统计、UTC 周边界、摘要缓存与变更、证据过滤、项目同名隔离、语义候选范围和模型返回编号校验、增量分析、恢复后授权关闭与清空缓存。模型请求使用模拟流，不代表真实推理质量。
 - 尚待实际账号和桌面端验证。1.0.0 是插件包版本，未创建发行包或 GitHub Release。
+
+## 1.1 索引与恢复验收
+
+- Node 24 的 `node:sqlite` 通过动态导入加载，宿主存储沿用 `storageDomain.global`。索引代码在 `read-index.js`，独立于宿主 JSON。插件卸载后如需清理派生数据，可在关闭宿主后移走本插件的 `personal-memory/index-v1.sqlite`。不要删除宿主存储。
+- `npm test` 使用 40 条模拟会话。快速请求返回 30 个标题时原文读取为 0，概览与项目同时请求合计读 30 次，重复打开新增 0 次，变更一条新增 1 次。该计数不包括首次日志扫描和标题快照服务。
+- 使用临时目录验证 SQLite 重开、按文件追加和移除、中文搜索候选过滤、重建、损坏时回退、失败退避与重试。精简恢复验证版本冲突、校验和、会话保留和召回授权关闭。
+- 隔离 DSH Web Profile 和 Chromium 验证概览、365 天筛选、重复问题、项目时间线、数据管理、重建及精简备份下载。未在真实 Windows、macOS 或大规模历史库上测量首屏延迟。

@@ -1,3 +1,4 @@
+import { projectRow } from "./read-index.js";
 import { homedir } from "node:os";
 import path from "node:path";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
@@ -52,7 +53,7 @@ async function* walk(dir, status) {
   }
 }
 
-export function localCatalog(roots = defaultRoots()) {
+export function localCatalog(roots = defaultRoots(), store) {
   let cache = new Map();
   let snapshot;
   let scanning;
@@ -71,13 +72,21 @@ export function localCatalog(roots = defaultRoots()) {
         try {
           const stat = await lstat(full);
           if (!stat.isFile()) continue;
-          const stamp = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
+          const stamp = [source, full, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
           let file = cache.get(full);
           if (file?.stamp !== stamp) {
             file = { path: full, root, stamp, source, ino: stat.ino, dev: stat.dev, modified: stat.mtimeMs };
-            const rows = await parseLog(file);
-            file.rows = rows.map(row => ({ ...summary(row), local: true,
-              at: row.at || stat.mtime.toISOString() }));
+            const saved = store?.get("file:" + full);
+            if (saved?.stamp === stamp) {
+              file.rows = saved.rows;
+              file.partial = saved.partial;
+            } else {
+              const rows = await parseLog(file);
+              file.rows = rows.map(row => ({ ...summary(row), local: true,
+                at: row.at || stat.mtime.toISOString() }));
+              for (const row of rows) store?.set("local:" + row.id, { version: stamp, ...projectRow(row, true) });
+              store?.set("file:" + full, { stamp, rows: file.rows, partial: file.partial });
+            }
           }
           next.set(full, file);
           if (file.partial) status.partial++;
@@ -90,6 +99,10 @@ export function localCatalog(roots = defaultRoots()) {
     }
     const changed = next.size !== cache.size || [...next].some(([key, value]) => cache.get(key) !== value);
     const revision = (snapshot?.revision ?? 0) + Number(changed);
+    if (store) for (const key of store.keys()) {
+      if (key.startsWith("file:") && !next.has(key.slice(5))) store.delete(key);
+      if (key.startsWith("local:") && !files.has(key.slice(6))) store.delete(key);
+    }
     cache = next;
     const rows = [];
     for (const { row, status } of files.values()) { status.count++; rows.push(row); }
@@ -98,6 +111,8 @@ export function localCatalog(roots = defaultRoots()) {
   }
 
   return {
+    stamp(id) { return snapshot?.files.get(id)?.file.stamp; },
+    async reset() { await scanning; cache.clear(); snapshot = undefined; },
     async list(force = false) {
       if (!scanning && (force || !snapshot || Date.now() - snapshot.at > 10000))
         scanning = scan().finally(() => { scanning = null; });

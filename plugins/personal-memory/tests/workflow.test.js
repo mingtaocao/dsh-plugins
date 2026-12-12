@@ -1,3 +1,5 @@
+import { openIndex, timelineIndex } from "../read-index.js";
+import { transcriptDigest } from "../insights.js";
 import { mkdtemp, mkdir, writeFile, appendFile, rename, rm, symlink } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
@@ -10,7 +12,7 @@ import { relatedCards } from "../recap.js";
 const item = (title, scope = "") => ({ category: "rule", title, detail: "测试规则", scope });
 const card = id => ({ ...item(id), id, at: "2026-01-01", evidence: [] });
 
-async function fixture(seed = {}, model, local = localCatalog([])) {
+async function fixture(seed = {}, model, local = localCatalog([]), store) {
   let endpoint, data;
   const tools = {};
   await install({
@@ -24,7 +26,7 @@ async function fixture(seed = {}, model, local = localCatalog([])) {
     inject: ([service], run) => {
       if (service === "tools") run({ tools: { register: def => { tools[def.name] = def; } } });
     },
-  }, local);
+  }, local, store);
   async function call(op, args = {}) {
     const response = await endpoint(new Request("http://localhost/", {
       method: "POST", body: JSON.stringify({ op, ...args }),
@@ -277,4 +279,140 @@ test("automatic analysis is off by default, pinned to a provider/model, scoped a
   assert.equal((await call("auto-status")).cached,1);
   assert.equal((await call("clear-analyses")).cached,0);
   assert.equal((await call("list")).overall,2);
+});
+
+test("40 sessions: first paint precedes reads, duplicate requests share 30 jobs, only changes reread", async () => {
+  const rows = Array.from({ length: 40 }, (_, i) => ({
+    id: "codex:" + i, source: "codex", title: "记录" + i, at: "", project: "/demo", local: true,
+  }));
+  let reads = 0, version = 1;
+  const messages = [{ role: "user", text: "下一步发布", at: "" }];
+  const local = {
+    list: async () => ({ rows }), stamp: id => id === "codex:0" ? version : 1,
+    read: async id => {
+      reads++;
+      return { ...rows.find(r => r.id === id), messages: id === "codex:0" && version === 2 ?
+        [{ ...messages[0], text: "下一步回滚" }] : messages };
+    },
+  };
+  const analyses = [{ id: "codex:0", digest: transcriptDigest({ messages }), summary: "先发布",
+    facts: [], topics: [], seen: {}, remaining: 0, at: "", model: "test" }];
+  const { call } = await fixture({ analyses }, undefined, local);
+  const first = await call("discover", { fast: true });
+  assert.equal(first.pending, 30);
+  assert.equal(first.sessions.length, 30);
+  assert.equal(first.sessions[0].title, "记录0");
+  assert.equal(reads, 0);
+  const [a,b] = await Promise.all([call("discover"), call("discover", { project: "/demo" })]);
+  assert.deepEqual(a, b);
+  assert.equal(a.sessions[0].summary, "先发布");
+  assert.equal(reads, 30);
+  assert.deepEqual(await call("discover", { project: "/demo", fast: true }), a);
+  assert.equal(reads, 30);
+  version++;
+  const changed = await call("discover");
+  assert.equal(reads, 31);
+  assert.equal(changed.sessions[0].summary, undefined);
+  assert.equal(changed.sessions[0].facts[0].text, "下一步回滚");
+  rows.shift();
+  assert.equal((await call("discover")).sessions[0].id, "codex:1");
+});
+
+test("SQLite survives restart, filters search and discards changed or removed log data", async t => {
+  const roots = await sandbox(t);
+  const home = path.dirname(roots[0].dir);
+  await mkdir(roots[0].dir, { recursive: true });
+  const file = path.join(roots[0].dir, "a.jsonl");
+  await writeFile(file, line("one", "开始") + line("one", "下一步发布"));
+  let store = await openIndex(home);
+  assert.ok(store.status().path);
+  const first = await localCatalog(roots, store).list();
+  assert.equal(first.rows.length, 1);
+  store.close();
+  store = await openIndex(home);
+  t.after(() => store.close());
+  let writes = 0, reads = 0;
+  const local = localCatalog(roots, { ...store, set(...args) { writes++; store.set(...args); } });
+  const read = local.read;
+  local.read = (...args) => { reads++; return read(...args); };
+  const { call } = await fixture({}, undefined, local, store);
+  assert.equal((await call("discover")).items[0].text, "下一步发布");
+  assert.equal(writes, 0);
+  assert.equal((await call("search", { query: "从未出现" })).total, 0);
+  assert.equal(reads, 0);
+  for (const query of ["发布", "发", "开始", "开始 发布"]) assert.equal((await call("search", { query })).total, 1);
+  assert.equal(reads, 4);
+  await appendFile(file, line("one", "下一步撤销"));
+  await call("rescan");
+  assert.equal((await call("discover")).items[0].text, "下一步撤销");
+  assert.equal(reads, 4);
+  await call("index-rebuild");
+  assert.equal((await call("discover")).items[0].text, "下一步撤销");
+  await rename(file, file + ".old");
+  await call("rescan");
+  assert.equal((await call("discover")).total, 0);
+  assert.equal(store.status().entries, 0);
+});
+
+test("knowledge-only restore validates checksum and revision, keeps imported sources and resets recall", async () => {
+  const session = { id: "codex:1", title: "例", source: "codex", project: "", at: "",
+    messages: [{ role: "user", text: "不应备份", at: "" }] };
+  const { call } = await fixture({ sessions: [session], includeImports: true, allowRecall: true,
+    saved: { "codex:1": { note: "备注" } }, memory: { cards: [card("测试")], seen: {} } });
+  const file = await call("backup", { knowledge: true });
+  assert.equal(file.format, "dsh-personal-knowledge/1");
+  assert.deepEqual(Object.keys(file.data).sort(), ["memory", "saved"]);
+  assert.ok(!JSON.stringify(file).includes("不应备份"));
+  await assert.rejects(call("restore-preview", { file: { ...file, checksum: "" } }), /损坏/);
+  const preview = await call("restore-preview", { file });
+  assert.equal(preview.partial, true);
+  await call("save", { id: session.id, note: null });
+  await assert.rejects(call("restore", { file, revision: preview.revision }), /重新预览/);
+  const { revision } = await call("restore-preview", { file });
+  await call("restore", { file, revision });
+  const { data } = await call("backup");
+  assert.deepEqual(data.sessions, [session]);
+  assert.equal(data.saved[session.id].note, "备注");
+  assert.equal(data.allowRecall, false);
+  assert.equal(data.includeImports, true);
+});
+
+test("DSH refresh keeps prior facts visible, stops polling on failure and retries on demand", async () => {
+  const store = await openIndex("");
+  const row = { source: "dsh", id: "dsh:1", at: "", title: "标题", project: "/demo" };
+  let text = "下一步发布";
+  const timeline = timelineIndex(store, {}, async () => {
+    if (!text) throw Error("offline");
+    return { ...row, messages: [{ role: "user", text, at: "" }] };
+  });
+  await timeline.lookup(row).pending;
+  assert.equal(timeline.lookup(row).pending, null);
+  text = "";
+  timeline.retry();
+  const updating = timeline.lookup(row);
+  assert.equal(updating.session.facts[0].text, "下一步发布");
+  await updating.pending;
+  assert.equal(timeline.lookup(row).failed, true);
+  assert.equal(timeline.lookup(row).pending, null);
+  text = "下一步重试";
+  timeline.retry();
+  await timeline.lookup(row).pending;
+  assert.equal(timeline.lookup(row).session.facts[0].text, text);
+  assert.equal(timeline.status().failed, 0);
+  timeline.clear();
+  assert.equal(timeline.status().entries, 0);
+  timeline.close();
+});
+
+test("an unusable SQLite path falls back to memory without overwriting the file", async t => {
+  const roots = await sandbox(t);
+  const home = path.dirname(roots[0].dir);
+  const dir = path.join(home, "personal-memory");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "index-v1.sqlite"), "other data");
+  const store = await openIndex(home);
+  assert.equal(store.status().path, null);
+  store.set("test", { value: 1 });
+  assert.equal(store.get("test").value, 1);
+  store.close();
 });
