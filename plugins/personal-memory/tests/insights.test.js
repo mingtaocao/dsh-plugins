@@ -22,3 +22,17 @@ test("discovery counts distinct sessions and ignores stale AI findings and assis
   assert.equal(items.length,2);
   assert.deepEqual(discover([first], [{id:"a", digest:transcriptDigest(first), topics:["部署"], facts:[]}]).topics,[["部署",1]]);
 });
+
+import { semanticPreview, semanticSearch } from "../insights.js";
+test("semantic requests exclude private and unrelated records and reject fabricated indices", async () => {
+  const cards = ["*", "/a", "/b", ""].map((scope,i) => ({scope, title:"规范",detail:"内容",id:String(i)}));
+  const preview = semanticPreview(cards, {query:"约束",project:"/a"}, {model:"mock"});
+  assert.deepEqual(preview.ids,["0","1"]);
+  const runtime = n => ({prepareCall: async () => ({ async *stream() {
+    yield {type:"text-delta",text: JSON.stringify({matches:[n,n]})};
+    yield {type:"finish"};
+  }})});
+  const signal = new AbortController().signal;
+  assert.deepEqual(await semanticSearch(runtime(2), {}, preview,signal),["1"]);
+  await assert.rejects(semanticSearch(runtime(3), {}, preview,signal),/无效/);
+});

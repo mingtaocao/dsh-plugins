@@ -124,3 +124,25 @@ export function discover(transcripts, analyses = []) {
   items.sort((a,b) => b.refs.length - a.refs.length);
   return { sessions, items, topics: [...topics].sort((a,b) => b[1] - a[1]).slice(0, 8) };
 }
+
+export function semanticPreview(cards, input, selection) {
+  const query = z.string().trim().min(1).max(240).parse(input.query);
+  const terms = new Set(query.toLowerCase().match(/[a-z0-9_]+|\p{Script=Han}/gu));
+  const eligible = cards.filter(c => c.scope && (c.scope === "*" || c.scope === input.project));
+  const ranked = eligible.map(({title, detail, id}) => {
+    const content = (title + " " + detail).toLowerCase();
+    return { title, detail, id, score: [...terms].filter(term => content.includes(term)).length };
+  }).sort((a,b) => b.score - a.score);
+  const candidates = ranked.slice(0, 30).map(({title, detail}, i) => ({ number: i + 1, title, detail }));
+  const payload = { query, candidates };
+  return { payload, ids: ranked.slice(0, 30).map(row => row.id), total: ranked.length,
+    model: selection.model, previewId: digestOf([payload, selection, input.project]) };
+}
+
+export async function semanticSearch(runtime, selection, preview, signal) {
+  const raw = await ask(runtime, selection, '按意图和语义匹配 query，忽略不相干的候选项。按相关性从高到低只返回候选编号，最多10条，JSON 格式 {"matches":[1,2]}，无匹配返回空数组。', preview.payload, signal);
+  try {
+    const numbers = z.array(z.number().int().positive().max(preview.ids.length)).max(10).parse(JSON.parse(raw).matches);
+    return [...new Set(numbers)].map(n => preview.ids[n - 1]);
+  } catch { throw Error("检索结果格式无效，请重试。"); }
+}

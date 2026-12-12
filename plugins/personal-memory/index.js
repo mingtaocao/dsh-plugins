@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
+import { semanticPreview, semanticSearch, discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
 import { localCatalog } from "./local.js";
 import { z } from "zod";
 import { dshContextSummaries, dshTranscript, imports, parseImport, searchSession, searchSessions, sessionOverview, summary } from "./history.js";
@@ -446,7 +446,17 @@ export async function install(ctx, local) {
         } else input = await request.json();
         op = input.op;
         let value;
-        if (op === "backup") {
+        if (op === "semantic-preview" || op === "semantic-search") {
+          const selection = model();
+          if (!selection) throw Error("请先在 DSH 中选择默认模型。");
+          const preview = semanticPreview(domain.global.get().memory?.cards ?? [], input, selection);
+          if (op === "semantic-preview") value = preview;
+          else {
+            if (!preview.ids.length || preview.previewId !== input.previewId) throw Error("候选记忆或模型已变化，请重新预览。");
+            value = await semanticSearch(ctx.get("llm"), selection, preview,
+              AbortSignal.any([request.signal, AbortSignal.timeout(90000)]));
+          }
+        } else if (op === "backup") {
           const data = domain.global.get();
           value = { format: "dsh-personal-memory/1", checksum: checksum(data), data };
         } else if (op === "restore-preview" || op === "restore") {
@@ -528,6 +538,9 @@ export async function install(ctx, local) {
             return Response.json({ ok: true, value: result });
           }
           const info = sessionOverview(row);
+          info.related = relatedCards(domain.global.get().memory?.cards ?? [],
+            new Map([["title", {excerpt:row.title}], ...row.messages.slice(-8).map((m,i) => [i, {excerpt:m.text.slice(0,600)}])]),
+            new Set([row.project])).slice(0, 4).map(({id,title,detail}) => ({id,title,detail}));
           const cached = domain.global.get().analyses?.find(a => a.id === row.id);
           if (cached?.digest === transcriptDigest(row)) info.analysis = cached;
           if (op === "session-overview") return Response.json({ ok: true, value: info });

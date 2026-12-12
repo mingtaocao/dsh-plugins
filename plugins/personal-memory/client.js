@@ -422,6 +422,9 @@ window.__ModuleLoader__.load({
       const checkpoints = info.contextSummaries;
       return h("section", { className: "dpm-session-overview", "aria-label": "会话摘要" },
         h("h3", null, "会话摘要"),
+        info.related?.length > 0 && h("details", null,
+          h("summary", null, "相关记忆 · " + info.related.length),
+          info.related.map(card => h("p", { key: card.id }, h("strong", null, card.title), "　", card.detail))),
         id && h(Summary, { key: id, id, cached: info.analysis, open }),
         info.turns?.length > 0 && h("details", null, h("summary", null, "后续提问 · 最近 " + info.turns.length + " 条"),
           info.turns.map(turn => h("div", { key: turn.position },
@@ -563,6 +566,37 @@ window.__ModuleLoader__.load({
         message && h("p", { role: "alert" }, message));
     }
 
+    function Semantic({ cards, selected, select, version }) {
+      const [query, type] = useState("");
+      const [project, pick] = useState("");
+      const [input, preview] = useState(null);
+      const [confirmed, confirm] = useState(null);
+      const batch = useRequest("semantic-preview", input);
+      const result = useRequest("semantic-search", confirmed);
+      function clear() { preview(null); confirm(null); }
+      useEffect(clear, [version]);
+      return h("details", { className: "pm-finding" },
+        h("summary", null, "按意图查找记忆 · AI 语义检索"),
+        h("form", { className: "dpm-row", onSubmit: e => { e.preventDefault(); confirm(null); preview({query, project, version}); } },
+          h("input", { required: true, maxLength: 240, placeholder: "描述你要做的事", value: query,
+            onChange: e => { clear(); type(e.target.value); } }),
+          h("select", { value: project, "aria-label": "检索工作区", onChange: e => { clear(); pick(e.target.value); } },
+            h("option", { value: "" }, "仅全局"),
+            [...new Set(cards.map(c => c.scope).filter(s => s && s !== "*"))].map(s => h("option", { key:s, value:s }, "全局 + " + s))),
+          h("button", { disabled: !query.trim() || result.loading }, "预览检索范围")),
+        (batch.loading || result.loading) && h("p", {role:"status"}, "处理中…"),
+        (batch.error || result.error) && h("p", {role:"alert"}, batch.error || result.error),
+        result.value ? h("div", null, "匹配 " + result.value.length + " 条 · 勾选加入组合",
+          result.value.map(id => cards.find(c => c.id === id)).filter(Boolean).map(c => h("label", { className:"dpm-row", key:c.id },
+            h("input", {type:"checkbox", checked:selected.includes(c.id), onChange:e =>
+              select(e.target.checked ? [...selected,c.id] : selected.filter(id => id !== c.id))}), c.title, " · ", c.detail))) :
+          batch.value && h("div", null,
+            h("p", null, "将发送查询和 " + batch.value.ids.length + " / " + batch.value.total + " 条候选记忆给 " + batch.value.model + "。仅自己可见的记忆已排除。"),
+            batch.value.payload.candidates.map(c => h("p", {key:c.number}, c.title, " · ", c.detail)),
+            h("button", {disabled: !batch.value.ids.length || !!confirmed, onClick: () =>
+              confirm({...input, previewId:batch.value.previewId})}, "确认发送并检索")));
+    }
+
     function Memory({ extracting, navigate, seed, clearSeed, version, counts, target, clearTarget, open, changed }) {
       const pending = useRequest("memory-get", { version });
       const [current, setCurrent] = useState(null);
@@ -667,6 +701,9 @@ window.__ModuleLoader__.load({
               key, "aria-pressed": category === key, title: type.description, onClick: () => { setCategory(key); setVisible(12); },
             }, type.label, h("small", null, cards.filter(card => card.category === key).length)))),
           h("div", { className: "dpm-memory-list" },
+            cards.length > 0 && h(Semantic, { cards, selected: selection, select, version }),
+            selected.length > 0 && h("details", null, h("summary", null, "上下文预览 · " + selected.length + " 条"),
+              selected.map(c => h("p", {key:c.id}, h("strong", null, c.title), " · ", scopeLabel(c.scope), "　", c.detail))),
             bundles.length > 0 && h("div", { className: "dpm-row" }, "记忆组合",
               bundles.map(bundle => h("button", { key: bundle.name, onClick: () => {
                 select(bundle.ids); rename(bundle.name);
