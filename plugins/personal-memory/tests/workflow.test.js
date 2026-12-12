@@ -1,15 +1,19 @@
+import { mkdtemp, mkdir, writeFile, appendFile, rename, rm, symlink } from "node:fs/promises";
+import path from "node:path";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { apply } from "../index.js";
+import { defaultRoots, localCatalog } from "../local.js";
+import { install } from "../index.js";
 import { relatedCards } from "../recap.js";
 
 const item = (title, scope = "") => ({ category: "rule", title, detail: "测试规则", scope });
 const card = id => ({ ...item(id), id, at: "2026-01-01", evidence: [] });
 
-async function fixture(seed = {}, model) {
+async function fixture(seed = {}, model, local = localCatalog([])) {
   let endpoint, data;
   const tools = {};
-  await apply({
+  await install({
     storageDomain: { open({ global: { schema, initial } }) {
       data = schema.parse({ ...initial, ...seed });
       return { global: { get: () => data, set: value => { data = schema.parse(value); } } };
@@ -20,7 +24,7 @@ async function fixture(seed = {}, model) {
     inject: ([service], run) => {
       if (service === "tools") run({ tools: { register: def => { tools[def.name] = def; } } });
     },
-  });
+  }, local);
   async function call(op, args = {}) {
     const response = await endpoint(new Request("http://localhost/", {
       method: "POST", body: JSON.stringify({ op, ...args }),
@@ -29,7 +33,7 @@ async function fixture(seed = {}, model) {
     if (!result.ok) throw Error(result.error);
     return result.value;
   }
-  return { call, recall: cwd => tools.personal_memory_recall.execute({ query: "测试" },
+  return { call, tools, recall: cwd => tools.personal_memory_recall.execute({ query: "测试" },
     { agent: { session: { header: { cwd } } } }) };
 }
 
@@ -134,4 +138,92 @@ test("same-scope conflict needs explicit replacement and keeps the old version",
   assert.equal(after.cards[0].id, old.id);
   assert.equal(after.cards[0].detail, proposal.detail);
   assert.equal(after.history[0].card.detail, old.detail);
+});
+
+test("resolve host directories on Windows and macOS including configured homes", () => {
+  const win = defaultRoots("C:\\Users\\小明", {}, path.win32);
+  assert.equal(win[0].dir, "C:\\Users\\小明\\.claude\\projects");
+  assert.equal(win[1].dir, "C:\\Users\\小明\\.codex\\sessions");
+  const mac = defaultRoots("/Users/test", {}, path.posix);
+  assert.equal(mac[0].dir, "/Users/test/.claude/projects");
+  assert.equal(mac[2].dir, "/Users/test/.codex/archived_sessions");
+  const custom = defaultRoots("/Users/test", { CLAUDE_CONFIG_DIR: "/Volumes/a", CODEX_HOME: "/Volumes/b" }, path.posix);
+  assert.equal(custom[0].dir, "/Volumes/a/projects");
+  assert.equal(custom[1].dir, "/Volumes/b/sessions");
+});
+
+async function sandbox(t) {
+  const home = await mkdtemp(path.join(tmpdir(), "memory-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  return defaultRoots(home, {});
+}
+const line = (sessionId, content) => JSON.stringify({
+  type: "user", sessionId, cwd: "C:\\work", timestamp: "2026-01-01", message: { content },
+}) + "\r\n";
+
+test("Claude logs are live, deduplicated, searchable and never become imported data", async t => {
+  const roots = await sandbox(t);
+  const dir = path.join(roots[0].dir, "C--work");
+  const file = path.join(dir, "conversation.jsonl");
+  await mkdir(path.join(dir, "subagents"), { recursive: true });
+  await writeFile(file, line("sample", "本机测试") + "{incomplete}\n");
+  await writeFile(path.join(dir, "subagents", "foo.jsonl"), line("hidden", "子代理"));
+  await writeFile(path.join(dir, "agent-other.jsonl"), line("hidden", "其他"));
+  const { call, tools } = await fixture({ includeImports: true }, undefined, localCatalog(roots));
+  const list = await call("list");
+  assert.equal(list.overall, 1);
+  assert.equal(list.localDirectories[0].partial, 1);
+  assert.equal(list.localDirectories[1].state, "missing");
+  const [row] = list.rows;
+  assert.equal(row.local, true);
+  assert.equal(row.project, "C:\\work");
+  const id = row.id;
+  assert.equal((await call("search", { query: "本机测试" })).total, 1);
+  const result = await tools.personal_memory_search.execute({ query: "本机测试" },
+    { agent: { session: { header: { cwd: "C:\\work" } } } });
+  assert.equal(result.hits.length, 0);
+  await call("save", { id, note: "收藏" });
+  assert.equal((await call("list", { saved: true })).total, 1);
+  assert.equal((await call("backup")).data.sessions.length, 0);
+  await appendFile(file, line("sample", "记住这个要求"));
+  await call("rescan");
+  assert.equal((await call("open", { id })).rows.length, 2);
+  assert.equal((await call("memory-candidates", { sessionId: id })).rows[0].pending, 2);
+  const preview = await call("memory-preview", { sessionIds: [id] });
+  assert.equal(preview.external, true);
+  assert.equal(preview.scanned, 2);
+  await call("import", { source: "claude-code", raw: line("sample", "旧副本") });
+  assert.equal((await call("list")).total, 1);
+  assert.equal((await call("open", { id })).title, "本机测试");
+  await rename(file, file + ".old");
+  await call("rescan");
+  assert.equal((await call("open", { id })).title, "旧副本");
+});
+
+test("Codex nested and archived sessions are discovered, child threads are excluded", async t => {
+  const roots = await sandbox(t);
+  for (const [index, root] of roots.entries()) {
+    if (!index) continue;
+    const dir = path.join(root.dir, "2026", "09", "06");
+    await mkdir(dir, { recursive: true });
+    for (const child of [true, false]) {
+      const id = index + "-" + child;
+      await writeFile(path.join(dir, "rollout-" + id + ".jsonl"), [
+        { type: "session_meta", payload: { id, cwd: "/Users/a/demo", source: child ? { subagent: {} } : "cli" } },
+        { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "测试" }] } },
+      ].map(row => JSON.stringify(row)).join("\n"));
+    }
+  }
+  const { rows } = await localCatalog(roots).list();
+  assert.deepEqual(rows.map(row => row.id), ["codex:1-false", "codex:2-false"]);
+});
+
+test("symlinks inside a log tree do not expand the scanned roots", { skip: process.platform === "win32" }, async t => {
+  const roots = await sandbox(t);
+  const dir = roots[0].dir;
+  await mkdir(dir, { recursive: true });
+  const outside = path.join(dir, "..", "outside.jsonl");
+  await writeFile(outside, line("elsewhere", "other"));
+  await symlink(outside, path.join(dir, "link.jsonl"));
+  assert.equal((await localCatalog(roots).list()).rows.length, 0);
 });

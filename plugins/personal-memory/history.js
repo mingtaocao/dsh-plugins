@@ -120,56 +120,59 @@ function claude(row, project) {
     message(m?.sender === "human" ? "user" : m?.sender, textBlocks(m?.content) || m?.text, time(m?.created_at))));
 }
 
-function claudeCode(raw, project, allowEmpty) {
+function claudeCode(project, allowEmpty) {
   const sessions = new Map();
   const summaries = new Map();
   let skipped = 0;
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line.trim()) continue;
+  function push(line) {
+    if (!line.trim()) return;
     let entry;
     try { entry = JSON.parse(line); }
     catch (error) {
       if (!allowEmpty) throw error;
       skipped++;
-      continue;
+      return;
     }
-    if (entry?.isSidechain) continue;
+    if (entry?.isSidechain) return;
     if (entry?.isCompactSummary && typeof entry.sessionId === "string") {
       const items = summaries.get(entry.sessionId) ?? [];
       items.push(contextExcerpt(entry.message?.content, time(entry.timestamp)));
       summaries.set(entry.sessionId, items.slice(-6));
-      continue;
+      return;
     }
-    if (entry?.isMeta || !["user", "assistant"].includes(entry?.type)) continue;
-    if (typeof entry.sessionId !== "string") { skipped++; continue; }
+    if (entry?.isMeta || !["user", "assistant"].includes(entry?.type)) return;
+    if (typeof entry.sessionId !== "string") { skipped++; return; }
     const msg = message(entry.type, entry.message?.content, time(entry.timestamp));
-    if (!msg) continue;
+    if (!msg) return;
     // Anthropic may emit several text blocks for one assistant message. Deduplicate
     // repeated events by their record UUID, not by the shared assistant message ID.
     const session = sessions.get(entry.sessionId) ?? { messages: [], seen: new Set(), project: project || entry.cwd || "" };
-    if (entry.uuid && session.seen.has(entry.uuid)) continue;
+    if (entry.uuid && session.seen.has(entry.uuid)) return;
     if (entry.uuid) session.seen.add(entry.uuid);
     session.messages.push(msg);
     sessions.set(entry.sessionId, session);
   }
-  return { sessions: [...sessions].map(([id, row]) =>
-    addContext(makeSession("claude-code", id, "", row.project, "", row.messages), summaries.get(id) ?? [])), skipped };
+  function finish() {
+    return { sessions: [...sessions].map(([id, row]) =>
+      addContext(makeSession("claude-code", id, "", row.project, "", row.messages), summaries.get(id) ?? [])), skipped };
+  }
+  return { push, finish };
 }
 
-function codex(raw, project, allowEmpty) {
+function codex(project, allowEmpty) {
   let metadata;
   let skipped = 0;
   const rows = [];
   const summaries = [];
   const ids = new Set();
-  for (const line of raw.split(/\r?\n/u)) {
-    if (!line.trim()) continue;
+  function push(line) {
+    if (!line.trim()) return;
     let event;
     try { event = JSON.parse(line); }
     catch (error) {
       if (!allowEmpty) throw error;
       skipped++;
-      continue;
+      return;
     }
     const payload = event?.payload;
     if (event?.type === "session_meta" && !metadata) metadata = payload;
@@ -178,31 +181,38 @@ function codex(raw, project, allowEmpty) {
       if (recorded) summaries.push(recorded);
     }
     if (event?.type !== "response_item" || payload?.type !== "message" ||
-        !["user", "assistant"].includes(payload.role) || payload.phase === "commentary") continue;
-    if (payload.id && ids.has(payload.id)) continue;
+        !["user", "assistant"].includes(payload.role) || payload.phase === "commentary") return;
+    if (payload.id && ids.has(payload.id)) return;
     const content = Array.isArray(payload.content) ? payload.content.filter(block =>
       ["input_text", "output_text", "text"].includes(block?.type) && typeof block.text === "string")
       .map(block => block.text).filter(text => !/^\s*(?:<environment_context>|<permissions instructions>|<skills_instructions>|<user_instructions>|<turn_aborted>|<collaboration_mode>|# AGENTS\.md instructions)/u.test(text)) : [];
     const parsed = message(payload.role, content, time(event.timestamp));
-    if (!parsed) continue;
+    if (!parsed) return;
     if (payload.id) ids.add(payload.id);
     rows.push(parsed);
   }
-  const session = !metadata?.parent_thread_id && makeSession("codex", metadata?.id ?? metadata?.session_id,
-    metadata?.title, project || metadata?.cwd || "", time(metadata?.timestamp), rows);
-  return { sessions: session ? [addContext(session, summaries)] : [], skipped: skipped + (session ? 0 : 1) };
+  function finish() {
+    const session = !metadata?.parent_thread_id && !metadata?.source?.subagent && makeSession("codex", metadata?.id ?? metadata?.session_id,
+      metadata?.title, project || metadata?.cwd || "", time(metadata?.timestamp), rows);
+    return { sessions: session ? [addContext(session, summaries)] : [], skipped: skipped + (session ? 0 : 1) };
+  }
+  return { push, finish };
+}
+
+export function logReader(source, project = "", allowEmpty = true) {
+  if (source === "claude-code") return claudeCode(project, allowEmpty);
+  if (source === "codex") return codex(project, allowEmpty);
+  throw Error("未知日志来源。");
 }
 
 export function parseImport(source, raw, project, { allowEmpty = false } = {}) {
   if (!imports.includes(source)) throw Error("请选择有效的数据源。");
-  if (source === "claude-code") {
-    const parsed = claudeCode(raw, project, allowEmpty);
-    if (!allowEmpty && !parsed.sessions.length) throw Error("没有识别到 Claude Code 会话。请选择会话 JSONL 文件。");
-    return parsed;
-  }
-  if (source === "codex") {
-    const parsed = codex(raw, project, allowEmpty);
-    if (!allowEmpty && !parsed.sessions.length) throw Error("没有识别到 Codex 会话。请选择 rollout JSONL。");
+  if (source === "claude-code" || source === "codex") {
+    const reader = logReader(source, project, allowEmpty);
+    for (const line of raw.split(/\r?\n/u)) reader.push(line);
+    const parsed = reader.finish();
+    if (!allowEmpty && !parsed.sessions.length) throw Error(source === "codex" ?
+      "没有识别到 Codex 会话。请选择 rollout JSONL。" : "没有识别到 Claude Code 会话。请选择会话 JSONL 文件。");
     return parsed;
   }
   const data = JSON.parse(raw.replace(/^\uFEFF/u, ""));

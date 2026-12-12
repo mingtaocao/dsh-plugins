@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
       dsh: { name: "DSH", color: "#5379d9" },
       deepseek: { name: "DeepSeek 网页版", color: "#4973d0" },
       chatgpt: { name: "ChatGPT", color: "#168365" },
-      claude: { name: "Claude", color: "#b75d3d" },
+      claude: { name: "Claude 网页版", color: "#b75d3d" },
       "claude-code": { name: "Claude Code", color: "#835fc5" },
       codex: { name: "Codex", color: "#475569" },
     };
@@ -74,7 +74,7 @@ window.__ModuleLoader__.load({
         index % 2 ? h("mark", { key: index }, part) : part);
     }
 
-    function ImportDialog({ initialSource, counts, includeImports, close, changed, imported }) {
+    function ImportDialog({ directories, rescan, initialSource, counts, includeImports, close, changed, imported }) {
       const dialog = useRef(null);
       const [source, setSource] = useState(initialSource);
       const [project, setProject] = useState("");
@@ -117,11 +117,22 @@ window.__ModuleLoader__.load({
         onCancel: e => { e.preventDefault(); if (!busy) close(); } },
         h("div", { className: "dpm-dialog-head dpm-row" },
           h("h2", { id: "dpm-import-title" }, "会话来源"), h("button", { onClick: close, disabled: busy, "aria-label": "关闭会话来源" }, "关闭")),
+        h("div", { className: "dpm-row dpm-dialog-head" }, h("strong", null, "自动识别 · DSH 所在电脑"),
+          h("button", { disabled: busy, onClick: () => act(rescan) }, "重新扫描")),
+        h("p", null, "DSH 直接读取宿主会话。以下目录自动同步，无需手动导入。"),
+        !directories && h("small", { role: "status" }, "正在检查本机目录…"),
+        directories?.map(row => h("div", { key: row.dir, className: "dpm-auto-dir" },
+          h("div", { className: "dpm-row" }, h(Source, { id: row.source }),
+            h("strong", null, row.state === "missing" ? "未找到目录" : row.state === "unavailable" ? "无法访问" :
+              row.count + " 个会话"),
+            !!row.failed && h("small", null, row.failed + " 项读取失败"),
+            !!row.partial && h("small", null, row.partial + " 个文件含跳过的记录")),
+          h("small", null, row.dir))),
+        h("h3", null, "手动导入 · 自定义目录或导出文件"),
         h("div", { className: "dpm-import-sources" }, Object.keys(sources).filter(id => id !== "dsh").map(id =>
           h("button", { key: id, type: "button", "aria-pressed": source === id, disabled: busy,
             onClick: () => { setSource(id); choose([]); } }, h(Source, { id }), h("small", null, counts[id] || 0, " 个会话")))),
-        h("p", null, local ? "选择会话文件或目录。默认目录为 " +
-          (source === "codex" ? "~/.codex/sessions" : "~/.claude/projects") + "。"
+        h("p", null, local ? "仅需选择其他位置的文件或自定义目录。同编号会话优先显示本机版本。"
           : source === "deepseek" ? "选择 DeepSeek 网页版导出的 deepseek_data ZIP，或 chat_sessions 里的会话 JSON。"
             : "选择官方导出 ZIP，也可以直接选择会话 JSON。"),
         source === "chatgpt" && h("a", { href: "https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data",
@@ -152,7 +163,7 @@ window.__ModuleLoader__.load({
               const enabled = e.target.checked;
               act(async () => { await call("permission", { enabled }); setPermission(enabled); changed(); });
             } }),
-          h("span", null, "允许 DSH 对话检索导入的会话", h("small", null, "开启后，相关原文片段可随检索结果交给当前模型。"))));
+          h("span", null, "允许 DSH 对话检索手动导入的会话", h("small", null, "自动识别的本机日志不在此授权内。手动导入的片段可交给当前模型。"))));
     }
 
     function importSummary(info) {
@@ -287,7 +298,7 @@ window.__ModuleLoader__.load({
         recap && !recap.draft && h("div", { className: "dpm-generate dpm-row" },
           h("div", null,
             h("label", { className: "dpm-row" }, h("input", { type: "checkbox", checked: includeExternal, disabled: !!running,
-              onChange: e => setIncludeExternal(e.target.checked) }), "纳入同项目的导入会话"),
+              onChange: e => setIncludeExternal(e.target.checked) }), "纳入同项目的本机日志和手动导入会话"),
             h("small", null, recap.model ? "选定的原文会送给 DSH 默认模型 " + recap.model : "先在 DSH 设置中选择默认模型"),
             includeExternal && h("small", null, "导入会话需要设置相同项目标签。")),
           h("button", { className: "dpm-primary", disabled: !!running || !recap.model,
@@ -431,7 +442,7 @@ window.__ModuleLoader__.load({
               "请先在 DSH 设置中选择默认模型。"),
             batch.external && h("label", { className: "dpm-row" }, h("input", {
               type: "checkbox", checked: includeExternal, disabled: !!running, onChange: event => setIncludeExternal(event.target.checked),
-            }), "允许将所选导入会话的用户原话发给本次模型"),
+            }), "允许将所选本机或导入会话的用户原话发给本次模型"),
             h("div", { className: "dpm-row" },
               h("button", { className: "dpm-primary", disabled: !!running || !batch.model || !batch.scanned || batch.external && !includeExternal,
                 onClick: () => onGenerate({ sessionIds: confirmIds, previewId: batch.previewId, includeExternal }),
@@ -506,7 +517,7 @@ window.__ModuleLoader__.load({
         finally { setBusy(false); }
       }
       return h("section", null, h("h2", null, "备份与恢复"),
-        h("p", null, "JSON 包含导入的对话、笔记、记忆、版本、草稿和项目回顾。DSH 原生会话由宿主管理。文件未加密，请妥善保管。"),
+        h("p", null, "JSON 包含导入的对话、笔记、记忆、版本、草稿和项目回顾。不包含 DSH 原生会话和自动识别的本机日志。文件未加密，请妥善保管。"),
         h("button", { disabled: busy, onClick: () => run() }, "下载完整备份"),
         h("label", null, " 恢复备份 ", h("input", { type: "file", accept: ".json", disabled: busy,
           onChange: e => { const file = e.target.files[0]; e.target.value = ""; if (file) run(file); } })),
@@ -728,6 +739,32 @@ window.__ModuleLoader__.load({
       const reading = useRequest("open", view === "library" && selected && { ...selected, version });
       const detail = reading.value;
       const refresh = () => setVersion(n => n + 1);
+      // Only refresh an idle inbox. Keep the open reader, edits and review selection stable.
+      useEffect(() => {
+        if (view !== "library" || !overview || selected || importSource || busy || submitted) return;
+        const controller = new AbortController();
+        let pending = false;
+        async function check() {
+          if (document.hidden || pending) return;
+          pending = true;
+          try {
+            const revision = await call("rescan", {}, controller.signal);
+            if (!controller.signal.aborted && revision !== overview.localRevision) refresh();
+          } catch { /* The next scan or manual refresh retries transient host errors. */ }
+          finally { pending = false; }
+        }
+        const timer = setInterval(check, 30000);
+        window.addEventListener("focus", check);
+        return () => {
+          clearInterval(timer);
+          window.removeEventListener("focus", check);
+          controller.abort();
+        };
+      }, [view, overview, selected, importSource, busy, submitted]);
+      async function rescan() {
+        await call("rescan");
+        refresh();
+      }
 
       useEffect(() => {
         if (detail && reader.current) {
@@ -767,7 +804,7 @@ window.__ModuleLoader__.load({
         h("header", { className: "dpm-header dpm-row" },
           h("div", null, h("h1", null, "个人记忆")),
           h("div", { className: "dpm-row" },
-            h("button", { className: "dpm-icon", "aria-label": "刷新会话库", title: "刷新会话库", onClick: refresh }, "↻"),
+            h("button", { className: "dpm-icon", "aria-label": "刷新会话库", title: "重新扫描本机目录并刷新会话库", disabled: busy, onClick: () => action(rescan) }, "↻"),
             h("button", { onClick: () => setImportSource("chatgpt") }, "会话来源"),
             h("button", { "aria-pressed": view === "backup", onClick: () => setView("backup") }, "数据管理"))),
         view === "backup" && h(Backup, { restored }),
@@ -815,14 +852,14 @@ window.__ModuleLoader__.load({
               h("small", { role: "status" }, active.loading ? "正在读取…" : count == null ? "" : count + " 个会话"),
               submitted && active.value && h("div", { className: "dpm-search-meta" },
                 "已检索 ", active.value.dshScanned + active.value.importsScanned, " 个会话",
-                active.value.dshSkipped ? " · " + active.value.dshSkipped + " 个读取失败" : "")),
+                (active.value.dshSkipped + active.value.externalSkipped) ? " · " + (active.value.dshSkipped + active.value.externalSkipped) + " 个读取失败" : "")),
             h("div", { className: "dpm-list", ref: list }, rows.map(row =>
               h("article", { className: "dpm-list-item", key: row.id, "data-selected": selected?.id === row.id },
                 h("button", { className: "dpm-session", onClick: () => select(row, row.hits?.[0]?.position),
                   "aria-pressed": selected?.id === row.id },
                   h("strong", null, h(Highlight, { text: row.title, query: submitted }), savedIds.includes(row.id) && h("span", { className: "dpm-star", title: "已收藏" }, " ★")),
                   h("span", { className: "dpm-row dpm-meta" }, h(Source, { id: row.source }),
-                    h("time", null, day(row.at)), row.project && h("span", { title: row.project }, projectName(row.project)),
+                    row.local && h("small", null, "本机"), h("time", null, day(row.at)), row.project && h("span", { title: row.project }, projectName(row.project)),
                     !!row.processed && h("span", { className: "dpm-processed" }, "已处理 " + row.processed + " 条"))),
                 submitted && h("div", { className: "dpm-hits" }, row.hits.map(match =>
                   h("button", { key: match.position, onClick: () => select(row, match.position),
@@ -833,8 +870,9 @@ window.__ModuleLoader__.load({
                 h("strong", null, submitted ? "没有找到相关会话" : saved ? "还没有收藏" : "这里还没有会话"),
                 h("p", null, submitted ? "试试更短的关键词，或清除当前筛选。" :
                   saved ? "在会话详情里点收藏，就能在这里找到它。" :
+                    (source === "claude-code" || source === "codex") ? "已自动检查默认目录。可在「会话来源」查看路径和识别状态。" :
                     source && source !== "dsh" ? "导入导出包后，正文会出现在搜索中。" : "调整筛选条件，或导入其他来源的会话。"),
-                !submitted && !saved && source !== "dsh" && h("button", { onClick: () => setImportSource(source || "chatgpt") }, "导入会话"))),
+                !submitted && !saved && source !== "dsh" && h("button", { onClick: () => setImportSource(source || "chatgpt") }, source === "claude-code" || source === "codex" ? "查看来源" : "导入会话"))),
             h(Pager, { offset, total: count ?? 0, move: next => { setSelection(null); setNote(null); setOffset(next); } })),
           selected && h("section", { className: "dpm-column dpm-reader", "aria-label": "会话详情" },
             detail ? h(React.Fragment, null,
@@ -852,8 +890,8 @@ window.__ModuleLoader__.load({
                       await call("save", { id: detail.id, note: detail.saved ? null : "" }); setNote(null); refresh();
                     }) }, detail.saved ? "★ 已收藏" : "☆ 收藏"),
                   detail.saved && h("button", { onClick: () => setNote(detail.saved.note) }, detail.saved.note ? "编辑笔记" : "添加笔记"),
-                  detail.source !== "dsh" && h("button", { disabled: busy, onClick: () => setAssignProject(detail.project) }, "设置项目"),
-                  detail.source !== "dsh" && h("button", { disabled: busy, className: "dpm-quiet", onClick: () => {
+                  detail.source !== "dsh" && !detail.local && h("button", { disabled: busy, onClick: () => setAssignProject(detail.project) }, "设置项目"),
+                  detail.source !== "dsh" && !detail.local && h("button", { disabled: busy, className: "dpm-quiet", onClick: () => {
                     if (window.confirm("移除导入会话及收藏笔记？已提炼的记忆、版本和引用摘录仍将保留。")) action(async () => {
                       await call("remove", { id: detail.id }); resetSelection(); refresh();
                     });
@@ -899,7 +937,7 @@ window.__ModuleLoader__.load({
               h(Pager, { offset: detail.offset, total: detail.messages,
                 move: next => setSelection({ id: detail.id, offset: next }) })) :
               h("div", { className: "dpm-empty" }, reading.error || (reading.loading ? "正在打开会话…" : "选择一个会话查看原文。"))))),
-        importSource && h(ImportDialog, { initialSource: importSource, counts: overview?.counts ?? {},
+        importSource && h(ImportDialog, { directories: overview?.localDirectories, rescan, initialSource: importSource, counts: overview?.counts ?? {},
           includeImports: overview?.includeImports, close: () => setImportSource(""), changed: refresh,
           imported: (id, info) => {
             setImportSource(""); setStatus(importSummary(info));
@@ -1101,6 +1139,7 @@ window.__ModuleLoader__.load({
       .dpm-dialog::backdrop {background:#13182c65}
       .dpm-dialog p,.dpm-dialog a {font-size:13px}
       .dpm-dialog a {color:var(--pm-accent)}
+      .dpm-auto-dir {border-bottom:1px solid var(--pm-line);padding:8px 0;overflow-wrap:anywhere}
       .dpm-import-sources {display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:7px;margin:14px 0}
       .dpm-import-sources button {display:grid;justify-items:start;gap:5px;font-size:13px}
       .dpm-file {border:1px dashed var(--pm-line);background:var(--pm-wash);padding:15px;margin:12px 0;

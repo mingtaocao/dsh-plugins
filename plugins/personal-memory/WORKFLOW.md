@@ -14,3 +14,10 @@
 - Node 24，插件目录执行 `npm ci` 和 `npm test`。测试使用模拟的工具注册、存储和模型流，覆盖权限、作用范围、原文核对、分次审核、同名冲突、版本与恢复校验。
 - 隔离 DSH 0.2.2-rc.5 Web Profile 通过 `dsh plugin --profile web add` 加载本地目录。通过 Chromium 在侧栏打开页面、新建全局测试记忆、保存组合、进入提炼页面。重启后确认保留数据，下载 JSON、编辑标题、回滚、恢复备份并核对组合和历史。
 - 工具注册参考同版 @deepseek-ai/dsh-tools/lib/index.js 的 register。真实账号模型生成、对话中的工具调度、桌面端及大容量恢复仍待验收。
+
+## 默认目录识别
+DSH Host 负责发现 Claude Code、Codex 的 JSONL，Web 面板只按会话编号读取。扫描与导入共用解析规则，索引只缓存元数据，不写回源文件。已有同编号导入记录以本机实时内容优先，失去本机来源时回退导入副本。手动导入授权不覆盖本机日志。验收包括缺失目录、Windows 与 macOS 路径、子代理过滤、追加、移除、去重、搜索、收藏与提炼预览。
+
+参考 CC Switch 的 [Claude Code](https://github.com/farion1231/cc-switch/blob/662e21c58219f436115913241dc422b348319d10/src-tauri/src/session_manager/providers/claude.rs) 与 [Codex](https://github.com/farion1231/cc-switch/blob/662e21c58219f436115913241dc422b348319d10/src-tauri/src/session_manager/providers/codex.rs) 默认目录发现方式。插件沿用自身 JSONL 解析器和 Node 文件 API。
+
+Linux 隔离 DSH Web 0.2.2-rc.5 使用虚构的 Claude Code、Codex 日志进行 Chromium 验证。未导入时两条记录出现在收件箱，来源面板显示目录与数量，打开 Claude 会话后能从提炼入口看到用户原话。Windows 和 macOS 路径通过 Node path.win32、path.posix 用例验证，尚未进行两平台原生实机测试。

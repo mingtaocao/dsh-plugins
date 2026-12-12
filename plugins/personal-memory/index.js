@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { localCatalog } from "./local.js";
 import { z } from "zod";
 import { dshContextSummaries, dshTranscript, imports, parseImport, searchSession, searchSessions, sessionOverview, summary } from "./history.js";
 import { maxUploadBytes, parseFiles } from "./imports.js";
@@ -41,6 +42,23 @@ function readBackup(file) {
 }
 
 export async function apply(ctx) {
+  return install(ctx, localCatalog());
+}
+
+export async function install(ctx, local) {
+  async function externalRows(data, snapshot) {
+    const { rows } = snapshot ?? await local.list();
+    const ids = new Set(rows.map(row => row.id));
+    return [...rows, ...data.sessions.filter(row => !ids.has(row.id))];
+  }
+  async function externalById(data, id) {
+    if (/^(claude-code|codex):/.test(id)) {
+      const { rows } = await local.list();
+      const match = rows.find(row => row.id === id);
+      if (match) return match;
+    }
+    return data.sessions.find(row => row.id === id);
+  }
   const domain = await ctx.storageDomain.open({
     name: "personal_memory", version: 1, tables: {},
     global: { schema: stateSchema, initial: { includeImports: false, sessions: [] } },
@@ -99,12 +117,22 @@ export async function apply(ctx) {
     if (!query || query.length > 240) throw Error("请输入 1–240 字的检索词。");
     const data = domain.global.get();
     const eligible = row => matches(row, input, data);
-    const imported = !fromAgent || data.includeImports ? data.sessions.filter(eligible) : [];
+    // Agent searches only ever see explicitly imported copies, never live local logs.
+    const external = fromAgent ? (data.includeImports ? data.sessions : []) : await externalRows(data);
+    const imported = external.filter(eligible);
     const candidates = fromAgent && !cwd || (input.source && input.source !== "dsh") ? [] :
       (await catalog(signal)).filter(row => row.id !== current && (!fromAgent || row.project === cwd) && eligible(row));
     const bounded = await titles(fromAgent ? candidates.slice(0, dshLimit) : candidates, signal);
     if (!fromAgent) {
-      const groups = imported.map(row => searchSession(row, query)).filter(Boolean);
+      const groups = [];
+      let externalSkipped = 0;
+      for (const row of imported) {
+        signal?.throwIfAborted();
+        try {
+          const group = searchSession(row.local ? await local.read(row.id, signal) : row, query);
+          if (group) groups.push(group);
+        } catch { signal?.throwIfAborted(); externalSkipped++; }
+      }
       let dshScanned = 0;
       let dshSkipped = 0;
       for (let i = 0; i < bounded.length; i += 6) {
@@ -121,7 +149,7 @@ export async function apply(ctx) {
       groups.sort((a, b) => b.score - a.score || byDate(a, b));
       const offset = pageOffset(input.offset);
       return { groups: groups.slice(offset, offset + pageSize).map(({ score, ...group }) => group),
-        total: groups.length, dshScanned, dshSkipped, importsScanned: imported.length };
+        total: groups.length, dshScanned, dshSkipped, externalSkipped, importsScanned: imported.length - externalSkipped };
     }
     const recent = [];
     let skipped = 0;
@@ -207,11 +235,11 @@ export async function apply(ctx) {
   }
 
   const memoryIds = z.array(z.string().min(1).max(4096)).min(1).max(20);
-  const readTranscript = row => row.source === "dsh" ? readDsh(row) : row;
-  const readHistory = row => row.source === "dsh" ? readDsh(row, true) : row;
+  const readTranscript = row => row.local ? local.read(row.id) : row.source === "dsh" ? readDsh(row) : row;
+  const readHistory = row => row.local ? local.read(row.id) : row.source === "dsh" ? readDsh(row, true) : row;
 
   async function listCandidates(input, data, signal) {
-    const rows = [...await catalog(signal), ...data.sessions].filter(row =>
+    const rows = [...await catalog(signal), ...await externalRows(data)].filter(row =>
       (!input.source || row.source === input.source) && (!input.sessionId || row.id === input.sessionId)).sort(byDate);
     const offset = pageOffset(input.offset);
     const page = await titles(rows.slice(offset, offset + pageSize), signal);
@@ -240,7 +268,7 @@ export async function apply(ctx) {
     if (confirm && !/^[a-f0-9]{64}$/u.test(input.previewId ?? ""))
       throw Error("请先预览要发送的原文。");
     const ids = new Set(parsed.data);
-    const rows = [...await catalog(signal), ...data.sessions].filter(row => ids.has(row.id)).sort(byDate);
+    const rows = [...await catalog(signal), ...await externalRows(data)].filter(row => ids.has(row.id)).sort(byDate);
     if (rows.length !== ids.size) throw Error("有选中的会话已不存在，请重新选择。");
     const candidates = await titles(rows, signal);
     const batch = await collectChanges(candidates, recap.seen, readHistory, signal, { userOnly: true });
@@ -248,7 +276,7 @@ export async function apply(ctx) {
     const previewId = fingerprintBatch(batch.refs, ids, selection, [recap.updatedAt, related]);
     if (confirm && previewId !== input.previewId) throw Error("会话内容或模型已变化，请重新预览本批。");
     const external = [...batch.refs.values()].some(row => row.source !== "dsh");
-    if (confirm && external && input.includeExternal !== true) throw Error("请确认允许将所选导入摘录发送给模型。");
+    if (confirm && external && input.includeExternal !== true) throw Error("请确认允许将所选外部会话摘录发送给模型。");
     return { ...batch, previewId, external, related };
   }
 
@@ -267,7 +295,7 @@ export async function apply(ctx) {
       else {
         const dsh = await catalog(signal);
         const paths = [...new Set(dsh.map(row => row.project).filter(Boolean))];
-        const external = input.includeExternal === true ? data.sessions : [];
+        const external = input.includeExternal === true ? await externalRows(data) : [];
         const rows = [...dsh, ...external].filter(row => projectMatches(project, paths, row)).sort(byDate);
         if (!rows.length) throw Error("所选项目没有可用会话。");
         const candidates = await titles(rows, signal);
@@ -313,7 +341,7 @@ export async function apply(ctx) {
     let citation;
     if (personal && op === "create" && input.ref) {
       const { sessionId, position } = input.ref;
-      const source = data.sessions.find(row => row.id === sessionId) ??
+      const source = await externalById(data, sessionId) ??
         (await titles((await catalog(signal)).filter(row => row.id === sessionId), signal))[0];
       const transcript = source && await readHistory(source);
       const message = transcript?.messages.find((m, i) => (m.position ?? i + 1) === position);
@@ -422,9 +450,12 @@ export async function apply(ctx) {
             return true;
           });
         } else if (typeof op === "string" && /^(?:memory|recap)-/.test(op)) value = await recapRequest(input, request.signal);
+        else if (op === "rescan") value = (await local.list(true)).revision;
         else if (op === "list") {
           const data = domain.global.get();
-          const rows = [...data.sessions.map(summary), ...await catalog(request.signal)].sort(byDate);
+          const snapshot = await local.list();
+          const external = await externalRows(data, snapshot);
+          const rows = [...external.map(row => row.local ? row : summary(row)), ...await catalog(request.signal)].sort(byDate);
           const projects = [...new Set(rows.map(row => row.project).filter(Boolean))].sort();
           const dshProjects = [...new Set(rows.filter(row => row.source === "dsh").map(row => row.project).filter(Boolean))];
           const recapProjects = projects.filter(project => dshProjects.includes(project) || !dshProjects.some(path =>
@@ -442,7 +473,7 @@ export async function apply(ctx) {
           value = {
             rows: (await titles(filtered.slice(offset, offset + pageSize), request.signal)).map(row =>
               ({ ...row, processed: processed.get(row.id) ?? 0 })),
-            total: filtered.length, counts, projects, recapProjects,
+            total: filtered.length, counts, projects, recapProjects, localDirectories: snapshot.statuses, localRevision: snapshot.revision,
             defaultProject: rows.find(row => row.source === "dsh" && row.project)?.project ?? recapProjects[0],
             overall: rows.length, saved: rows.filter(row => Object.hasOwn(data.saved ?? {}, row.id)).map(row => row.id),
             includeImports: data.includeImports, dshAvailable: !!sessionQuery,
@@ -452,7 +483,10 @@ export async function apply(ctx) {
           if (typeof input.id === "string" && input.id.startsWith("dsh:")) {
             const [match] = await titles((await catalog(request.signal)).filter(row => row.id === input.id), request.signal);
             if (match) row = await readHistory(match);
-          } else row = domain.global.get().sessions.find(row => row.id === input.id);
+          } else {
+            const match = await externalById(domain.global.get(), input.id);
+            if (match) row = await readHistory(match);
+          }
           if (!row) throw Error("会话已不存在。");
           if (op.startsWith("summary-")) {
             const selection = model();
@@ -533,7 +567,7 @@ export async function apply(ctx) {
           (input.note === null || typeof input.note === "string" && input.note.length <= 2000)) {
           value = await write(async () => {
             const data = domain.global.get();
-            const exists = data.sessions.some(row => row.id === input.id) ||
+            const exists = await externalById(data, input.id) ||
               (input.id.startsWith("dsh:") && (await catalog(request.signal)).some(row => row.id === input.id));
             if (!exists) throw Error("会话已不存在。");
             const saved = { ...data.saved };
