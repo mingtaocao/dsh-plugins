@@ -1,6 +1,6 @@
 {
   "name": "dsh-personal-memory",
-  "version": "2.5.1",
+  "version": "2.7.0",
   "private": true,
   "type": "module",
   "description": "Local session library and on-demand recall for DeepSeek Harness",
@@ -10,6 +10,8 @@
   },
   "files": [
     "index.js",
+    "distill.js",
+    "skills/dsh-extract-memory",
     "history.js",
     "local.js",
     "read-index.js",

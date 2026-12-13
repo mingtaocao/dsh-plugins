@@ -1,3 +1,4 @@
+import { tagVocabulary, distillationRows, recordSchema, prepareDistillation, validPrefix, distill } from "./distill.js";
 import { investigations } from "./investigation.js";
 import { prepareSynthesis, synthesize, synthesisSchema } from "./synthesis.js";
 import { buildKnowledge, questionMatcher, citedAnswer } from "./knowledge.js";
@@ -17,6 +18,8 @@ import { checkDuplicates, relatedCards, bundleSchema, approveRecap, collectChang
 export const inject = ["storageDomain", "connection"];
 const route = "/api/dsh-personal-memory";
 const stateSchema = z.object({
+  distilled:z.record(z.string(),recordSchema).optional(),
+  distilledOnce:z.boolean().optional(),
   dismissed: z.array(z.string().length(64)).max(1000).optional(),
   savedTopics: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
   automatic: z.object({ sources: z.array(z.enum(["dsh", ...imports])), provider: z.string(), model: z.string() }).optional(),
@@ -293,6 +296,63 @@ export async function install(ctx, local, store) {
     },
     read:(row,signal)=>row.local ? local.read(row.id,signal) : readHistory(row),
   });
+  // A plan binds the UI confirmation to the selected model and exact set of sessions.
+  let plan;
+  async function extractSessions(input,signal) {
+    const selection=model();
+    if(!selection) throw Error("请先配置默认模型。");
+    const provider=selection.provider, name=selection.model;
+    if(input.op==="distill-plan") {
+      if(plan?.busy) throw Error("正在提炼，请稍后再试。");
+      const data=domain.global.get();
+      const rows=input.id ? [input.id.startsWith("dsh:") ?
+        (await catalog(signal)).find(r=>r.id===input.id) : await externalById(data,input.id)].filter(Boolean) :
+        [...await catalog(signal),...await externalRows(data)];
+      if(!rows.length) throw Error("没有可提炼的会话。");
+      signal.throwIfAborted();
+      const pending=new Map(rows.map(r=>[r.id,r]));
+      const recent=!input.id && !!data.distilledOnce;
+      plan={pending,recent,all:!input.id,provider,name,key:randomUUID()};
+      return {key:plan.key,ids:[...pending.keys()],provider,name,recent};
+    }
+    const job=plan;
+    const match=job?.pending.get(input.id);
+    if(!match || job.busy || input.key!==job.key || job.name!==name || job.provider!==provider)
+      throw Error("计划已变化，请重新确认。");
+    job.busy=true;
+    try {
+      const current=async()=>{
+        if(match.source==="dsh" || match.local) return readHistory(match);
+        const row=domain.global.get().sessions.find(r=>r.id===match.id);
+        if(!row) throw Error("原会话已删除。");
+        return row;
+      };
+      const row=await current();
+      const saved=domain.global.get().distilled?.[match.id];
+      const batch=prepareDistillation(row,!job.all&&saved?.summary&&!saved.tags?undefined:saved,job.recent);
+      let result;
+      if(batch) {
+        batch.input.knownTopics=tagVocabulary(domain.global.get().distilled,row);
+        const timeout=AbortSignal.any([signal,AbortSignal.timeout(110000)]);
+        result=await distill(ctx.get("llm"),selection,row,batch,timeout);
+        timeout.throwIfAborted();
+        if(!validPrefix(await current(),result)) throw Error("原会话发生变化，请重试。");
+      }
+      const done=!batch?.remaining;
+      const complete=done && job.pending.size===1 && job.all;
+      if(result || complete) await write(async()=>{
+        signal.throwIfAborted();
+        const data=domain.global.get();
+        if(plan!==job || checksum(data.distilled?.[match.id]??null)!==checksum(saved??null))
+          throw Error("提炼进度已变化，请刷新。");
+        await domain.global.set({...data,...(complete && {distilledOnce:true}),
+          ...(result && {distilled:{...data.distilled,[match.id]:result}})});
+      });
+      if(done) job.pending.delete(input.id);
+      if(!job.pending.size) plan=null;
+      return {done,skipped:!batch,remaining:batch?.remaining||0};
+    } finally {job.busy=false;}
+  }
   const synthJobs = new Map();
   function cancelSyntheses() {
     questions.clear();
@@ -423,7 +483,7 @@ export async function install(ctx, local, store) {
   function autoStatus() {
     const selection = model();
     const saved = domain.global.get().automatic;
-    return { synthesized: domain.global.get().syntheses?.length ?? 0, cached: domain.global.get().analyses?.length ?? 0, sources: saved?.sources ?? [], model: selection?.model, provider: selection?.provider,
+    return { distilled:Object.keys(domain.global.get().distilled??{}).length, synthesized: domain.global.get().syntheses?.length ?? 0, cached: domain.global.get().analyses?.length ?? 0, sources: saved?.sources ?? [], model: selection?.model, provider: selection?.provider,
       paused: !!saved?.sources.length && (saved.model !== selection?.model || saved.provider !== selection?.provider) };
   }
 
@@ -726,6 +786,13 @@ export async function install(ctx, local, store) {
         op = input.op;
         let value;
         if (op === "synthesis-preview" || op === "synthesis-generate") value = await synthesisRequest(input,request.signal);
+        else if (op==="distill-list") {
+          const data=domain.global.get();
+          const rows=[...await catalog(request.signal),...await externalRows(data)];
+          value={incremental:!!data.distilledOnce,
+            rows:await distillationRows(rows,data.distilled,readHistory,timeline.cached,request.signal)};
+        }
+        else if (op==="distill-plan" || op==="distill-step") value=await extractSessions(input,request.signal);
         else if (op === "desk") value = await desk(input,request.signal);
         else if (typeof op==="string" && op.startsWith("qa-")) value=await questions.run(input,request.signal);
         else if (op === "question" || op === "answer") value = await historyAnswer(input,request.signal);
@@ -750,7 +817,8 @@ export async function install(ctx, local, store) {
           value = await write(async () => {
             autoController?.abort();
             cancelSyntheses();
-            await domain.global.set({ ...domain.global.get(), analyses: [], syntheses: [], automatic: undefined });
+            plan=null;
+            await domain.global.set({ ...domain.global.get(), distilled:{}, distilledOnce:false, analyses: [], syntheses: [], automatic: undefined });
             return autoStatus();
           });
         }
@@ -801,6 +869,7 @@ export async function install(ctx, local, store) {
             if (generating.size || input.revision !== revision) throw Error("数据正在变化，请重新预览。");
             autoController?.abort();
             cancelSyntheses();
+            plan=null;
             await domain.global.set(partial ? { ...current, ...knowledge(data), allowRecall: false } : data);
             if (!partial) {
               await local.reset?.();
@@ -893,7 +962,7 @@ export async function install(ctx, local, store) {
             overall: rows.length, saved: rows.filter(row => favorite(data.saved?.[row.id])).map(row => row.id),
             includeImports: data.includeImports, dshAvailable: !!sessionQuery,
           };
-        } else if (["open", "personal-matches", "session-overview", "summary-preview", "summary-generate"].includes(op)) {
+        } else if (["open", "open-context", "personal-matches", "session-overview", "summary-preview", "summary-generate"].includes(op)) {
           let row;
           if (typeof input.id === "string" && input.id.startsWith("dsh:")) {
             const [match] = await titles((await catalog(request.signal)).filter(row => row.id === input.id), request.signal);
@@ -915,6 +984,16 @@ export async function install(ctx, local, store) {
             const result = batch.cached ? prior : await analyze(ctx.get("llm"), selection, row, batch, signal, prior);
             if (!batch.cached) await storeAnalysis(result, prior);
             return Response.json({ ok: true, value: result });
+          }
+          if (op==="open-context") {
+            // Center the window on the original event, even across page
+            // boundaries and gaps in event numbers. No dashboard processing.
+            const at=row.messages.findIndex((m,i)=>(m.position??i+1)===input.position);
+            const start=Math.max(0,at-2);
+            const rows=at<0?[]:row.messages.slice(start,at+3).map((m,i)=>({
+              position:m.position??start+i+1,role:m.role,text:m.text.slice(0,32000),clipped:m.text.length>32000
+            }));
+            return Response.json({ok:true,value:{title:row.title,rows}});
           }
           const info = sessionOverview(row);
           info.related = relatedCards(domain.global.get().memory?.cards ?? [],
@@ -970,7 +1049,9 @@ export async function install(ctx, local, store) {
             if (!data.sessions.some(row => row.id === input.id)) return;
             delete saved[input.id];
             timeline.remove(input.id);
-            return domain.global.set({ ...data, saved, syntheses: [], analyses: data.analyses?.filter(a => a.id !== input.id), sessions: data.sessions.filter(row => row.id !== input.id) });
+            const distilled={...data.distilled};
+            delete distilled[input.id];
+            return domain.global.set({ ...data, distilled, saved, syntheses: [], analyses: data.analyses?.filter(a => a.id !== input.id), sessions: data.sessions.filter(row => row.id !== input.id) });
           });
           value = true;
         } else if (op === "save" && typeof input.id === "string" &&

@@ -114,7 +114,7 @@ export function investigations(env) {
   }
   async function run(input,requestSignal) {
     const op=input.op;
-    if (op==="qa-context") return suggestContexts(env,scopeSchema.parse(input),requestSignal);
+    if (op==="qa-context") return suggestContexts(env,{...scopeSchema.parse(input),timeline:input.timeline===true},requestSignal);
     if (op==="qa-cancel") { drop(input.id); return true; }
     if (op==="qa-local" || op==="qa-start") {
       const scope=scopeSchema.parse(input);

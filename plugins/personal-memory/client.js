@@ -539,17 +539,24 @@ window.__ModuleLoader__.load({
     function Context({ citation, close }) {
       const dialog = useRef(null);
       useEffect(() => { dialog.current.showModal(); }, []);
-      const result = useRequest("open", { id: citation.sessionId, position: citation.position });
+      const result = useRequest("open-context", { id: citation.sessionId, position: citation.position });
       const rows = result.value?.rows ?? [];
       const index = rows.findIndex(row => row.position === citation.position);
+      useEffect(()=>{
+        if(index>=0) {
+          const hit=dialog.current.querySelector("[data-hit=true]");
+          (hit?.querySelector("mark")||hit)?.scrollIntoView({block:"center"});
+        }
+      },[index]);
       return h("dialog", { className: "dpm-dialog", ref: dialog, onClose: close, "aria-label": "出处上下文" },
         h("button", { onClick: close }, "返回"),
         h("h2", null, result.value?.title || citation.title || "原文"),
-        result.loading ? "读取中…" : index < 0 ? "原消息已不可用" :
+        result.loading ? "读取中…" : result.error || (index < 0 ? "原消息已不可用" :
           rows.slice(Math.max(0, index - 2), index + 3).map(row =>
             h("section", { key: row.position, className: "dpm-message", "data-hit": row.position === citation.position },
               h("strong", null, row.role === "user" ? "你" : "助手", " #", row.position),
-              h("div", { className: "dpm-message-text" }, row.text, row.clipped && "…"))));
+              h("div", { className: "dpm-message-text" },
+                h(Highlight,{text:row.text,query:citation.highlight}),row.clipped && "…")))));
     }
 
     function SessionOverview({ info, open, id }) {
@@ -694,13 +701,13 @@ window.__ModuleLoader__.load({
         h("div", { className: "dpm-row" },
           h("button", { disabled: busy || !chosen.length || !settings.model, onClick: () => save(chosen) }, "确认授权"),
           settings.sources.length > 0 && h("button", { disabled: busy, onClick: () => save([]) }, "停止自动分析")),
-        h("button", { disabled: busy || (!settings.cached && !settings.synthesized), onClick: async () => {
+        h("button", { disabled: busy || (!settings.cached && !settings.synthesized && !settings.distilled), onClick: async () => {
           if (!window.confirm("停止自动分析并清空所有 AI 摘要与跨会话归纳？已确认记忆和原始会话将保留。")) return;
           wait(true);
           try { update(await call("clear-analyses")); choose([]); }
           catch (error) { report(error.message); }
           finally { wait(false); }
-        } }, "清空 AI 缓存（摘要 " + settings.cached + " · 归纳 " + (settings.synthesized||0) + "）"),
+        } }, "清空 AI 缓存（搜索摘要 " + (settings.distilled||0) + " · 摘要 " + settings.cached + " · 归纳 " + (settings.synthesized||0) + "）"),
         problem && h("p", {role:"alert"}, problem));
     }
 
@@ -1542,21 +1549,350 @@ window.__ModuleLoader__.load({
     // Render matching excerpts synchronously while fresh results are in flight.
     // Keep only a few recent searches, scoped to this mounted home screen.
     function instantMatches(cache,text) {
-      const needle=text.normalize("NFKC").toLowerCase();
+      const words=text.normalize("NFKC").toLowerCase().split(/\s+/);
       const matches=new Map();
       for(const entry of cache) {
         if(Date.now()-entry.at>15000) continue;
         for(const row of entry.matches) {
-          if(!matches.has(row.sessionId) && row.turns.some(m=>m.text.normalize("NFKC").toLowerCase().includes(needle)))
-            matches.set(row.sessionId,row);
+          if(matches.has(row.sessionId)) continue;
+          if(row.summary) {
+            const body=[row.summary,...(row.tags?.flatMap(t=>[t.name,...t.aliases])||[]),...row.items.flatMap(i=>[i.title,i.detail,i.action,...i.keywords,...i.questions])].join(" ").normalize("NFKC").toLowerCase();
+            if(words.every(w=>body.includes(w))) {
+              matches.set(row.sessionId,{...row,turns:[]});
+              if(matches.size===6) break;
+              continue;
+            }
+          }
+          const hits=[row,...(row.more||[])].filter(hit=>words.every(word=>
+            hit.turns.some(m=>m.text.normalize("NFKC").toLowerCase().includes(word))));
+          if(hits.length) matches.set(row.sessionId,{...row,...hits[0],more:hits.slice(1)});
           if(matches.size===6) break;
         }
         if(matches.size===6) break;
       }
-      return matches.size?{matches:[...matches.values()],tokens:[text]}:null;
+      return matches.size?{matches:[...matches.values()],tokens:words}:null;
     }
+    const keywordKey=word=>word.normalize("NFKC").toLowerCase().trim().replace(/\s+/g," ");
+    const boardTime=at=>Date.parse(at)||0;
+    const boardDay=at=>boardTime(at)?new Date(at).toLocaleDateString("zh-CN"):"时间未知";
+    function tagStats(rows) {
+      const groups=new Map();
+      for(const r of rows) {
+        const words=r.tags?.map(t=>t.name)||["未归类"];
+        for(const word of words) {
+          const key=keywordKey(word);
+          if(!groups.has(key)) groups.set(key,{key,word,all:new Set(),days:new Set()});
+          const g=groups.get(key);
+          g.all.add(r.sessionId);
+          if(boardTime(r.at)) g.days.add(boardDay(r.at));
+        }
+      }
+      return [...groups.values()].sort((a,b)=>b.all.size-a.all.size||b.days.size-a.days.size||a.word.localeCompare(b.word));
+    }
+
+    function boardStats(rows,now=Date.now()) {
+      const groups=new Map(),actions=new Map(),projects=new Map(),achievements=[];
+      const recent=at=>boardTime(at)>=now-7*86400000 && boardTime(at)<=now;
+      const sessions=rows.filter(row=>row.summary).sort((a,b)=>boardTime(b.at)-boardTime(a.at));
+      for(const row of sessions) {
+        projects.set(row.project,(projects.get(row.project)||0)+1);
+        for(const item of row.items) {
+          if(item.kind==="成果") achievements.push({row,item});
+          if(item.action && item.basis!=="待核实" && !item.conflictsWith && boardTime(item.at)) {
+            const key=keywordKey(item.action);
+            if(!actions.has(key)) actions.set(key,{key,word:item.action,all:new Set(),days:new Set()});
+            const action=actions.get(key);
+            action.all.add(row.sessionId);
+            action.days.add(boardDay(item.at));
+          }
+          for(const word of item.keywords) {
+            const key=keywordKey(word);
+            if(!key || ["项目","优化","工作","用户","助手","会话"].includes(key)) continue;
+            if(!groups.has(key)) groups.set(key,{key,word,all:new Set(),week:new Set(),days:new Set(),projects:new Set()});
+            const g=groups.get(key);
+            g.all.add(row.sessionId);
+            if(recent(item.at)) g.week.add(row.sessionId);
+            if(boardTime(item.at)) g.days.add(boardDay(item.at));
+            if(row.project) g.projects.add(row.project);
+          }
+        }
+      }
+      const list=[...groups.values()];
+      const rank=(a,b)=>b.all.size-a.all.size||b.days.size-a.days.size||a.word.localeCompare(b.word);
+      return {sessions,projects,recent,
+        achievements:achievements.sort((a,b)=>boardTime(b.item.at)-boardTime(a.item.at)),
+        hot:list.filter(g=>g.week.size>=2).sort((a,b)=>b.week.size-a.week.size||rank(a,b)),
+        repeated:[...actions.values()].filter(g=>g.all.size>=2&&g.days.size>=2).sort(rank),
+        common:list.filter(g=>g.projects.size>=2).sort((a,b)=>b.projects.size-a.projects.size||rank(a,b))
+      };
+    }
+
+    function ExtractionBoard({version,open,extract,refresh}) {
+      const request=useRequest("distill-list",{version});
+      const [project,choose]=useState(null), [agent,select]=useState("");
+      const [showAll,expand]=useState(false);
+      const [tab,switchTab]=useState("activity"), [topic,filter]=useState(null);
+      const [limit,more]=useState(15);
+      const data=request.value;
+      if(!data) return h("div",{className:"dpm-row",role:"status"},request.error||"正在核对提炼记录…",
+        request.error&&h("button",{onClick:refresh},"重试"));
+      const rows=data.rows.filter(r=>r.status!=="empty");
+      const ignored=data.rows.length-rows.length;
+      const names=[...new Set(rows.map(r=>r.source))].sort();
+      const paths=[...new Set(rows.map(r=>r.project))].sort();
+      const label=projectLabels(paths);
+      const scoped=rows.filter(r=>(project===null||r.project===project)&&(!agent||agent===r.source));
+      const stats=boardStats(scoped);
+      const complete=list=>list.filter(r=>r.status==="done").length;
+      const done=complete(rows);
+      const last=rows.reduce((latest,r)=>Math.max(latest,boardTime(r.extractedAt)),0);
+      const waiting=scoped.filter(r=>r.status!=="done").sort((a,b)=>boardTime(b.at)-boardTime(a.at));
+      const empty=scoped.filter(r=>r.status==="done"&&!r.summary);
+      const topics=[
+        ["hot","近 7 天热点","至少两个会话提及",stats.hot,g=>g.week.size+" 个会话"],
+        ["repeated","反复做的事","跨天、跨会话记录的动作",stats.repeated,g=>g.days.size+" 天 · "+g.all.size+" 个会话"],
+        ["common","项目共性","多个项目使用相同关键词",stats.common,g=>g.projects.size+" 个项目"]
+      ];
+      function change(next,tag=null) {switchTab(next);filter(tag);more(15);}
+      const tags=tagStats(stats.sessions);
+      const current=topic?.kind==="tags"?tags.find(g=>g.key===topic.key):topic&&topics.find(([key])=>key===topic.kind)?.[3].find(g=>g.key===topic.key);
+      const activeTab=current?"activity":tab;
+      const buttons=[["activity","最近在做",stats.sessions.length],["results","产出记录",stats.achievements.length],
+        ["extracted","最近提炼",stats.sessions.length+empty.length],["waiting","待处理",waiting.length]];
+      let feed=stats.sessions;
+      if(current) feed=feed.filter(r=>(topic.kind==="hot"?current.week:current.all).has(r.sessionId));
+      else if(activeTab==="results") feed=stats.achievements;
+      else if(activeTab==="waiting") feed=waiting;
+      else if(activeTab==="extracted") feed=[...feed,...empty].sort((a,b)=>boardTime(b.extractedAt)-boardTime(a.extractedAt));
+      function entry(value) {
+        const row=value.row||value;
+        const title=label(row.project)||"未分配项目";
+        const meta=[sources[row.source]?.name||row.source,title];
+        if(value.item) {
+          const item=value.item;
+          return h("button",{key:row.sessionId+item.id,className:"pm-context-hit",
+            onClick:()=>open({sessionId:row.sessionId,title:row.title,full:true,position:item.refs[0]})},
+            h("small",null,[boardDay(item.at),...meta,item.basis,item.conflictsWith?"有冲突":""].filter(Boolean).join(" · ")),
+            h("strong",null,item.title),h("span",null,item.detail));
+        }
+        if(activeTab==="waiting"||!row.summary) {
+          const state={pending:"未提炼",partial:"有未处理消息",unavailable:"读取失败",done:"无有效记忆"}[row.status];
+          return h("div",{className:"pm-board-wait dpm-row pm-between",key:row.sessionId},
+            h("div",null,h("small",null,meta.join(" · ")," · ",state),
+              h("button",{className:"pm-link",onClick:()=>open({sessionId:row.sessionId,full:true,title:row.title})},
+                row.title||row.sessionId)),
+            row.status!=="done"&&h("button",{onClick:()=>extract({id:row.sessionId})},"单独提炼"));
+        }
+        const matched=i=>topic?.kind==="repeated"?
+          i.action&&keywordKey(i.action)===current.key&&i.basis!=="待核实"&&!i.conflictsWith&&boardTime(i.at):
+          i.keywords.some(k=>keywordKey(k)===current?.key)&&(topic?.kind!=="hot"||stats.recent(i.at));
+        const shown=current&&topic.kind!=="tags"?{...row,items:row.items.filter(matched)}:row;
+        const stamp=activeTab==="extracted"?(row.extractedAt?"提炼于 "+boardDay(row.extractedAt):"提炼时间未知"):boardDay(row.at);
+        return h(MemoryResult,{key:row.sessionId,row:shown,retag:()=>extract({id:row.sessionId}),open,highlight:current?.word||"",label:title,
+          stamp:stamp+" · "+shown.items.length+" 条"+(current?"相关":"")+"记忆"+(row.status==="partial"?" · 未提炼完":"")});
+      }
+      return h("section",{className:"pm-board"},
+        h("div",{className:"pm-board-top dpm-row pm-between"},
+          h("div",null,h("h2",null,"记忆提炼"),h("small",null,last?"上次提炼 "+new Date(last).toLocaleString("zh-CN"):"尚无提炼时间",
+            " · ",data.incremental?"增量检查最近 30 天":"首次批量覆盖全部历史")),
+          h("div",{className:"dpm-row"},h("button",{onClick:refresh},"刷新"),
+            h("button",{className:"dpm-primary",disabled:!rows.length,onClick:()=>extract({})},
+              data.incremental?"提炼全库增量":"开始全库提炼"))),
+        h("div",{className:"pm-progress-line"},
+          h("strong",null,"全库已完成 ",done," / ",rows.length," 个会话"),
+          h("progress",{value:done,max:rows.length||1,"aria-label":"全库提炼进度"}),
+          h("small",null,names.map(n=>{
+            const subset=rows.filter(r=>r.source===n);
+            return (sources[n]?.name||n)+" "+complete(subset)+"/"+subset.length;
+          }).join("　"),ignored?"　已忽略 "+ignored+" 个空会话":"")),
+        h("div",{className:"dpm-row pm-between"},
+          h("div",{className:"dpm-row"},
+            h("select",{"aria-label":"按项目查看",value:project===null?"":String(paths.indexOf(project)),
+              onChange:e=>{choose(e.target.value===""?null:paths[Number(e.target.value)]);change("activity");}},
+              h("option",{value:""},"全部项目"),paths.map((p,i)=>h("option",{key:p,value:i},label(p)||"未分配项目"))),
+            h("select",{"aria-label":"按 Agent 查看",value:agent,onChange:e=>{select(e.target.value);change("activity");}},
+              h("option",{value:""},"全部 Agent"),names.map(n=>h("option",{key:n,value:n},sources[n]?.name||n)))),
+          h("small",null,"当前范围 · ",complete(scoped)," / ",scoped.length," 个会话已完成",empty.length?" · "+empty.length+" 个无有效记忆":"")),
+        stats.sessions.length>0&&h("section",{className:"pm-facets"},
+          h("strong",null,"标签"),
+          h("div",{className:"dpm-row"},tags.length?tags.slice(0,showAll?tags.length:6).map(g=>h("button",{key:g.key,
+            "aria-pressed":current===g,onClick:()=>change("activity",current===g?null:{kind:"tags",key:g.key})},
+            g.word,h("small",null,g.all.size," 个会话 · ",g.days.size," 天"))):h("small",null,"暂无标签"),
+            tags.length>6&&h("button",{className:"pm-link",onClick:()=>expand(!showAll)},showAll?"收起":"全部 "+tags.length+" 个"))),
+        stats.sessions.length>0&&h("div",{className:"pm-board-grid"},
+          topics.map(([kind,name,hint,groups,count])=>h("section",{key:kind},
+            h("h3",null,name),h("small",null,hint),
+            groups.length?groups.slice(0,5).map(g=>h("button",{key:g.key,"aria-pressed":current===g&&topic.kind===kind,
+              onClick:()=>change("activity",current===g&&topic.kind===kind?null:{kind,key:g.key})},
+              h("span",null,g.word),h("small",null,count(g)))):h("p",null,kind==="repeated"?"暂无重复动作":"暂无符合条件的关键词")))),
+        stats.projects.size>1&&h("div",{className:"dpm-row pm-projects"},h("small",null,"活跃项目 · 有总结的会话数"),
+          [...stats.projects].sort((a,b)=>b[1]-a[1]).slice(0,5).map(([p,n])=>h("button",{key:p,title:p,
+            onClick:()=>{choose(p);change("activity");}},label(p)||"未分配项目"," · ",n))),
+        h("div",{className:"dpm-row pm-board-tabs"},buttons.map(([id,text,n])=>h("button",{key:id,
+          "aria-pressed":!current&&activeTab===id,onClick:()=>change(id)},text," ",n))),
+        current&&h("div",{className:"dpm-row"},h("strong",null,current.word," · ",feed.length," 个会话"),
+          h("small",null,topic.kind==="tags"?"按会话标签筛选":"展开仅显示相关记忆"),h("button",{className:"pm-link",onClick:()=>change("activity")},"清除筛选")),
+        !current&&activeTab==="results"&&h("small",null,"按成果条目列出，可能多次涉及同一产物。点开核对原文。"),
+        h("div",{className:"pm-board-feed"},feed.slice(0,limit).map(entry),
+          !feed.length&&h("p",null,!rows.length?"暂无会话，请先检查会话来源。":activeTab==="activity"&&waiting.length?
+            "还没有会话总结。可以从「待处理」选择一条会话试提炼。":"当前范围没有相关记录。"),
+          feed.length>limit&&h("button",{className:"pm-link",onClick:()=>more(limit+15)},"查看更多")));
+    }
+
+    function DistillDialog({id,close}) {
+      const dialog=useRef(null), controller=useRef(null);
+      const plan=useRequest("distill-plan",{id});
+      const [progress,set]=useState("");
+      const [busy,run]=useState(false);
+      useEffect(()=>{
+        dialog.current.showModal();
+        return ()=>controller.current?.abort();
+      },[]);
+      async function start() {
+        const {key,ids}=plan.value;
+        controller.current=new AbortController();
+        const {signal}=controller.current;
+        run(true);
+        let skipped=0,failed=0,error="";
+        for(const [i,id] of ids.entries()) {
+          let changed=false;
+          try {
+            while(!signal.aborted) {
+              set("检查会话 "+(i+1)+" / "+ids.length+" · "+id.split(":")[0]);
+              const step=await call("distill-step",{key,id},signal);
+              changed ||= !step.skipped;
+              if(step.done) break;
+            }
+            if(!changed) skipped++;
+          } catch(e) {failed++;error=e.message;}
+          if(signal.aborted) {set("已停止，已完成的进度已保存。");run(false);return;}
+        }
+        set("已提炼 "+(ids.length-skipped-failed)+" 个 · 跳过 "+skipped+" 个"+
+          (failed?" · 失败 "+failed+" 个。"+error:""));
+        run(false);
+      }
+      const p=plan.value;
+      return h("dialog",{className:"dpm-dialog",ref:dialog,onClose:close,"aria-label":"提炼搜索摘要"},
+        h("h2",null,id?"提炼此会话":"提炼搜索摘要"),
+        p?h("p",null,id?"仅处理当前会话。旧摘要缺少标签时会重新发送该会话全文。":p.recent?"仅检查最近 30 天有新消息的会话。":"首次全量处理历史会话，已完成的部分将跳过。",
+          "将检查 ",p.ids.length," 个会话。待提炼的原文、相关上下文和同项目标签及别名会发给 ",p.provider," / ",p.name,"，长会话可能多次调用并计费。"):
+          h("p",null,plan.error||"正在查看会话范围…"),
+        h("p",{role:"status"},progress),
+        h("div",{className:"dpm-row"},
+          busy?h("button",{onClick:()=>controller.current.abort()},"停止"):
+            h("button",{onClick:close},progress?"完成":"取消"),
+          p&&!busy&&!progress&&h("button",{onClick:start},"确认发送并提炼")));
+    }
+
+    function MemoryResult({row,open,highlight,label,stamp,retag}) {
+      const [expanded,toggle]=useState(false);
+      const groups=new Map();
+      const terms=highlight.toLowerCase().split(/\s+/).filter(Boolean);
+      const matches=text=>terms.some(term=>text.toLowerCase().includes(term));
+      function body(item) {
+        const hint=!matches(item.detail) && [item.title,item.action,...item.questions,...item.keywords].filter(Boolean).find(matches);
+        return h(React.Fragment,null,h(Highlight,{query:highlight,text:item.detail}),
+          hint&&h("small",{className:"pm-match-hint"},"匹配 · ",h(Highlight,{query:highlight,text:hint})));
+      }
+      for(const item of row.items) {
+        if(!groups.has(item.kind)) groups.set(item.kind,[]);
+        groups.get(item.kind).push(item);
+      }
+      const read=position=>open({sessionId:row.sessionId,title:row.title,position,highlight,full:true});
+      return h("article",{className:"pm-session-summary"},
+        h("button",{className:"pm-context-hit","aria-expanded":expanded,onClick:()=>toggle(!expanded)},
+          h("span",{className:"dpm-row"},sources[row.source]?h(Source,{id:row.source}):row.source,
+            h("small",null,stamp),h("small",{title:row.project},label||"未分配项目"),
+            row.tags?.filter(t=>!highlight||[t.name,...t.aliases].some(matches)).slice(0,3).map(t=>
+              h("small",{key:t.name,className:"pm-tag"},h(Highlight,{text:t.name,query:highlight}))),
+            h("span",{"aria-hidden":true,className:"pm-chevron"},expanded?"⌃":"⌄")),
+          h("strong",null,h(Highlight,{query:highlight,text:row.summary})),
+          row.turns.length>0&&h("small",{className:"pm-raw-hit"},h(Highlight,{query:highlight,text:row.turns[0].text}))),
+        expanded&&h("div",{className:"pm-summary-body"},
+          row.tags?h("section",null,h("strong",null,"标签"),
+            h("div",{className:"dpm-row"},row.tags.map(t=>h("span",{key:t.name,className:"pm-tag"},
+              h(Highlight,{text:[t.name,...t.aliases.filter(matches)].join(" · "),query:highlight}),
+              t.refs.map(n=>h("button",{className:"pm-link",key:n,onClick:()=>read(n),"aria-label":t.name+" 出处 #"+n},"#"+n)))))) :
+            retag&&h("button",{className:"pm-link",onClick:retag},"未归类 · 重新提炼此会话以补充标签"),
+          row.turns.length>0&&h("button",{className:"pm-link",onClick:()=>read(row.position)},"查看匹配原文 #"+row.position),
+          [...groups].map(([kind,items])=>h("section",{key:kind},h("strong",null,kind),
+            items.map(item=>h("div",{key:item.id,className:"pm-memo-line"},
+              h("button",{className:"pm-memo-detail",onClick:()=>read(item.refs[0]),title:"定位原文"},
+                body(item)),
+              h("small",null,item.basis,item.conflictsWith?" · 有冲突":""),
+              item.refs.map(n=>h("button",{className:"pm-link",key:n,onClick:()=>read(n),"aria-label":"查看原文 #"+n},"#"+n)))))),
+          h("button",{className:"pm-link",onClick:()=>read()},"查看完整会话（"+row.count+" 条消息） →")));
+    }
+
+    function SessionDialog({citation,close}) {
+      const dialog=useRef(null);
+      const [page,move]=useState({position:citation.position});
+      const result=useRequest("open",{id:citation.sessionId,...page});
+      const data=result.value;
+      useEffect(()=>{dialog.current.showModal();},[]);
+      useEffect(()=>{
+        if(!data) return;
+        dialog.current.scrollTop=0;
+        const hit=dialog.current.querySelector("[data-hit=true]");
+        (hit?.querySelector("mark")||hit)?.scrollIntoView({block:"center"});
+      },[data]);
+      return h("dialog",{className:"dpm-dialog pm-session",ref:dialog,onClose:close,"aria-label":"完整会话"},
+        h("div",{className:"dpm-row dpm-dialog-head"},h("button",{onClick:close},"返回"),
+          data&&h(Pager,{offset:data.offset,total:data.messages,move:offset=>move({offset})})),
+        h("h2",null,data?.title||citation.title),
+        result.error||(!data?"读取中…":data.rows.map(m=>h("section",{key:m.position,className:"dpm-message","data-hit":m.position===citation.position},
+          h("strong",null,m.role==="user"?"你":"助手"," #",m.position),
+          h("div",{className:"dpm-message-text"},h(Highlight,{text:m.text,query:citation.highlight}),m.clipped&&"…")))),
+        data&&h(Pager,{offset:data.offset,total:data.messages,move:offset=>move({offset})}));
+    }
+
+    function ContextTimeline({text,open,projects:available}) {
+      const [project,choose]=useState("");
+      const [limit,more]=useState(20);
+      const request=useRequest("qa-context",{query:text,timeline:true,project});
+      const data=request.value;
+      if(!data) return h("div",{className:"dpm-row"},h("small",{role:"status"},request.error||"正在查找更早的记录…"),
+        project && h("button",{className:"pm-link",onClick:()=>choose("")},"返回全部项目"));
+      const projects=[...new Set([...available,...data.events.map(e=>e.project)])];
+      const label=projectLabels(projects);
+      const events=data.events.filter(e=>!project||e.project===project);
+      const names=[...new Set(events.map(e=>sources[e.source]?.name||e.source))];
+      const stamp=e=>{
+        const date=new Date(e.at);
+        if(!Number.isFinite(date.getTime())) return "时间未知";
+        return (e.estimated?"会话时间 ":"")+date.toLocaleString("zh-CN",{
+          year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false
+        });
+      };
+      return h("div",{className:"pm-history-line"},
+        h("div",{className:"dpm-row pm-between"},
+          h("small",{role:"status"},events.length?"从早到晚 · "+events.length+" 段 · "+names.join("、"):"没有匹配记录"),
+          projects.length>1 && h("select",{"aria-label":"时间线项目",value:project,onChange:e=>{choose(e.target.value);more(20);}},
+            h("option",{value:""},"全部项目"),
+            projects.filter(Boolean).map(p=>h("option",{key:p,value:p},label(p))))),
+        data.partial && events.length>0 && h("small",null,"仅部分关键词匹配，请核对原文。"),
+        (data.clipped||data.unread>0||data.failed>0) && h("small",null,
+          [data.clipped?"长会话仅展示较早和较晚的匹配":null,
+           data.unread?data.unread+" 个候选会话未读":null,
+           data.failed?data.failed+" 个会话读取失败":null].filter(Boolean).join(" · ")),
+        events.slice(0,limit).map(e=>e.summary?h(MemoryResult,{key:e.sessionId,row:e,open,highlight:data.tokens.join(" "),
+          label:label(e.project),stamp:stamp(e)}):h("button",{className:"pm-context-hit",key:JSON.stringify([e.sessionId,e.position]),
+          onClick:()=>open({sessionId:e.sessionId,position:e.position,title:e.title,highlight:data.tokens.join(" ")}),
+          title:"查看原文及前后消息"},
+          h("span",{className:"dpm-row"},sources[e.source]?h(Source,{id:e.source}):e.source,h("small",null,stamp(e)),
+            h("small",{title:e.project},e.project?label(e.project):"未分配项目")),
+          h("span",{className:"pm-context-head"},h("strong",null,e.title)),
+          h(ContextTurns,{turns:e.turns,highlight:data.tokens.join(" ")}))),
+        events.length>limit && h("button",{className:"pm-link",onClick:()=>more(limit+20)},"显示接下来的记录"));
+    }
+    function ContextTurns({turns,highlight}) {
+      return turns.map((m,i)=>h("span",{key:i,className:"pm-context-turn"},
+        h("small",null,m.role==="user"?"你":"助手"),h("span",null,h(Highlight,{text:m.text,query:highlight}))));
+    }
+
     function ContextSearch({open,overview,showSources}) {
       const [query,edit]=useState(""),[committed,commit]=useState("");
+      const [timeline,showTimeline]=useState(false);
       const cache=useRef([]);
       const composing=useRef(false);
       const text=committed.trim();
@@ -1569,28 +1905,56 @@ window.__ModuleLoader__.load({
       },[request.value]);
       const result=active && (request.value || (request.loading && instantMatches(cache.current,text)));
       const empty=!overview.overall&&!overview.scan?.active;
-      return h("section",{className:"pm-context-search"},
+      function navigate(e) {
+        if(composing.current || e.nativeEvent?.isComposing || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+        const root=e.currentTarget;
+        const field=root.querySelector("input");
+        if(e.key==="Escape" && e.target!==field) {e.preventDefault();field?.focus();return;}
+        if(e.target.tagName==="SELECT" || !["ArrowDown","ArrowUp","Enter"].includes(e.key)) return;
+        if(e.key==="Enter" && e.target!==field) return;
+        const items=[...root.querySelectorAll(".pm-context-hit,summary")].filter(el=>el.getClientRects().length);
+        if(!items.length) return;
+        e.preventDefault();
+        if(e.key==="Enter") {items[0].click();return;}
+        const i=items.indexOf(e.target);
+        if(e.key==="ArrowUp") (i===0?field:items[i<0?items.length-1:i-1])?.focus();
+        else items[Math.min(i+1,items.length-1)].focus();
+      }
+      function excerpt(row,hit,lead) {
+        const highlight=result.tokens.join(" ");
+        return h("button",{key:hit.position,className:"pm-context-hit",
+          onClick:()=>open({sessionId:row.sessionId,position:hit.position,title:row.title,highlight}),
+          title:"查看原文及前后消息","aria-label":"查看上下文 · "+row.title+" #"+hit.position},
+          h("span",{className:"pm-context-head"},lead?h("strong",null,row.title):h("small",null,"#"+hit.position),
+            h("small",null,sources[row.source]?.name||row.source," · ",day(hit.at))),
+          h(ContextTurns,{turns:hit.turns,highlight}));
+      }
+      return h("section",{className:"pm-context-search",onKeyDown:navigate},
         h("h2",null,"搜索过去的对话"),
         empty ? h("button",{onClick:showSources},"检查会话来源") :
         h("form",{role:"search",onSubmit:e=>e.preventDefault()},
           h("input",{type:"search",value:query,maxLength:240,"aria-label":"搜索过去的对话",
             placeholder:"输入关键词，例如「插件」或「文章发布」",
             onCompositionStart:()=>{composing.current=true;},
-            onCompositionEnd:e=>{composing.current=false;commit(e.currentTarget.value);},
+            onCompositionEnd:e=>{composing.current=false;showTimeline(false);commit(e.currentTarget.value);},
             onChange:e=>{
-              edit(e.target.value);
+              edit(e.target.value);showTimeline(false);
               if(!composing.current && !e.nativeEvent?.isComposing) commit(e.target.value);
             }})),
-        !empty && !text && h("small",null,"输入后在下方显示相关原话和回复。仅查本机。"),
-        text && h("small",{role:"status"},request.error || (!result?"正在查找…":
-          !result.matches.length?(result.failed?"部分会话读取失败，暂未找到匹配。":"没找到相关对话，试试更短的关键词。"):
-          "相关对话"+(result.failed?" · 部分会话读取失败":""))),
-        result && result.matches.map(r=>h("button",{key:r.sessionId,className:"pm-context-hit",onClick:()=>open(r),
-          title:"查看原文及前后消息", "aria-label":"查看上下文 · "+r.title},
-          h("span",{className:"pm-context-head"},h("strong",null,r.title),
-            h("small",null,sources[r.source]?.name||r.source," · ",day(r.at))),
-          r.turns.map((m,i)=>h("span",{key:i,className:"pm-context-turn"},
-            h("small",null,m.role==="user"?"你":"助手"),h("span",null,h(Highlight,{text:m.text,query:result.tokens.join(" ")})))))));
+        !empty && !text && h("small",null,"仅查本机 · 空格分隔关键词 · ↑ ↓ 选择 · 回车展开或查看原文"),
+        text && h("div",{className:"dpm-row pm-between"},
+          h("small",{role:"status"},timeline?"相关时间线":request.error || (!result?"正在查找…":
+            !result.matches.length?(result.failed?"部分会话读取失败，暂未找到匹配。":"没找到相关对话，试试更短的关键词。"):
+            (result.partial?"部分关键词匹配":"相关对话")+(result.failed?" · 部分会话读取失败":""))),
+          (timeline||result?.matches?.length>0) && h("button",{className:"pm-link",onClick:()=>showTimeline(!timeline)},
+            timeline?"返回匹配结果":"查看时间线")),
+        timeline ? h(ContextTimeline,{key:text,text,open,projects:overview.projects||[]}) : result && result.matches.map(row=>row.summary?
+          h(MemoryResult,{key:text+":"+row.sessionId,row,open,highlight:result.tokens.join(" "),
+            label:projectName(row.project),stamp:day(row.at)}):h("article",{key:text+":"+row.sessionId},
+          excerpt(row,row,true),
+          !!row.more?.length && h("details",null,
+            h("summary",null,"同一会话还有 "+row.more.length+" 段相关对话"),
+            row.more.map(hit=>excerpt(row,hit,false))))));
     }
 
     function AskHistory({open,projects,browse,create,returnAnswer,overview,showSources}) {
@@ -2156,12 +2520,7 @@ window.__ModuleLoader__.load({
     function Workspace({ openDsh, restored }) {
       const [view, setView] = useState("home");
       const [note, output] = useState(null);
-      const sections = [
-        [["home","首页"]], [["library","全部会话"]],
-        [["memory","我的知识"],["queue","待整理"],["routines","复用与自动化"],["discover","智能发现"],["extract","提炼会话"]],
-        [["topics","研究专题"],["recap","项目空间"],["cases","问题与后续"]],
-        [["review","回顾"],["overview","工作概览"],["profile","周期对比"],["about","关于我"]]
-      ];
+      const sections = [[["home","首页"]],[["library","全部会话"]],[["distill","记忆提炼"]]];
       const activeGroup = sections.find(group => group.some(([id]) => id===view));
       const panel = useRef(null);
       React.useLayoutEffect(() => { panel.current.scrollTop = 0; }, [view]);
@@ -2319,6 +2678,7 @@ window.__ModuleLoader__.load({
           if (element?.isConnected) element.focus({ preventScroll: true });
         }
       }, [selected, view]);
+      const [extractTarget,extractToSearch]=useState(null);
       const [citation, openEvidence] = useState(null);
       function browse(input = {}) {
         resetSelection(); setSource(input.source || ""); setProject(input.project || ""); setSaved(false); setNoted(false);
@@ -2367,7 +2727,8 @@ window.__ModuleLoader__.load({
 
       return h("section", { className: "dpm", ref: panel },
         h("style", null, css),
-        citation && h(Context, { citation, close: () => openEvidence(null) }),
+        extractTarget && h(DistillDialog,{id:extractTarget.id,close:()=>{extractToSearch(null);refresh();}}),
+        citation && h(citation.full?SessionDialog:Context, { citation, close: () => openEvidence(null) }),
         h("datalist", { id: "dpm-paths" }, overview?.recapProjects?.map(path => h("option", { key: path, value: path }))),
         h("header", { className: "dpm-header dpm-row" },
           h("div", null, h("h1", null, "个人记忆")),
@@ -2383,8 +2744,6 @@ window.__ModuleLoader__.load({
         h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },
           sections.map(group => h("button",{ key:group[0][0], "aria-pressed":activeGroup===group,
             onClick:()=>setView(group[0][0]) },group[0][1],group[0][0]==="library" && overview && h("small",null,overview.overall)))),
-        activeGroup?.length>1 && h("div",{className:"dpm-row","aria-label":"子视图"},
-          activeGroup.map(([id,label])=>h("button",{key:id,"aria-pressed":view===id,onClick:()=>setView(id)},label))),
         note && h(Note,{...note, close:()=>output(null)}),
         ["topics","cases","review","about","queue","routines"].includes(view) &&
           h(Desk,{key:view,view,version:version+dayKey,open:openEvidence,create:insights.create,navigate:setView,output}),
@@ -2399,6 +2758,7 @@ window.__ModuleLoader__.load({
         view === "discover" && h(Discoveries, insights),
         view === "profile" && h(Profile, { version, open: openEvidence,
           project: path => { setRecapProject(path); setView("recap"); } }),
+        view === "distill" && h(ExtractionBoard,{version,refresh,extract:extractToSearch,open:openEvidence}),
         view === "home" && (overview ? h(ContextSearch,{key:version,overview,open:openEvidence,showSources:()=>setImportSource("chatgpt")}) :
           h("p",null,library.error || "正在读取会话…")),
         view === "ask" && (overview ? h(AskHistory,{open:openEvidence,create:insights.create,returnAnswer,projects:overview.projects,browse,
@@ -2487,6 +2847,7 @@ window.__ModuleLoader__.load({
                   sourceLink && h("a", { className: "dpm-button", href: sourceLink, target: "_blank", rel: "noreferrer" }, "打开原会话 ↗"),
                   h("button", { disabled: busy, "aria-pressed": favorite,
                     onClick: () => saveAnnotation({ favorite: !favorite }) }, favorite ? "★ 已收藏" : "☆ 收藏"),
+                  h("button",{onClick:()=>extractToSearch({id:detail.id})},"提炼搜索摘要"),
                   !draft && h("button", { onClick: () => draftFor(detail.id, {
                     original: annotation?.note ?? "", text: annotation?.note ?? "" }) }, annotation?.note ? "编辑笔记" : "添加笔记"),
                   detail.source !== "dsh" && !detail.local && h("button", { disabled: busy, onClick: () => setAssignProject(detail.project) }, "设置项目"),
@@ -2894,12 +3255,55 @@ window.__ModuleLoader__.load({
       .dpm .pm-context-search input {width:100%;padding:14px 16px;font-size:16px;border-radius:14px}
       .dpm button.pm-context-hit {width:100%;display:grid;text-align:left;gap:7px;padding:12px;
         background:transparent;border:0;border-top:1px solid var(--pm-line);border-radius:0;white-space:normal}
-      .dpm button.pm-context-hit:hover {background:var(--pm-wash)}
+      .pm-history-line {display:grid;gap:10px;grid-template-columns:minmax(0,1fr)}
+      .pm-history-line select {max-width:100%}
+      .dpm .pm-history-line button.pm-context-hit {border-top:0;border-left:2px solid var(--pm-line);position:relative;padding-left:18px}
+      .pm-history-line .pm-context-hit::before {content:"";position:absolute;top:18px;left:-5px;width:8px;height:8px;border-radius:50%;background:var(--pm-accent)}
+      .pm-context-search article {min-width:0}
+      .pm-context-search summary {cursor:pointer;color:var(--pm-accent);font-size:12px;padding:4px 12px}
+      .pm-context-search details .pm-context-hit {padding-inline-start:24px}
+      .dpm button.pm-context-hit:focus-visible,.dpm button.pm-context-hit:hover {background:var(--pm-wash)}
       .pm-context-head {display:flex;align-items:baseline;gap:12px;justify-content:space-between;min-width:0}
       .pm-context-head strong {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}
       .pm-context-head small {flex:none}
       .pm-context-turn {display:grid;grid-template-columns:30px minmax(0,1fr);gap:6px;line-height:1.65;overflow-wrap:anywhere}
-      .pm-context-turn mark {color:inherit;background:color-mix(in srgb,#edbc30 30%,transparent);font-weight:600}
+      .pm-board {display:grid;grid-template-columns:minmax(0,1fr);gap:16px;width:min(100%,1040px);margin:10px auto 32px;align-content:start}
+      .pm-board-top h2 {font-size:20px;margin-bottom:4px}
+      .pm-progress-line {display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding:14px 16px;background:var(--pm-wash);border-radius:12px}
+      .pm-progress-line progress {accent-color:var(--pm-accent);flex:1;min-width:80px;max-width:100%;height:9px}
+      .pm-board select {max-width:100%;text-overflow:ellipsis}
+      .pm-board .dpm-row {min-width:0}
+      .pm-facets {display:grid;gap:10px;min-width:0}
+      .pm-facets button {padding:5px 9px;overflow-wrap:anywhere}
+      .pm-facets button small {margin-left:7px}
+      .pm-session-summary .pm-tag {background:var(--pm-wash);color:var(--pm-accent);padding:1px 6px;border-radius:6px}
+      .pm-board-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(235px,100%),1fr));gap:12px}
+      .pm-board-grid section {border:1px solid var(--pm-line);border-radius:12px;padding:14px;min-width:0}
+      .pm-board-grid h3 {margin:0;font-size:15px}
+      .pm-board-grid section>small {display:block;margin:2px 0 8px}
+      .pm-board-grid p,.pm-board-feed>p {color:var(--pm-muted);margin:14px 0}
+      .pm-board-grid button {width:100%;display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:6px;border:0;text-align:left}
+      .pm-board-grid button span,.pm-projects button,.pm-board-feed {overflow-wrap:anywhere}
+      .pm-board-grid button small {flex:none}
+      .pm-board-tabs button,.pm-projects button {padding:5px 10px}
+      .pm-board-wait {padding:12px 0;border-top:1px solid var(--pm-line)}
+      .pm-board-wait>div {display:grid;min-width:0;flex:1}
+      .pm-board-wait button.pm-link {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;text-align:left;padding:2px 0}
+      .pm-session-summary {overflow-wrap:anywhere;line-height:1.65}
+      .pm-session-summary:has([aria-expanded=true]) {background:var(--pm-wash)}
+      .pm-session-summary .pm-chevron {margin-left:auto;color:var(--pm-muted)}
+      .pm-session-summary .pm-raw-hit {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+      .pm-session-summary .pm-context-hit {grid-template-columns:minmax(0,1fr)}
+      .pm-summary-body {margin:0 12px 14px 18px;padding:4px 16px;border-left:2px solid var(--pm-line)}
+      .pm-summary-body section {margin:8px 0 14px}
+      .pm-summary-body section>strong {color:var(--pm-accent);font-size:12px}
+      .pm-match-hint {display:block;margin-top:3px}
+      .pm-memo-line {margin:6px 0}
+      .dpm button.pm-memo-detail {display:block;background:none;border:none;padding:2px 0;text-align:left;white-space:normal;line-height:1.65;overflow-wrap:anywhere}
+      .dpm button.pm-memo-detail:hover {color:var(--pm-accent)}
+      .pm-session .dpm-dialog-head {position:sticky;top:-20px;background:var(--pm-paper);padding:10px 0;z-index:1}
+      .pm-session .dpm-message[data-hit=true] {border-left:3px solid var(--pm-accent)}
+      .pm-session-summary mark,.pm-context-turn mark {color:inherit;background:color-mix(in srgb,#edbc30 30%,transparent);font-weight:600}
       .dpm .pm-settings {z-index:5}
       .pm-settings > div {display:grid;min-width:132px;box-shadow:0 8px 24px #0001}
       .pm-settings > div button {text-align:left}

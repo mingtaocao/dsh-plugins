@@ -351,3 +351,60 @@ test("typeahead filters prior turns immediately without showing stale or unrelat
   assert.equal(filter(cache,"文件对比").matches[0].turns[0].text,"文件对比");
   assert.equal(filter(cache,"文章"),null);
 });
+
+test("instant matches can promote a previously collapsed exchange without mixing turns",()=>{
+  let filter;
+  vm.runInNewContext(source.replace("    const css = ","    return instantMatches; const css = "),{
+    window:{__ModuleLoader__:{load(mod){filter=mod.factory(()=>({}));}}}
+  });
+  const matches=[{sessionId:"a",position:1,turns:[{text:"修复插件"}],more:[
+    {position:4,turns:[{text:"插件怎么了"},{text:"已经发布"}]}
+  ]}];
+  const cache=[{at:Date.now(),matches}];
+  assert.equal(filter(cache,"发布 插件").matches[0].position,4);
+  assert.equal(filter(cache,"发布 修复"),null);
+});
+
+test("dashboard separates current keywords, recurring work, cross-project overlap and individual outcomes",()=>{
+  let stats;
+  vm.runInNewContext(source.replace("    const css = ","    return boardStats; const css = "),{
+    window:{__ModuleLoader__:{load(mod){stats=mod.factory(()=>({}));}}}
+  });
+  const now=Date.parse("2026-12-13T09:00:00Z");
+  const row=(sessionId,project,days,word,action,basis="助手报告")=>{
+    const at=new Date(now-days*86400000).toISOString();
+    return {sessionId,project,at,summary:word,items:[{kind:"成果",basis,keywords:[word,word],action,at}]};
+  };
+  const first=row("codex:1","/a/test",0,"ＤＳＨ","检查搜索结果");
+  first.items.push({...first.items[0],kind:"决策"});
+  const second=row("claude:1","/b/test",1,"dsh","开发时间线");
+  const old=row("codex:2","/a/test",9,"dsh","检查搜索结果");
+  const sameDay=row("codex:3","",1,"other","开发时间线");
+  const uncertain=row("codex:4","",2,"other","开发时间线","待核实");
+  const result=stats([first,second,old,sameDay,uncertain],now);
+  assert.equal(result.hot.find(g=>g.key==="dsh").week.size,2);
+  assert.equal(result.repeated.length,1);
+  assert.equal(result.repeated[0].word,"检查搜索结果");
+  assert.equal(result.repeated[0].days.size,2);
+  assert.equal(result.common.length,1);
+  assert.equal(result.common[0].projects.size,2);
+  assert.equal(result.achievements.length,5);
+  assert.equal(result.sessions.at(-1).sessionId,"codex:2");
+  assert.equal(stats([first],now).hot.length,0);
+  assert.equal(stats([first,old],now).common.length,0);
+});
+
+test("session tags count unique sessions and dates without guessing labels for older summaries",()=>{
+  let stats;
+  vm.runInNewContext(source.replace("    const css = ","    return tagStats; const css = "),{
+    window:{__ModuleLoader__:{load(mod){stats=mod.factory(()=>({}));}}}
+  });
+  const first={sessionId:"a",at:"2026-12-11",tags:[{name:"个人记忆"},{name:"检索"},{name:"开发"}]};
+  const next={sessionId:"b",at:"2026-12-11",tags:[{name:"个人记忆"},{name:"博客"},{name:"开发"}]};
+  const rows=[first,next,{sessionId:"c",at:"2026-12-01"}];
+  const groups=stats(rows);
+  assert.equal(groups.length,5);
+  assert.equal(groups.find(t=>t.word==="个人记忆").all.size,2);
+  assert.equal(groups.find(t=>t.word==="开发").days.size,1);
+  assert.ok(groups.find(t=>t.word==="未归类").all.has("c"));
+});

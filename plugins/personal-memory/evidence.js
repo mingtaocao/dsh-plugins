@@ -1,3 +1,4 @@
+import { validPrefix, sessionTags } from "./distill.js";
 // Read-only evidence selection. Scores choose what to inspect, never what is true.
 import { digestOf, transcriptDigest } from "./insights.js";
 import { possibleHit } from "./read-index.js";
@@ -268,14 +269,20 @@ export async function verify(env,scope,refs,signal) {
   }
 }
 
-// Typeahead reads original turns only. The disposable index shortlists files,
-// never supplies display text or an inferred answer.
+// Only validated session summaries may augment the original messages.
+const itemText=i=>[i.title,i.detail,i.action,...i.keywords,...i.questions].join(" ");
 export async function suggestContexts(env,scope,signal) {
+  // Keep the literal phrase strongest. Also match words separated by
+  // punctuation, mixed scripts, or the separators in a package name.
   const topic=scope.query.replace(/做了|有哪些|哪些|什么|多少|做过|几个|我的|怎么|如何|哪里|上次|之前/g," ").trim();
-  const [tokens]=localTerms(topic.length>=2?topic:scope.query);
-  if(!tokens.length) return {matches:[],tokens,failed:0};
+  const literal=norm(topic.length>=2?topic:scope.query);
+  const [parts]=localTerms(literal);
+  if(!parts.length) return scope.timeline?{events:[],tokens:[],failed:0,unread:0}:{matches:[],tokens:[],failed:0};
+  const words=[...new Set(literal.match(/[a-z0-9+#]+|\p{Script=Han}+|[\p{L}\p{N}]+/gu)||[])].slice(0,16);
+  const tokens=[...new Set([literal,...words,...parts])].slice(0,48);
+  const timeline=scope.timeline===true;
   const terms=[tokens];
-  const {rows}=await env.snapshot(scope,signal,true);
+  const {rows,data}=await env.snapshot(scope,signal,true);
   const candidates=[];
   for(const row of rows) {
     signal.throwIfAborted();
@@ -283,16 +290,23 @@ export async function suggestContexts(env,scope,signal) {
     const cache=env.cached(row);
     const bits=cache?.bits && Buffer.from(cache.bits,"base64");
     const title=grade(row.title,terms).score;
-    const score=title+grade(cache?.outline?.title||"",terms).score;
+    const saved=data?.distilled?.[row.id];
+    const memoryText=saved?.summary && saved.project===row.project ?
+      [saved.summary,...(sessionTags(saved.tags)?.flatMap(t=>[t.name,...t.aliases])||[]),
+        ...saved.items.map(itemText)].join(" ") : "";
+    const memoryScore=grade(memoryText,terms).score;
+    const score=title+grade(cache?.outline?.title||"",terms).score+memoryScore;
     if(!score && bits && !tokens.some(t=>possibleHit(row,cache,t,bits))) continue;
-    const possiblePhrase=bits && possibleHit(row,cache,tokens[0],bits);
-    candidates.push({row,score:score+(possiblePhrase?30:0),at:row.at});
+    const possiblePhrase=bits && (possibleHit(row,cache,literal,bits) || (words.length && words.every(w=>possibleHit(row,cache,w,bits))));
+    candidates.push({row,saved,memoryText,memoryScore,score:score+(possiblePhrase?30:0),at:row.at});
   }
   const matches=[];
   let failed=0;
-  const shortlist=candidates.sort(byRank).slice(0,12);
-  const queryKey=same(scope.query);
-  async function inspect({row,score}) {
+  const shortlist=candidates.sort(byRank).slice(0,timeline?36:12);
+  const unread=candidates.length-shortlist.length;
+  let clipped=false;
+
+  async function inspect({row,score,saved,memoryText,memoryScore}) {
     signal.throwIfAborted();
     let doc;
     try {doc=await env.read(row,signal);}
@@ -300,29 +314,81 @@ export async function suggestContexts(env,scope,signal) {
     if(row.id!==doc.id || row.project!==doc.project) {failed++;return;}
     signal.throwIfAborted();
     const messages=doc.messages;
-    const ranks=messages.map(m=>usable(m.text)?grade(m.text,terms):null);
-    let best;
-    for(const [i,hit] of ranks.entries()) {
-      if(!hit?.score || same(messages[i].text)===queryKey) continue;
-      const partner=messages[i].role==="user"?i+1:i-1;
-      const pair=ranks[partner] && messages[partner].role!==messages[i].role;
-      const weight=hit.score+(pair?ranks[partner].score*0.7:0);
-      const exact=norm(messages[i].text).includes(tokens[0]);
-      if(!best || (exact && !best.exact) || (exact===best.exact && weight>=best.weight))
-        best={i,weight,exact,partner:pair?partner:i};
+    // Score the exchange as a unit. Search words can be in different
+    // messages, e.g. a product in the request and an error in the reply.
+    const hits=[];
+    for(let i=0;i<messages.length;i++){
+      if(!usable(messages[i].text)) continue;
+      const first=i;
+      if(messages[i].role==="user" && messages[i+1]?.role==="assistant" && usable(messages[i+1].text)) i++;
+      const pair=messages.slice(first,i+1);
+      const ranks=pair.map(m=>grade(m.text,terms));
+      if(!ranks.some(r=>r.score)) continue;
+      const normalized=pair.map(m=>norm(m.text));
+      const covered=words.filter(w=>normalized.some(t=>t.includes(w))).length;
+      const phrase=normalized.some(t=>t.includes(literal));
+      const exact=phrase || (words.length>0 && covered===words.length);
+      const center=ranks.length===2 && ranks[1].score>=ranks[0].score?1:0;
+      const weight=(phrase?25:0)+covered*15+ranks[center].score+(ranks[1-center]?.score||0)*0.7;
+      hits.push({first,center,weight,exact,ranks});
     }
-    if(!best) return;
-    const turns=[];
-    for(let i=Math.min(best.i,best.partner);i<=Math.max(best.i,best.partner);i++) {
-      const m=messages[i];
-      const text=m.text;
-      const length=i===best.i?200:125;
-      const start=Math.max(0,Math.min(ranks[i].anchor-50,text.length-length));
-      turns.push({role:m.role,text:(start?"…":"")+text.slice(start,start+length).trim()+(start+length<text.length?"…":"")});
+    const memo=validPrefix(doc,saved) && saved.summary ? saved : null;
+    const exactText=text=>norm(text).includes(literal) || (words.length && words.every(w=>norm(text).includes(w)));
+    const memoryExact=memo && exactText(memoryText);
+    const strength=memo ? memoryScore : 0;
+    if(!hits.length && !strength) return;
+    if(memo) {
+      const ranked=memo.items.map(item=>{
+        const body=itemText(item);
+        return {item,rank:grade(body,terms).score+(exactText(body)?1000:0)};
+      }).sort((a,b)=>b.rank-a.rank);
+      const raw=hits.sort((a,b)=>Number(b.exact)-Number(a.exact)||b.weight-a.weight)[0];
+      const rawOnly=raw && (raw.exact?!memoryExact:!strength);
+      const turns=[];
+      let position=ranked[0]?.item.refs[0]??messages[0]?.position??1;
+      if(rawOnly) {
+        const i=raw.first+raw.center;
+        position=messages[i].position??i+1;
+        const {role,text}=messages[i];
+        const start=Math.max(0,raw.ranks[raw.center].anchor-35);
+        turns.push({role,text:(start?"…":"")+text.slice(start,start+125)+(text.length>start+125?"…":"")});
+      }
+      matches.push({sessionId:row.id,project:row.project||"",source:row.source,position,turns,more:[],
+        title:row.title,at:row.at,count:messages.length,summary:memo.summary,tags:sessionTags(memo.tags),
+        items:ranked.map(({item})=>item),
+        exact:!!(memoryExact||raw?.exact),score:Math.max(raw?.weight||0,strength)+(memoryExact?60:0)+score*0.35});
+      return;
     }
-    const m=messages[best.i];
-    matches.push({sessionId:row.id,position:m.position??best.i+1,source:row.source,
-      title:usable(row.title)&&!row.title.startsWith("<")?row.title:turns[0].text.slice(0,44),at:m.at||row.at,turns,exact:best.exact,score:best.weight+score*0.35});
+    hits.sort((a,b)=>Number(b.exact)-Number(a.exact)||b.weight-a.weight||b.first-a.first);
+    const leadHit=hits[0];
+    if(timeline) {
+      // Preserve early evidence as well as the latest mentions in long chats.
+      const eligible=hits.filter(h=>h.exact===leadHit.exact).sort((a,b)=>a.first-b.first);
+      if(eligible.length>16) clipped=true;
+      hits.length=0;
+      hits.push(...(eligible.length>16?[...eligible.slice(0,8),...eligible.slice(-8)]:eligible));
+    }
+    const excerpts=[];
+    const seen=new Set();
+    for(const hit of hits) {
+      if((!timeline && excerpts.length===5) || hit.exact!==leadHit.exact) break;
+      const turns=hit.ranks.map((rank,j)=>{
+        const {role,text}=messages[hit.first+j];
+        const length=j===hit.center?200:125;
+        const start=Math.max(0,Math.min(rank.anchor-50,text.length-length));
+        return {role,text:(start?"…":"")+text.slice(start,start+length).trim()+(start+length<text.length?"…":"")};
+      });
+      const key=JSON.stringify(turns);
+      if(!timeline && seen.has(key)) continue;
+      seen.add(key);
+      const at=hit.first+hit.center;
+      const m=messages[at];
+      excerpts.push({position:m.position??at+1,at:m.at||row.at,estimated:!m.at,turns});
+    }
+    const [lead,...more]=excerpts;
+    matches.push({sessionId:row.id,project:row.project||"",source:row.source,...lead,more,
+      title:usable(row.title)&&!row.title.startsWith("<")?row.title:lead.turns[0].text.slice(0,44),
+      exact:leadHit.exact,score:leadHit.weight+score*0.35});
   }
   // Bound concurrent filesystem and host requests. A superseded query
   // must not schedule further reads even when a host read ignores abort.
@@ -333,5 +399,16 @@ export async function suggestContexts(env,scope,signal) {
   signal.throwIfAborted();
   matches.sort((a,b)=>byRank(a,b)||a.sessionId.localeCompare(b.sessionId));
   const full=matches.filter(m=>m.exact);
-  return {matches:(full.length?full:matches).slice(0,6),tokens:full.length?[tokens[0]]:tokens,failed};
+  const selected=full.length?full:matches;
+  const highlight=full.length && words.length?words:tokens;
+  if(timeline) {
+    const events=selected.flatMap(row=>{
+      if(row.summary) return [row];
+      const {sessionId,project,source,title,more,position,at,estimated,turns}=row;
+      return [{position,at,estimated,turns},...more].map(hit=>({sessionId,project,source,title,...hit}));});
+    const time=event=>Number.isFinite(Date.parse(event.at))?Date.parse(event.at):Infinity;
+    events.sort((a,b)=>time(a)-time(b)||a.sessionId.localeCompare(b.sessionId)||a.position-b.position);
+    return {events,tokens:highlight,partial:!full.length,failed,clipped,unread};
+  }
+  return {matches:selected.slice(0,6),tokens:highlight,failed,partial:!full.length};
 }

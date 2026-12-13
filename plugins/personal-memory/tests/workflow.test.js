@@ -1441,3 +1441,289 @@ test("typeahead starts up to three reads, never queues more after cancellation",
   await assert.rejects(pending,{name:"AbortError"});
   assert.equal(reads,3);
 });
+
+test("context search combines keywords within one exchange and groups distinct matches",async()=>{
+  const session={...trialRows[0],messages:[
+    "插件进度如何","已经发布了","插件修复后呢","发布了新版","插件修复后呢","发布了新版",
+    "另一个插件","还在讨论","问个问题","今天发布了文章"
+  ].map((text,i)=>({role:i%2?"assistant":"user",position:5*i+1,text,at:""}))};
+  const {call}=await fixture({sessions:[session,trialRows[1]]});
+  for(const query of ["插件 发布","发布 插件"]){
+    const {matches,tokens}=await call("qa-context",{query});
+    assert.equal(matches.length,1);
+    assert.equal(tokens.length,2);
+    const [row]=matches;
+    assert.equal(row.more.length,1);
+    for(const match of [row,...row.more]){
+      assert.match(match.turns[0].text,/插件/);
+      assert.match(match.turns[1].text,/发布/);
+      const doc=await call("open-context",{id:row.sessionId,position:match.position});
+      assert.ok(doc.rows.some(r=>r.position===match.position && r.text===match.turns[1].text));
+    }
+  }
+});
+test("open-context spans page boundaries and sparse event positions without loading a dashboard",async()=>{
+  const session={...trialRows[0],messages:Array.from({length:64},(_,i)=>({
+    role:i%2?"assistant":"user",position:i*5+1,text:"对话记录"+i,at:""
+  }))};
+  const {call}=await fixture({sessions:[session]});
+  for (const i of [0,29,30,63]){
+    const doc=await call("open-context",{id:session.id,position:i*5+1});
+    assert.deepEqual(doc.rows.map(m=>m.position),session.messages.slice(Math.max(0,i-2),i+3).map(m=>m.position));
+    assert.equal(doc.overview,undefined);
+  }
+  assert.deepEqual((await call("open-context",{id:session.id,position:9})).rows,[]);
+});
+test("literal user message can be found and additional excerpts are capped",async()=>{
+  const messages=Array.from({length:14},(_,i)=>({role:i%2?"assistant":"user",text:i%2?"收到"+i:"原始短句",at:"",position:i+1}));
+  const {call}=await fixture({sessions:[{...trialRows[0],messages}]});
+  const row=(await call("qa-context",{query:"原始短句"})).matches[0];
+  assert.equal(row.more.length,4);
+  assert.equal(row.turns[0].text,"原始短句");
+});
+
+test("search handles mixed-script fragments and different separators without mixing unrelated turns",async()=>{
+  const row={...trialRows[0],messages:[
+    {role:"user",text:"personal-memory 怎么更新",position:10,at:""},
+    {role:"assistant",text:"重启插件后生效",position:18,at:""},
+    {role:"user",text:"另一个插件",position:30,at:""}
+  ]};
+  const {call}=await fixture({sessions:[row]});
+  for(const query of ["personal memory 插件","插件personal-memory","memory，插件"]){
+    const result=await call("qa-context",{query});
+    assert.equal(result.partial,false,query);
+    assert.equal(result.matches[0].turns.length,2);
+    assert.equal(result.matches[0].more.length,0);
+  }
+  assert.equal((await call("qa-context",{query:"personal unknown"})).partial,true);
+});
+
+test("search timeline is opt-in, ordered by actual message time across agents, and scoped by project",async()=>{
+  const rows=trialRows.map((r,i)=>({...r,project:"/team/demo",messages:[
+    {role:"user",text:"归档目录"+i,position:8,at:i?"2026-05-02T01:00:00+08:00":"2026-05-01T23:00:00Z"},
+    {role:"assistant",text:"保留在本机",position:13,at:""}
+  ]}));
+  rows.push({...rows[1],id:"codex:another",source:"codex",project:"/other/demo",messages:[
+    {role:"user",position:1,text:"归档目录另有安排",at:""},
+    {role:"assistant",position:7,text:"密码=sample",at:""}
+  ]});
+  const model=fakeSynthesis(()=>{throw Error("no model");});
+  const {call}=await fixture({sessions:rows},model);
+  const query="归档目录";
+  assert.equal((await call("qa-context",{query})).events,undefined);
+  const timeline=await call("qa-context",{query,timeline:true});
+  assert.deepEqual(timeline.events.map(e=>e.sessionId),[rows[1].id,rows[0].id,rows[2].id]);
+  assert.equal(timeline.events[2].estimated,true);
+  assert.doesNotMatch(JSON.stringify(timeline),/sample/);
+  const scoped=await call("qa-context",{query,timeline:true,project:"/team/demo"});
+  assert.deepEqual(scoped.events.map(e=>e.source),["claude-code","codex"]);
+  assert.equal(model.calls.length,0);
+});
+test("timeline limits preserve early and recent events and disclose omitted history",async()=>{
+  const row={...trialRows[0],messages:Array.from({length:30},(_,i)=>({
+    role:"user",text:"部署修改"+i,position:i+1,at:new Date(Date.UTC(2026,0,i+1)).toISOString()
+  }))};
+  const {call}=await fixture({sessions:[row]});
+  const result=await call("qa-context",{query:"部署",timeline:true});
+  assert.equal(result.events.length,16);
+  assert.equal(result.clipped,true);
+  assert.equal(result.events[0].position,1);
+  assert.equal(result.events.at(-1).position,30);
+  assert.deepEqual((await call("qa-context",{query:"？",timeline:true})).events,[]);
+});
+
+const distilledExample=()=>({tags:[{name:"发布流程",aliases:["release"],refs:[10]},{name:"质量检查",aliases:[],refs:[10]},{name:"测试验证",aliases:[],refs:[10]}],summary:"确定质量门槛和交付流程。",items:[{
+  kind:"决策",title:"验收规范",detail:"提交之前运行测试。",basis:"用户陈述",
+  keywords:["流水线"],questions:["发布前怎么检查？"],refs:[10],replaces:null,conflictsWith:null
+}]});
+
+test("manual one-session extraction joins summary, items, questions and original hits without model calls during search",async()=>{
+  const model=fakeSynthesis(distilledExample);
+  const {call}=await fixture({sessions:synthesisSessions},model);
+  const id=synthesisSessions[0].id;
+  const plan=await call("distill-plan",{id});
+  assert.deepEqual(plan.ids,[id]);
+  assert.equal(model.calls.length,0);
+  await assert.rejects(call("distill-step",{key:plan.key,id:synthesisSessions[1].id}));
+  await call("distill-step",{key:plan.key,id});
+  assert.equal(model.calls[0].sessionId,id);
+  assert.equal(model.calls[0].mode,"full");
+  for(const query of ["质量门槛","验收规范","流水线","发布前怎么检查"]) {
+    const {matches}=await call("qa-context",{query});
+    assert.equal(matches.length,1);
+    assert.equal(matches[0].summary,distilledExample().summary);
+    assert.equal(matches[0].count,2);
+    assert.deepEqual(matches[0].items[0].refs,[10]);
+    assert.deepEqual(matches[0].turns,[]);
+  }
+  const raw=await call("qa-context",{query:"已提交",timeline:true});
+  assert.equal(raw.events.length,2);
+  const event=raw.events.find(e=>e.sessionId===id);
+  assert.equal(event.position,20);
+  assert.equal(event.turns[0].text,"已提交");
+  assert.equal(raw.events.filter(e=>e.summary).length,1);
+  assert.equal(model.calls.length,1);
+  assert.equal((await call("open",{id,position:10})).rows[0].position,10);
+  await call("clear-analyses");
+  assert.equal((await call("qa-context",{query:"质量门槛"})).matches.length,0);
+});
+
+test("first batch resumes older sessions across agents, records empty output and does not advance on invalid refs", async()=>{
+  let bad=true;
+  const model=fakeSynthesis(input=>{
+    if(input.source==="codex") return {summary:"",items:[]};
+    const result=distilledExample();
+    if(bad) result.items[0].refs=[99];
+    return result;
+  });
+  const {call}=await fixture({sessions:synthesisSessions.map(s=>({...s,at:"2000-01-01"}))},model);
+  const first=await call("distill-plan");
+  const [id,other]=first.ids;
+  await call("distill-step",{key:first.key,id});
+  await assert.rejects(call("distill-step",{key:first.key,id:other}),/引用/);
+  const resume=await call("distill-plan");
+  assert.equal(resume.recent,false);
+  bad=false;
+  assert.equal((await call("distill-step",{key:resume.key,id})).skipped,true);
+  await call("distill-step",{key:resume.key,id:other});
+  assert.equal((await call("distill-plan")).recent,true);
+  assert.deepEqual(model.calls.map(m=>m.source),["codex","claude-code","claude-code"]);
+});
+
+test("incremental distillation uses last message time, verifies prefix and preserves sparse source positions",async()=>{
+  const {prepareDistillation,distill,validPrefix}=await import("../distill.js");
+  const row=structuredClone(synthesisSessions[0]);
+  const now=Date.parse("2026-12-12");
+  row.at="2020-01-01";
+  assert.equal(prepareDistillation(row,null,true,now),null);
+  const saved={project:row.project,length:2,digest:transcriptDigest(row),summary:"验收",
+    items:[{...distilledExample().items[0],id:"old",confirmed:false}]};
+  row.messages.push({position:48,role:"user",text:"改为先构建。",at:"2026-11-12"});
+  const batch=prepareDistillation(row,saved,true,now);
+  assert.deepEqual(batch.input.messages.map(m=>m.position),[48]);
+  assert.equal(batch.input.previousSummary,"验收");
+  const result=distilledExample();
+  Object.assign(result.items[0],{refs:[10,48],detail:"先构建。",replaces:"old"});
+  const model=fakeSynthesis(()=>result);
+  const next=await distill(model.llm,{},row,batch,new AbortController().signal);
+  assert.equal(next.items.length,1);
+  assert.equal(next.items[0].detail,"先构建。");
+  assert.equal(next.history[0].id,"old");
+  assert.equal(prepareDistillation(row,next),null);
+  assert.equal(prepareDistillation(row,saved,true,now+1),null);
+  row.messages[0].text="被改写";
+  assert.equal(validPrefix(row,next),false);
+  assert.equal(prepareDistillation(row,next).input.mode,"full");
+});
+
+test("summary timeline groups multiple original occurrences and rejects stale source text",async()=>{
+  const row=structuredClone(synthesisSessions[0]);
+  row.messages.push({role:"user",text:"提交之后呢？",at:"",position:37});
+  const entry={...distilledExample(),project:row.project,length:3,digest:transcriptDigest(row),
+    items:[{...distilledExample().items[0],id:"one",confirmed:false}]};
+  const {call}=await fixture({sessions:[row],distilled:{[row.id]:entry}});
+  assert.equal((await call("qa-context",{query:"提交",timeline:true})).events.length,1);
+  const stale=await fixture({sessions:[row],distilled:{[row.id]:{...entry,digest:"old"}}});
+  assert.equal((await stale.call("qa-context",{query:"流水线"})).matches.length,0);
+  assert.equal((await stale.call("qa-context",{query:"提交",timeline:true})).events.length,2);
+});
+
+test("distillation board reads verified summaries without model calls or leaking other messages",async()=>{
+  const model=fakeSynthesis(()=>{throw Error("no model calls");});
+  const a=structuredClone(synthesisSessions[0]);
+  a.messages[0].at="2026-01-01";
+  a.messages[1].at="2026-12-12";
+  const saved={project:a.project,length:2,digest:transcriptDigest(a),summary:"提交前测试",
+    items:[{...distilledExample().items[0],id:"a",confirmed:false}],extractedAt:"2026-12-13"};
+  a.messages.push({role:"user",text:"最新的私有内容",at:"2026-12-13",position:35});
+  const b=synthesisSessions[1];
+  const {call}=await fixture({sessions:[a,b],distilled:{[a.id]:saved,[b.id]:{...saved,digest:"stale"}}},model);
+  const {rows}=await call("distill-list");
+  assert.equal(rows.length,2);
+  assert.equal(rows[0].status,"partial");
+  assert.equal(rows[0].at,"2026-12-12");
+  assert.equal(rows[0].items[0].at,"2026-01-01");
+  assert.equal(rows[0].extractedAt,"2026-12-13");
+  assert.equal(rows[1].status,"pending");
+  assert.equal(rows[1].summary,undefined);
+  assert.doesNotMatch(JSON.stringify(rows),/最新的私有内容/);
+  assert.equal(model.calls.length,0);
+});
+
+test("board tracks empty, fully distilled and unavailable sessions independently",async()=>{
+  const {distillationRows}=await import("../distill.js");
+  const [a,b]=synthesisSessions;
+  const saved={project:a.project,length:2,digest:transcriptDigest(a),summary:"",items:[]};
+  const result=await distillationRows([a,b],{[a.id]:saved,[b.id]:saved},async r=>{
+    if(r===b) throw Error("unavailable");
+    return r;
+  },()=>null,new AbortController().signal);
+  assert.deepEqual(result.map(r=>r.status),["done","unavailable"]);
+  assert.equal(result[0].items.length,0);
+});
+
+test("topic vocabulary is scoped, canonicalizes aliases, and indexes flat session tags",async()=>{
+  const model=fakeSynthesis(input=>{
+    const result=distilledExample();
+    if(input.source==="claude-code") {
+      result.tags[0]={name:"Release",aliases:[],refs:[10]};
+      result.tags.push({name:"博客写作",aliases:[],refs:[20]});
+    }
+    return result;
+  });
+  const {call}=await fixture({sessions:synthesisSessions},model);
+  const {key,ids}=await call("distill-plan");
+  for(const id of ids) await call("distill-step",{id,key});
+  assert.deepEqual(model.calls[0].knownTopics,[]);
+  assert.deepEqual(model.calls[1].knownTopics,[{name:"发布流程",aliases:["release"]},{name:"质量检查",aliases:[]},{name:"测试验证",aliases:[]}]);
+  const {rows}=await call("distill-list");
+  assert.deepEqual(rows[1].tags.map(t=>t.name),["发布流程","质量检查","测试验证","博客写作"]);
+  for(const query of ["发布流程","release","质量检查","测试验证"]) {
+    const result=await call("qa-context",{query});
+    assert.equal(result.matches.length,2);
+  }
+  assert.equal((await call("qa-context",{query:"博客写作"})).matches.length,1);
+  assert.equal(model.calls.length,2);
+  const {tagVocabulary}=await import("../distill.js");
+  assert.deepEqual(tagVocabulary({a:rows[0]},{project:"/unrelated"}),[]);
+  assert.deepEqual(tagVocabulary({a:{...rows[0],project:""}},{project:""}),[]);
+});
+
+test("missing and fabricated tags do not commit a distillation cursor",async()=>{
+  const model=fakeSynthesis(()=>{
+    const result=distilledExample();
+    if(model.calls.length===1) delete result.tags;
+    else result.tags[0].refs=[999];
+    return result;
+  });
+  const {call}=await fixture({sessions:[synthesisSessions[0]]},model);
+  const {key,ids:[id]}=await call("distill-plan");
+  await assert.rejects(call("distill-step",{key,id}),/标签/);
+  await assert.rejects(call("distill-step",{key,id}),/引用/);
+  assert.equal((await call("distill-list")).rows[0].status,"pending");
+});
+
+test("empty native sessions are separate from sessions awaiting extraction",async()=>{
+  const {distillationRows}=await import("../distill.js");
+  const row={id:"dsh:blank",source:"dsh",project:"",at:""};
+  const [blank]=await distillationRows([row],{},async()=>({...row,messages:[]}),()=>null,new AbortController().signal);
+  assert.equal(blank.status,"empty");
+});
+
+test("legacy labels flatten in search and management without model calls or fabricated references",async()=>{
+  const row=synthesisSessions[0];
+  const tags={primary:[{name:"发布流程",aliases:["release"],refs:[10]}],
+    secondary:["RELEASE","质量检查"],activities:["质量检查","测试验证"]};
+  const saved={tags,project:row.project,length:2,digest:transcriptDigest(row),summary:"提交前检查",items:[]};
+  const model=fakeSynthesis(()=>{throw Error("unexpected model call");});
+  const {call}=await fixture({sessions:[row],distilled:{[row.id]:saved}},model);
+  const board=(await call("distill-list")).rows[0];
+  assert.deepEqual(board.tags.map(t=>t.name),["发布流程","质量检查","测试验证"]);
+  assert.deepEqual(board.tags.map(t=>t.refs),[[10],[],[]]);
+  for(const query of ["release","质量检查","测试验证"]) {
+    assert.deepEqual((await call("qa-context",{query})).matches[0].tags,board.tags);
+  }
+  const {key}=await call("distill-plan",{id:row.id});
+  assert.equal((await call("distill-step",{key,id:row.id})).skipped,true);
+  assert.equal(model.calls.length,0);
+});
