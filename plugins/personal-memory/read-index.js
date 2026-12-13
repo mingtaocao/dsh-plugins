@@ -1,8 +1,9 @@
+import { extract } from "./knowledge.js";
 import { technologies } from "./profile.js";
 import { homedir } from "node:os";
 import path from "node:path";
 import { mkdir, lstat, open } from "node:fs/promises";
-import { summarizeRow, transcriptDigest } from "./insights.js";
+import { userTakeaways, summarizeRow, transcriptDigest } from "./insights.js";
 
 export const storageRoot = () => path.resolve(process.env.DSH_HOME || path.join(homedir(), ".dsh"));
 
@@ -76,7 +77,7 @@ function pairs(text, visit) {
 }
 
 export function projectRow(row, searchable = false) {
-  const result = { tech: technologies(row.messages), factsVersion: 3, digest: transcriptDigest(row), facts: summarizeRow(row).facts };
+  const result = { tech: technologies(row.messages), takeaways: userTakeaways(row.messages), outline: extract(row), factsVersion: 7, digest: transcriptDigest(row), facts: summarizeRow(row).facts };
   if (searchable) {
     const bits = Buffer.alloc(2048);
     for (const m of row.messages) pairs(m.text.toLowerCase(), (i, mask) => bits[i] |= mask);
@@ -85,9 +86,9 @@ export function projectRow(row, searchable = false) {
   return result;
 }
 
-export function possibleHit(row, entry, query) {
+export function possibleHit(row, entry, query, bits) {
   if (!entry?.bits) return true;
-  const bits = Buffer.from(entry.bits, "base64");
+  bits ??= Buffer.from(entry.bits, "base64");
   const metadata = (row.title + " " + row.project).toLowerCase();
   return bits.length !== 2048 || query.toLowerCase().split(/\s+/u).every(term =>
     metadata.includes(term) || pairs(term, (i, mask) => bits[i] & mask));
@@ -107,7 +108,7 @@ export function timelineIndex(store, local, read) {
       const job = jobs.values().next().value;
       const { row, version, epoch, resolve } = job;
       try {
-        const entry = projectRow(await read(row), row.local);
+        const entry = projectRow(await read(row), true);
         if (epoch === generation && jobs.get(row.id) === job && stamp(row) === version) {
           failures.delete(row.id);
           store.set(key(row), { ...entry, version, checked: Date.now() });
@@ -127,7 +128,7 @@ export function timelineIndex(store, local, read) {
     const version = stamp(row);
     const cached = store.get(key(row));
     const valid = cached?.version === version && Array.isArray(cached?.facts);
-    const fresh = valid && (!withTech || Array.isArray(cached.tech)) && cached.factsVersion === 3 && (row.source !== "dsh" ||
+    const fresh = valid && (!withTech || Array.isArray(cached.tech)) && cached.factsVersion === 7 && (row.source !== "dsh" ||
       (cached.checked > invalidated && Date.now() - cached.checked < 60000));
     const failure = failures.get(row.id);
     const failed = !fresh && !!failure && failure.version === version && Date.now() - failure.at < 30000;
@@ -138,7 +139,8 @@ export function timelineIndex(store, local, read) {
     }
     const { id, title, source, project, at } = row;
     const saved = valid && ai?.digest === cached.digest ? ai : null;
-    return { tech: valid ? cached.tech : undefined, digest: valid ? cached.digest : undefined, session: { id, title, source, project, at, summary: saved?.summary,
+    return { outline: valid ? cached.outline : undefined, tech: valid ? cached.tech : undefined, digest: valid ? cached.digest : undefined, session: { id, title, source, project, at, summary: saved?.summary,
+      takeaways: valid ? cached.takeaways : undefined, takeawayDigest: valid ? cached.digest : undefined,
       topics: saved?.topics, facts: saved?.facts ?? (valid ? cached.facts : []) },
       failed, pending: !fresh && !failed ? jobs.get(id).promise : null };
   }
@@ -150,6 +152,12 @@ export function timelineIndex(store, local, read) {
   }
   return {
     lookup,
+    cached(row) {
+      const entry=store.get(key(row));
+      if (!entry || entry.version!==stamp(row)) return;
+      if (row.source==="dsh" && !(entry.checked>invalidated && Date.now()-entry.checked<60000)) return;
+      return entry;
+    },
     retry() { failures.clear(); invalidated = Date.now(); },
     remove(id) {
       jobs.get(id)?.resolve();

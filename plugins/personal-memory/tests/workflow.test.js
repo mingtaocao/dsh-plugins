@@ -781,3 +781,663 @@ test("favorites and notes survive independent edits, old records and knowledge r
   assert.deepEqual((await call("list")).noted, [id]);
   await assert.rejects(edit("纯笔记", "a".repeat(2001)));
 });
+
+test("personal matches are on demand, use user turns and respect project scope without enabling recall", async () => {
+  const session = { id: "codex:1", title: "你好", source: "codex", project: "/a", at: "",
+    messages: [{ role: "user", text: "为什么？我希望每次更新 DSH 插件都有记录。", at: "" },
+      { role: "assistant", text: "以后都采用 XYZ 发布流程。", at: "" }] };
+  const cards = [card("DSH 插件更新方法"), { ...card("DSH 插件测试"), scope: "/b" }, card("XYZ 发布流程")];
+  const { call, recall } = await fixture({ sessions: [session], memory: { cards, seen: {} } });
+  const { sessions: [row] } = await call("discover");
+  assert.equal(row.takeaways.length, 1);
+  assert.equal(row.takeaways[0].text, "我希望每次更新 DSH 插件都有记录。");
+  assert.equal(row.takeawayDigest, transcriptDigest(session));
+  assert.deepEqual((await call("personal-matches", { id: session.id })).map(m => m.card.id), [cards[0].id]);
+  assert.deepEqual((await call("session-overview", { id: session.id })).related, []);
+  assert.equal((await recall("/a")).enabled, false);
+});
+
+test("desk builds from imports, preserves saved aliases and ignored signals across knowledge restore", async () => {
+  const sessions=[{ id:"codex:a",source:"codex",title:"你好",project:"/x",at:"2026-06-01",
+    messages:[{role:"user",text:"我习惯使用 Obsidian 整理笔记",at:"2026-06-01"}] }];
+  const {call}=await fixture({sessions});
+  let result;
+  for(let i=0;i<30;i++){
+    result=await call("desk");
+    if(!result.stats.pending) break;
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.equal(result.stats.used,1);
+  assert.match(result.titles["codex:a"],/Obsidian/);
+  await call("dismiss",{key:result.candidates[0].key});
+  await call("topic",{key:"黑曜石,Obsidian"});
+  const file=await call("backup",{knowledge:true});
+  await call("dismiss",{reset:true});
+  assert.equal((await call("desk")).candidates.length,1);
+  const {revision}=await call("restore-preview",{file});
+  await call("restore",{file,revision});
+  const after=await call("desk",{keyword:"黑曜石,Obsidian"});
+  assert.equal(after.candidates.length,0);
+  assert.equal(after.topics[0].count,1);
+  assert.deepEqual(after.savedTopics,["黑曜石,Obsidian"]);
+  assert.equal((await call("backup")).data.sessions.length,1);
+  await assert.rejects(call("dismiss",{key:"x"}),/无效/);
+});
+
+test("question previews never invoke a model; scoped answers require current evidence and verified citations", async () => {
+  let requests=0;
+  const sessions=["/a","/b"].map((project,i)=>({id:"codex:"+i,title:"插件更新",source:"codex",project,at:"",
+    messages:[{role:"user",text:"更新 DSH 插件",at:""},{role:"assistant",text:"已更新 DSH 插件",at:""}]}));
+  const {call,recall}=await fixture({sessions},{
+    agentDefaultModel:{currentSelection:()=>({provider:"mock",model:"qa"})},
+    llm:{prepareCall:async()=>({async *stream({messages}) {
+      requests++;
+      assert.equal(JSON.parse(messages[1].content[0].text).sources.length,2);
+      yield {type:"text-delta",text:'{"items":[{"text":"助手报告更新","refs":[1]}]}'};
+      yield {type:"finish"};
+    }})}
+  });
+  const args={project:"/a",query:"DSH 插件更新"};
+  const preview=await call("question",args);
+  assert.equal(preview.count,1);
+  assert.equal(preview.refs[0].project,"/a");
+  assert.equal(requests,0);
+  await assert.rejects(call("answer",{...args,previewId:"wrong"}),/重新提问/);
+  assert.equal(requests,0);
+  const result=await call("answer",{...args,previewId:preview.previewId});
+  assert.deepEqual(result[0].refs,[1]);
+  assert.equal(requests,1);
+  assert.equal((await recall("/a")).enabled,false);
+  await call("remove",{id:"codex:0"});
+  await assert.rejects(call("answer",{...args,previewId:preview.previewId}),/重新提问/);
+});
+
+const synthesisSessions = ["codex","claude-code"].map((source,i)=>({
+  id:source+":one",source,title:"原始标题",project:"/private/path",at:"2026-12-01",
+  messages:[{role:"user",text:i?"我习惯先测试再提交":"提交代码前请运行测试",at:"",position:10},
+    {role:"assistant",text:"已提交",at:"",position:20}],
+}));
+const synthesisRefs=synthesisSessions.map(row=>({sessionId:row.id,position:10}));
+function fakeSynthesis(output) {
+  const calls=[];
+  let model="sample";
+  return {calls,change:()=>{model="another";},
+    agentDefaultModel:{currentSelection:()=>({provider:"fake",model})},
+    llm:{prepareCall:async()=>({async *stream({messages}){
+      const payload=JSON.parse(messages[1].content[0].text);
+      calls.push(payload);
+      const result=await output(payload);
+      yield {type:"text-delta",text:JSON.stringify(result)};
+      yield {type:"finish"};
+    }})}};
+}
+const finding=(kind="做法",refs=[1,2])=>({items:[{kind,title:"先测试",detail:"先运行测试，再提交。",refs}]});
+for (const mode of ["topic","cases","profile","experience","review","workflow"]) {
+  test("synthesis "+mode+" rechecks the preview, reuses cache and saves only on review",async()=>{
+    const model=fakeSynthesis(()=>finding("经验"));
+    const {call}=await fixture({sessions:synthesisSessions},model);
+    const input={mode,refs:synthesisRefs};
+    const preview=await call("synthesis-preview",input);
+    assert.equal(model.calls.length,0);
+    assert.equal(preview.payload.evidence.length,2);
+    assert.doesNotMatch(JSON.stringify(preview.payload),/private|原始标题|已提交|:one/);
+    await assert.rejects(call("synthesis-generate",{...input,previewId:"old"}),/重新预览/);
+    await assert.rejects(call("synthesis-generate",{...input,refs:synthesisRefs.slice(1),previewId:preview.key}),/重新预览/);
+    assert.equal(model.calls.length,0);
+    const result=await call("synthesis-generate",{...input,previewId:preview.key});
+    assert.deepEqual(model.calls,[preview.payload]);
+    assert.deepEqual((await call("synthesis-preview",input)).cached,result.items);
+    await call("synthesis-generate",{...input,previewId:preview.key});
+    assert.equal(model.calls.length,1);
+    assert.equal((await call("memory-get")).cards.length,0);
+    const created=await call("memory-create",{item:item("先测试"),refs:preview.origins});
+    assert.equal(created.cards[0].evidence.length,2);
+    assert.equal(created.cards[0].scope,"");
+    assert.equal((await call("auto-status")).synthesized,1);
+    await call("clear-analyses");
+    assert.equal((await call("auto-status")).synthesized,0);
+    assert.equal((await call("memory-get")).cards.length,1);
+  });
+}
+test("model changes and missing records invalidate a preview",async()=>{
+  const model=fakeSynthesis(()=>finding("经验"));
+  const {call}=await fixture({sessions:synthesisSessions},model);
+  const input={mode:"topic",refs:synthesisRefs};
+  const {key}=await call("synthesis-preview",input);
+  model.change();
+  await assert.rejects(call("synthesis-generate",{...input,previewId:key}),/重新预览/);
+  await call("remove",{id:synthesisSessions[0].id});
+  await assert.rejects(call("synthesis-preview",input),/不可用/);
+  assert.equal(model.calls.length,0);
+});
+for(const [label,result] of [["bad index",finding("经验",[3])],["repeated reference",finding("经验",[1,1])],
+  ["assistant success",finding("已验证",[1])],["assistant preference",finding("偏好",[1])],["unstructured",{}]]) {
+  test("reject "+label+" without polluting cache",async()=>{
+    const model=fakeSynthesis(()=>result);
+    const {call}=await fixture({sessions:synthesisSessions},model);
+    const input={mode:"topic",refs:synthesisRefs.map(r=>({...r,position:20}))};
+    const {key}=await call("synthesis-preview",input);
+    await assert.rejects(call("synthesis-generate",{...input,previewId:key}),/未保存/);
+    assert.equal((await call("auto-status")).synthesized,0);
+    await assert.rejects(call("synthesis-preview",{...input,mode:"profile"}),/角色/);
+  });
+}
+test("cross-session conflicts and recommendations exclude private and unrelated cards",async()=>{
+  const model=fakeSynthesis(()=>finding("建议"));
+  const cards=[card("private"),{...card("project"),scope:"/private/path"},{...card("other"),scope:"/other"},{...card("global"),scope:"*"}];
+  const {call}=await fixture({sessions:synthesisSessions,memory:{cards,seen:{}}},model);
+  const input={mode:"conflicts",cards:["project","global"]};
+  await assert.rejects(call("synthesis-preview",{...input,cards:["private","global"]}),/私有/);
+  await assert.rejects(call("synthesis-preview",{...input,cards:["project","other"]}),/工作区/);
+  const recommend={mode:"recommend",refs:synthesisRefs.slice(0,1),cards:["project"]};
+  await assert.rejects(call("synthesis-preview",{...recommend,cards:["other"]}),/工作区/);
+  for(const args of [input,recommend]) {
+    const preview=await call("synthesis-preview",args);
+    assert.doesNotMatch(JSON.stringify(preview.payload),/private|other/);
+    await call("synthesis-generate",{...args,previewId:preview.key});
+  }
+  assert.equal(model.calls.length,2);
+});
+test("single-session AI title, role checked facts and topics reach derived views",async()=>{
+  const model=fakeSynthesis(()=>({title:"代码提交规范",summary:"先跑测试",topics:["开发流程"],
+    facts:[{kind:"目标",text:"提交代码",position:10},{kind:"已验证",text:"已通过",position:10}]}));
+  const {call}=await fixture({sessions:synthesisSessions},model);
+  const id=synthesisSessions[0].id;
+  const {previewId}=await call("summary-preview",{id});
+  const summary=await call("summary-generate",{id,previewId});
+  assert.equal(summary.facts.length,1);
+  await call("discover");
+  const desk=await call("desk");
+  assert.equal(desk.titles[id],"代码提交规范");
+  assert.equal(desk.topics.find(t=>t.name==="开发流程").count,1);
+  assert.equal(desk.recent.find(r=>r.id===id).ai,"先跑测试");
+});
+test("concurrent syntheses share no extra calls and clearing invalidates in-flight results",async()=>{
+  const ready=Promise.withResolvers(), finish=Promise.withResolvers();
+  const model=fakeSynthesis(async()=>{ ready.resolve(); await finish.promise; return finding("经验"); });
+  const {call}=await fixture({sessions:synthesisSessions},model);
+  const input={mode:"topic",refs:synthesisRefs};
+  const {key}=await call("synthesis-preview",input);
+  const run=()=>call("synthesis-generate",{...input,previewId:key});
+  const work=run();
+  await ready.promise;
+  await assert.rejects(run(),/正在归纳/);
+  await call("clear-analyses");
+  finish.resolve();
+  await assert.rejects(work);
+  assert.equal((await call("auto-status")).synthesized,0);
+  assert.equal(model.calls.length,1);
+});
+
+test("workflow evidence includes adjacent clarifications but never crosses hidden turns",async()=>{
+  const rows=synthesisSessions.map((s,i)=>({...s,messages:[
+    {role:"user",text:"更新 DSH 插件",at:""},
+    {role:"user",text:i?"API_KEY=example":"重点看下说明文件",at:""},
+    {role:"assistant",text:"已更新",at:""},
+  ]}));
+  const {call}=await fixture({sessions:rows});
+  await call("discover");
+  const desk=await call("desk");
+  assert.equal(desk.seeds.length,2);
+  const group=desk.routines[0];
+  const one=group.rows.find(r=>r.sessionId===rows[0].id);
+  assert.equal(one.reply.position,3);
+  assert.equal(one.context[0].position,2);
+  assert.equal(group.rows.find(r=>r.sessionId===rows[1].id).reply,undefined);
+});
+
+test("a change during analysis prevents the result from entering the local cache",async()=>{
+  const model=fakeSynthesis(()=>{ model.change(); return finding("经验"); });
+  const {call}=await fixture({sessions:synthesisSessions},model);
+  const input={mode:"topic",refs:synthesisRefs};
+  const {key}=await call("synthesis-preview",input);
+  await assert.rejects(call("synthesis-generate",{...input,previewId:key}),/结果未保存/);
+  assert.equal((await call("auto-status")).synthesized,0);
+});
+
+test("no configured provider leaves all local analysis available",async()=>{
+  const {call}=await fixture({sessions:synthesisSessions});
+  await assert.rejects(call("synthesis-preview",{mode:"topic",refs:synthesisRefs}),/配置 DSH/);
+  assert.equal((await call("question",{query:"测试"})).count,2);
+  await call("discover");
+  assert.equal((await call("desk")).stats.used,2);
+});
+
+test("a clarified plugin name keeps the same turn while an unrelated action does not",async()=>{
+  const rows=synthesisSessions.map((s,i)=>({...s,messages:[
+    {role:"user",text:"更新 DSH 插件",at:""},
+    {role:"user",text:i?"改为安装 Docker":"是更新仓库代码，主要看个人记忆的插件",at:""},
+    {role:"assistant",text:"已完成",at:""},
+  ]}));
+  const {call}=await fixture({sessions:rows});
+  await call("discover");
+  const desk=await call("desk");
+  const group=desk.routines.find(g=>g.name==="更新 · dsh插件");
+  const one=group.rows.find(r=>r.sessionId===rows[0].id);
+  assert.deepEqual([one.position,one.context[0].position,one.reply.position],[1,2,3]);
+  assert.equal(group.rows.find(r=>r.sessionId===rows[1].id).reply,undefined);
+});
+
+test("summary relations answer scoped questions offline, reject invented values and clear with cache",async()=>{
+  const id="codex:test";
+  const sessions=[{id,source:"codex",title:"例行维护",project:"/a",at:"2026-11-01",
+    messages:[{role:"user",text:"资料保留三个月",at:"",position:10}]}];
+  const entry={entity:"备份系统",aliases:["冷存储"],property:"留存周期",keys:["保存时间"],state:"current",value:"三个月",position:10};
+  const model=fakeSynthesis(()=>({summary:"保留策略",topics:[],facts:[],
+    relations:[entry,{...entry,position:2},{...entry,value:"一年"},{entity:42}]}));
+  const {call}=await fixture({sessions},model);
+  const {previewId}=await call("summary-preview",{id});
+  const result=await call("summary-generate",{id,previewId});
+  assert.deepEqual(result.relations,[entry]);
+  const query="冷存储的保存时间是多少";
+  assert.equal((await call("question",{query,project:"/b"})).answers,undefined);
+  const answer=await call("question",{query});
+  assert.equal(answer.answers[0].value,"三个月");
+  assert.equal(answer.refs[0].position,10);
+  assert.equal(model.calls.length,1);
+  await call("clear-analyses");
+  assert.equal((await call("question",{query})).answers,undefined);
+});
+
+// End-to-end through the same request/response boundary as the desktop panel.
+const trialRows=[
+  {id:"codex:session",source:"codex",project:"/docs",title:"写作",at:"2026-11-02",messages:[
+    {role:"user",position:1,text:"把文章发到博客",at:"2026-11-01"},
+    {role:"assistant",position:9,text:"文章已发到站点，分支 main",at:"2026-11-01"},
+    {role:"user",position:11,text:"单独排除的文章材料",at:"2026-11-01"},
+    {role:"assistant",position:13,text:"密码=sample",at:"2026-11-01"},
+    {role:"user",position:14,text:"构建成功",at:"2026-11-01"},
+    {role:"assistant",position:25,text:"远端仓库 https://github.com/example/notes",at:"2026-11-02"}]},
+  {id:"claude-code:other",source:"claude-code",project:"/other",title:"干扰",at:"2026-11-03",
+    messages:[{role:"assistant",text:"文章在另一个工作区 https://github.com/other/docs",at:"2026-11-03"}]},
+];
+const question={query:"这些内容最后送到哪里去了？",project:"/docs"};
+const nextQA=value=>({id:value.id,ticket:value.ticket});
+const answerQA=(value,keep=value.evidence.map(e=>e.id))=>({...nextQA(value),keep});
+const articlePlan={groups:[["文章","博客"]]};
+const quoteQA=({evidence})=>({items:[{text:"助手报告已经发到站点。",refs:[evidence.find(e=>e.text.includes("站点")).id]}]});
+
+test("QA without summaries sends only the question, follows missing evidence once, and omits removed messages",async()=>{
+  const model=fakeSynthesis(({query,evidence})=>{
+    if (!evidence) return articlePlan;
+    assert.equal(query,question.query);
+    const remote=evidence.find(e=>e.text.includes("https://github.com/example/notes"));
+    return remote ? {items:[{text:"仓库 https://github.com/example/notes",refs:[remote.id]}]} :
+      {missing:"需要远端地址",groups:[["远端","仓库"]],around:[evidence[0].id]};
+  });
+  const {call}=await fixture({sessions:trialRows},model);
+  const local=await call("qa-local",question);
+  assert.equal(local.refs.length,0);
+  const preview=await call("qa-start",question);
+  assert.equal(model.calls.length,0);
+  const first=await call("qa-plan",nextQA(preview));
+  assert.deepEqual(model.calls,[{query:question.query}]);
+  assert.equal(first.stats[0].total,1);
+  assert.ok(first.evidence.some(e=>e.text.includes("单独排除")));
+  const keep=first.evidence.filter(e=>!e.text.includes("单独排除")).map(e=>e.id);
+  const more=await call("qa-answer",answerQA(first,keep));
+  assert.equal(more.missing,"需要远端地址");
+  assert.equal(more.prior,keep.length);
+  assert.doesNotMatch(JSON.stringify(more),/单独排除|密码|other\/docs/);
+  const done=await call("qa-answer",answerQA(more));
+  assert.equal(done.calls,3);
+  assert.equal(done.refs[done.items[0].refs[0]-1].position,25);
+  assert.doesNotMatch(JSON.stringify(model.calls),/单独排除|密码|other\/docs|\/docs|codex:session/);
+  await assert.rejects(call("qa-answer",answerQA(more)),/失效/);
+  assert.equal(model.calls.length,3);
+});
+
+test("QA local memory survives clearing model caches and excludes private and unrelated cards",async()=>{
+  const {call}=await fixture({sessions:trialRows});
+  for (const scope of ["","/docs","/other"]) await call("memory-create",{item:{...item("我的文章仓库",scope),detail:scope||"仅自己"}});
+  await call("clear-analyses");
+  const result=await call("qa-local",{query:"我的文章仓库",project:"/docs"});
+  assert.equal(result.count,1);
+  assert.equal(result.exact[0].project,"/docs");
+  assert.doesNotMatch(JSON.stringify(result),/仅自己|other/);
+  await assert.rejects(call("qa-start",question),/未配置/);
+});
+
+test("QA ignores question echoes and finds changes far beyond the adjacent reply",async()=>{
+  const messages=Array.from({length:60},(_,i)=>({role:"user",text:"其他内容",at:"2026-01-02",position:i*3}));
+  messages[0]={role:"assistant",text:"归档服务已恢复",at:"2026-01-01",position:0};
+  messages[57]={role:"user",text:"归档服务又出错了",at:"2026-01-03",position:171};
+  messages[58]={role:"user",text:"归档服务怎么样？",at:"2026-01-04",position:174};
+  const {call}=await fixture({sessions:[{...trialRows[0],messages}]});
+  const {refs}=await call("qa-local",{query:"归档服务怎么样？"});
+  assert.ok(refs.some(e=>e.position===0));
+  assert.ok(refs.some(e=>e.position===171));
+  assert.ok(!refs.some(e=>e.position===174));
+});
+for (const [label,output,pattern] of [
+  ["unknown citation",{items:[{text:"推送",refs:[88]}]},/未提供/],
+  ["invented URL",{items:[{text:"https://github.com/invented/path",refs:[1]}]},/精确值/],
+  ["invented command",{items:[{text:"执行 `git pull`",refs:[1]}]},/精确值/],
+  ["unsupported user approval",{items:[{text:"用户已确认",refs:[1]}]},/用户确认/],
+  ["invalid tool request",{command:"not allowed"},/格式异常/],
+]) test("QA rejects "+label,async()=>{
+  const model=fakeSynthesis(p=>p.evidence?output:articlePlan);
+  const {call}=await fixture({sessions:trialRows},model);
+  const preview=await call("qa-plan",nextQA(await call("qa-start",question)));
+  const assistant=preview.evidence.find(e=>e.role==="assistant");
+  if (output.items && label!=="unknown citation") output.items[0].refs=[assistant.id];
+  await assert.rejects(call("qa-answer",answerQA(preview,[assistant.id])),pattern);
+});
+test("QA tickets bind the provider, preserve user exclusions and expire after cancellation",async()=>{
+  const model=fakeSynthesis(()=>articlePlan);
+  const {call}=await fixture({sessions:trialRows},model);
+  const start=await call("qa-start",question);
+  await call("qa-cancel",{id:start.id});
+  await assert.rejects(call("qa-plan",nextQA(start)),/失效/);
+  const other=await call("qa-start",question);
+  model.change();
+  await assert.rejects(call("qa-plan",nextQA(other)),/模型已变化/);
+  assert.equal(model.calls.length,0);
+  const preview=await call("qa-plan",nextQA(await call("qa-start",question)));
+  await call("remove",{id:trialRows[0].id});
+  await assert.rejects(call("qa-answer",answerQA(preview)),/已变化/);
+  assert.equal(model.calls.length,1);
+});
+test("QA only plans once when there is no evidence or ambiguity",async()=>{
+  for(const out of [{clarify:"哪个项目？"},{groups:[["unfindable"]]}]) {
+    const model=fakeSynthesis(()=>out);
+    const {call}=await fixture({sessions:trialRows},model);
+    const value=await call("qa-plan",nextQA(await call("qa-start",question)));
+    assert.equal(value.stage,"done");
+    assert.ok(value.gap);
+    assert.equal(model.calls.length,1);
+  }
+});
+test("QA rechecks evidence after answering and rejects concurrent sends",async()=>{
+  const entered=Promise.withResolvers(),finish=Promise.withResolvers();
+  const model=fakeSynthesis(async p=>{
+    if (!p.evidence) return articlePlan;
+    entered.resolve(); await finish.promise; return quoteQA(p);
+  });
+  const {call}=await fixture({sessions:trialRows},model);
+  const preview=await call("qa-plan",nextQA(await call("qa-start",question)));
+  const running=call("qa-answer",answerQA(preview));
+  await entered.promise;
+  await assert.rejects(call("qa-answer",answerQA(preview)),/正在处理/);
+  await call("remove",{id:trialRows[0].id});
+  finish.resolve();
+  await assert.rejects(running,/已变化/);
+  assert.equal(model.calls.length,2);
+});
+
+test("QA pairs initial request with its real reply despite unrelated newer reports",async()=>{
+  const messages=[
+    {role:"user",text:"发布这篇文章",position:8,at:"2026-11-01"},
+    {role:"assistant",text:"已上传到 example/posts",position:143,at:"2026-11-01"},
+    ...Array.from({length:18},(_,n)=>({role:"assistant",text:"文章发布到了哪个仓库 记录"+n,position:200+n,at:"2026-11-02"})),
+  ];
+  const {call}=await fixture({sessions:[{...trialRows[0],messages}]});
+  const result=await call("qa-local",{query:"文章发布到了哪个仓库"});
+  assert.ok(result.refs.some(r=>r.position===143));
+  assert.ok(result.refs.some(r=>r.position===8));
+  assert.ok(result.refs.length<=12);
+});
+
+test("QA can skip planning and keeps valid conclusions when other claims fail",async()=>{
+  const model=fakeSynthesis(p=>({items:[...quoteQA(p).items,
+    {text:"错误地多报了 991 条记录",refs:[p.evidence[0].id]},
+    {text:"伪造来源",refs:[999]}]}));
+  const {call}=await fixture({sessions:trialRows},model);
+  const start=await call("qa-start",{query:"文章",project:"/docs",fromLocal:true});
+  assert.equal(start.stage,"review");
+  assert.equal(model.calls.length,0);
+  const value=await call("qa-answer",answerQA(start));
+  assert.equal(value.items.length,1);
+  assert.equal(value.rejected.length,2);
+  assert.equal(value.calls,1);
+  assert.doesNotMatch(JSON.stringify(value),/991|伪造来源/);
+});
+test("QA project recap and memory cards remain scoped and replacements are not sent",async()=>{
+  const ready={...card("ready"),title:"归档周期",scope:"/docs"};
+  const pending={...ready,id:"pending",detail:"替换前"};
+  const memory={cards:[pending,ready],seen:{},draft:{id:"draft",scanned:1,remaining:0,unreadable:0,
+    proposals:[{...ready,id:"replacement",replace:"pending"}],seen:{},model:"mock"}};
+  const recap=label=>({cards:[{...card("project"),category:"decision",title:"归档周期",detail:label}],seen:{}});
+  const model=fakeSynthesis(()=>({groups:[["归档周期"]]}));
+  const {call}=await fixture({memory,recaps:{"/docs":recap("项目决定"),"/other":recap("不同项目")}},model);
+  const value=await call("qa-plan",nextQA(await call("qa-start",question)));
+  assert.equal(value.evidence.length,2);
+  assert.match(JSON.stringify(value.evidence),/项目决定/);
+  assert.doesNotMatch(JSON.stringify(value.evidence),/替换前|不同项目|\/docs/);
+});
+test("QA resolves a newly synthesized topic to original evidence, never to the model's paraphrase",async()=>{
+  const model=fakeSynthesis(p=>p.mode?{items:[{kind:"经验",title:"冷归档",detail:"模拟归纳",refs:[1]}]}:{groups:[["冷归档"]]});
+  const {call}=await fixture({sessions:trialRows},model);
+  const input={mode:"topic",refs:[{sessionId:trialRows[0].id,position:9}]};
+  const preview=await call("synthesis-preview",input);
+  await call("synthesis-generate",{...input,previewId:preview.key});
+  const value=await call("qa-plan",nextQA(await call("qa-start",question)));
+  assert.ok(value.refs.some(r=>r.position===9));
+  assert.doesNotMatch(JSON.stringify(value.evidence),/模拟归纳/);
+});
+test("QA short-circuits repeated follow-up searches and rejects sending zero selected references",async()=>{
+  const model=fakeSynthesis(p=>p.evidence?{missing:"未核实",...articlePlan}:articlePlan);
+  const {call}=await fixture({sessions:trialRows},model);
+  const start=async()=>call("qa-plan",nextQA(await call("qa-start",question)));
+  const first=await start();
+  await assert.rejects(call("qa-answer",answerQA(first,[])));
+  assert.equal(model.calls.length,1);
+  const value=await call("qa-answer",answerQA(await start()));
+  assert.match(value.gap,/重复/);
+  assert.equal(value.calls,2);
+});
+
+test("QA warm index with 1000 local sessions reads the older matching transcript only",async t=>{
+  const {projectRow}=await import("../read-index.js");
+  const store=await openIndex("");
+  const rows=Array.from({length:1000},(_,i)=>({id:"codex:"+i,title:"计划",local:true,source:"codex",project:"/demo",at:""}));
+  const transcript=row=>({...row,messages:[{role:"user",text:row===rows[997]?"retention-plan":"weekly-plan",at:""}]});
+  for(const row of rows) store.set("local:"+row.id,{version:1,...projectRow(transcript(row),true)});
+  let reads=0;
+  const {call}=await fixture({},null,{list:async()=>({rows}),stamp:()=>1,read:async id=>{
+    reads++;
+    return transcript(rows.find(r=>r.id===id));
+  }},store);
+  const started=performance.now();
+  const value=await call("qa-local",{query:"retention-plan"});
+  t.diagnostic("1000 sessions, warm read "+Math.round(performance.now()-started)+" ms, "+reads+" transcript reads");
+  assert.equal(reads,1);
+  assert.equal(value.refs[0].sessionId,"codex:997");
+  assert.equal(value.stats.filtered,999);
+});
+
+test("QA resolves a quote locally, ignores duplicates and never displays unverified gap claims",async()=>{
+  const model=fakeSynthesis(({evidence})=>{
+    if (!evidence) return {groups:[["远端"]]};
+    const id=evidence.find(e=>e.text.includes("https://")).id;
+    return {items:[{quote:id},{quote:id}],gap:"已于 21:30 完成。"};
+  });
+  const {call}=await fixture({sessions:trialRows},model);
+  const preview=await call("qa-plan",nextQA(await call("qa-start",question)));
+  const value=await call("qa-answer",answerQA(preview));
+  assert.equal(value.items.length,1);
+  assert.equal(value.items[0].quoted,true);
+  assert.equal(value.items[0].text,trialRows[0].messages.at(-1).text);
+  assert.doesNotMatch(value.gap,/21:30/);
+  assert.equal(model.calls.length,2);
+});
+
+test("QA clarification offers a local preview with no automatic follow-up, cancellation stops it",async()=>{
+  const model=fakeSynthesis(()=>({clarify:"你指什么范围？"}));
+  const {call}=await fixture({sessions:trialRows},model);
+  const preview=await call("qa-plan",nextQA(await call("qa-start",{query:"文章的结果",project:"/docs"})));
+  assert.equal(preview.stage,"review");
+  assert.equal(preview.clarify,"你指什么范围？");
+  assert.equal(model.calls.length,1);
+  assert.ok(preview.evidence.length);
+  await call("qa-cancel",{id:preview.id});
+  await assert.rejects(call("qa-answer",answerQA(preview)),/失效/);
+  assert.equal(model.calls.length,1);
+});
+
+for(const [name,item,why] of [
+  ["excluded quote",{quote:2},/未提供/],
+  ["question quoted as fact",{quote:1},/提问/],
+  ["recombined time",{text:"时间是 11:25",refs:[1]},/数字或时间/],
+  ["truncated link",{text:"地址 https://example.org/team",refs:[1]},/链接/],
+]) test("QA blocks "+name,async()=>{
+  const row={...trialRows[0],messages:[
+    {role:"user",position:1,at:"",text:"排期从 11:30 调到 10:25，详见 https://example.org/team-alpha 吗？"},
+    {role:"assistant",position:5,at:"",text:"稍后核实。"}
+  ]};
+  const model=fakeSynthesis(p=>p.evidence?{items:[item]}:{groups:[["排期"]]});
+  const {call}=await fixture({sessions:[row]},model);
+  const preview=await call("qa-plan",nextQA(await call("qa-start",question)));
+  assert.equal(preview.refs[0].position,1);
+  await assert.rejects(call("qa-answer",answerQA(preview,[1])),why);
+});
+
+test("a follow-up uses only the selected session, only after reviewing the new question",async()=>{
+  const model=fakeSynthesis(()=>({items:[{quote:1}]}));
+  const {call}=await fixture({sessions:trialRows},model);
+  const args={query:"最后结果呢？",lookup:"文章",fromLocal:true,sessionId:"codex:session"};
+  const preview=await call("qa-start",args);
+  assert.equal(preview.stage,"review");
+  assert.equal(preview.query,args.query);
+  assert.equal(model.calls.length,0);
+  assert.ok(preview.refs.length>=2);
+  assert.ok(preview.refs.every(r=>r.sessionId===args.sessionId));
+  const result=await call("qa-answer",answerQA(preview,[1]));
+  assert.equal(result.query,args.query);
+  assert.equal(model.calls[0].query,args.query);
+  assert.equal(model.calls[0].evidence.length,1);
+  assert.doesNotMatch(JSON.stringify(model.calls),/另一个工作区|codex:session/);
+  await assert.rejects(call("qa-start",{...args,project:"/other"}),/没有可供核对/);
+  await assert.rejects(call("qa-start",{...args,sessionId:"unknown"}),/没有可供核对/);
+});
+test("a follow-up cannot expand beyond the selected conversation",async()=>{
+  const model=fakeSynthesis(()=>({missing:"其他会话",groups:[["文章"]]}));
+  const {call}=await fixture({sessions:trialRows},model);
+  const preview=await call("qa-start",{query:"下一步",lookup:"文章",sessionId:"codex:session",fromLocal:true});
+  await assert.rejects(call("qa-answer",answerQA(preview)),/格式异常/);
+  assert.equal(model.calls.length,1);
+});
+
+test("the same explicit GitHub coordinate yields a clickable local source and a checked model answer",async()=>{
+  const row={...trialRows[0],messages:[
+    {role:"user",position:8,text:"发布这篇文章，推送到 github",at:""},
+    {role:"assistant",position:143,text:"文章已发布并推送到 GitHub（`example/my-site` 的 `main`，提交 `9b15448`）。",at:""}]};
+  const url="https://github.com/example/my-site";
+  const model=fakeSynthesis(({evidence})=>({items:[{text:url,refs:[evidence.find(e=>e.role==="assistant").id]}]}));
+  const {call}=await fixture({sessions:[row]},model);
+  const args={query:"我的文章的 github 地址是什么"};
+  const local=await call("qa-local",args);
+  assert.deepEqual(local.links,[{url,sessionId:row.id,position:143}]);
+  assert.equal(model.calls.length,0);
+  const preview=await call("qa-start",{...args,sessionId:row.id,fromLocal:true});
+  const result=await call("qa-answer",answerQA(preview));
+  assert.equal(result.items[0].text,url);
+  assert.equal(result.refs[result.items[0].refs[0]-1].position,143);
+});
+
+test("follow-up retrieves distant new evidence without including other sessions or auto-sending",async()=>{
+  const messages=Array.from({length:32},(_,position)=>({position,role:"assistant",at:"",text:"旁支讨论"+position}));
+  messages[1].text="已经发布文章";
+  messages[26].text="失败原因是超时";
+  const model=fakeSynthesis(()=>({items:[]}));
+  const {call}=await fixture({sessions:[{...trialRows[0],messages},{...trialRows[1],messages:[{...messages[26],text:"失败原因是配置"}]}]},model);
+  const origin=await call("qa-local",{query:"发布文章"});
+  assert.ok(!origin.refs.some(r=>r.position===26));
+  const step=await call("qa-start",{fromLocal:true,sessionId:trialRows[0].id,lookup:"发布文章",query:"失败原因是什么？"});
+  assert.ok(step.refs.some(r=>r.position===26));
+  assert.ok(step.refs.some(r=>r.position===1));
+  assert.ok(step.refs.every(r=>r.sessionId===trialRows[0].id));
+  assert.equal(model.calls.length,0);
+});
+
+test("bare paths, subpaths and unrelated hosts do not become GitHub addresses",async()=>{
+  const {repositoryLinks}=await import("../relations.js");
+  for(const text of ["修改 src/index.js","https://notgithub.com/example/demo","GitHub（foo/bar/baz）","https://example.com/github.com/foo/bar"])
+    assert.deepEqual(repositoryLinks(text),[]);
+});
+
+test("broad answers surface delivery evidence across older sessions and skip question envelopes",async()=>{
+  const sessions=Array.from({length:13},(_,i)=>({...trialRows[0],id:"codex:work"+i,title:"新插件"+i,
+    at:"2026-10-"+(10+i),messages:[
+      {position:1,role:"user",at:"",text:"插件怎么用"+i},
+      {position:5,role:"assistant",at:"",text:i===0?"已提交绘图插件、笔记插件和导出插件。":"插件用法"+i},
+      {position:9,role:"user",at:"",text:"<send_user_message_question_reply>做了哪些插件"+i}
+    ]}));
+  const model=fakeSynthesis(()=>({items:[]}));
+  const {call}=await fixture({sessions},model);
+  const preview=await call("qa-start",{query:"做了哪些插件",fromLocal:true,wide:true});
+  assert.equal(preview.stats[0].opened,13);
+  assert.equal(preview.refs.length,12);
+  assert.equal(new Set(preview.refs.map(r=>r.sessionId)).size,12);
+  assert.ok(preview.refs[0].text.includes("绘图"));
+  assert.ok(!JSON.stringify(preview.evidence).includes("question_reply"));
+  assert.equal(model.calls.length,0);
+});
+
+test("typeahead shows adjacent original turns across sessions, no model or saved cards",async()=>{
+  const model=fakeSynthesis(()=>{throw Error("must stay local");});
+  const sessions=trialRows.map((r,i)=>({...r,title:"插件",messages:[
+    {position:8,role:"user",text:"开发插件"+i,at:""},
+    {position:143,role:"assistant",text:"完成了插件"+i,at:""},
+    {position:144,role:"user",text:"<send_user_message_question_reply>做了哪些插件",at:""}
+  ]}));
+  const {call}=await fixture({sessions},model);
+  const query="做了哪些插件";
+  const r=await call("qa-context",{query});
+  assert.equal(r.matches.length,2);
+  assert.ok(r.tokens.includes("插件"));
+  for(const row of r.matches){
+    assert.deepEqual(row.turns.map(m=>m.role),["user","assistant"]);
+    assert.ok([8,143].includes(row.position));
+    assert.doesNotMatch(JSON.stringify(row),/question_reply/);
+  }
+  assert.equal((await call("qa-context",{query,project:"/docs"})).matches.length,1);
+  assert.equal((await call("qa-context",{query:"不存在的关键词xyzzy"})).matches.length,0);
+  assert.equal(model.calls.length,0);
+});
+test("typeahead clips around the match and skips sensitive adjacent turns",async()=>{
+  const row={...trialRows[0],messages:[
+    {role:"user",text:"密码=sample",position:12,at:""},
+    {role:"assistant",text:"前".repeat(550)+"导入记录"+"后".repeat(600),position:55,at:""}]};
+  const {call}=await fixture({sessions:[row]});
+  const value=await call("qa-context",{query:"导入记录"});
+  assert.equal(value.matches[0].turns.length,1);
+  assert.match(value.matches[0].turns[0].text,/导入记录/);
+  assert.ok(value.matches[0].turns[0].text.length<=202);
+  assert.doesNotMatch(JSON.stringify(value),/sample/);
+  await assert.rejects(call("qa-context",{query:"   "}));
+});
+test("typeahead prefers the complete phrase to a partial word repeated in both turns",async()=>{
+  const sessions=trialRows.map((row,i)=>({...row,title:i?"整理":"文件夹",messages:[
+    {role:"user",text:i?"介绍一下":"打开文件夹",at:"",position:1},
+    {role:"assistant",text:i?"文件对比可以逐行比较":"右键打开文件夹",at:"",position:5}
+  ]}));
+  const {call}=await fixture({sessions});
+  const hits=await call("qa-context",{query:"文件对比"});
+  assert.deepEqual(hits.tokens,["文件对比"]);
+  assert.deepEqual(hits.matches.map(r=>r.sessionId),[sessions[1].id]);
+  assert.equal((await call("qa-context",{query:"？"})).matches.length,0);
+});
+
+test("typeahead starts up to three reads, never queues more after cancellation",async()=>{
+  const {suggestContexts}=await import("../evidence.js");
+  const control=new AbortController();
+  let reads=0;
+  const gate=Promise.withResolvers();
+  const ready=Promise.withResolvers();
+  const env={snapshot:async(_scope,_signal,fast)=>{
+    assert.equal(fast,true);
+    return {rows:Array.from({length:18},(_,i)=>({...trialRows[0],id:"codex:"+i}))};
+  },cached:()=>null,read:async row=>{
+    if(++reads===3) ready.resolve();
+    await gate.promise;
+    return row;
+  }};
+  const pending=suggestContexts(env,{query:"文章"},control.signal);
+  await ready.promise;
+  assert.equal(reads,3);
+  control.abort();
+  gate.resolve();
+  await assert.rejects(pending,{name:"AbortError"});
+  assert.equal(reads,3);
+});

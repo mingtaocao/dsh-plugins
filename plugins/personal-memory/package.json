@@ -1,6 +1,6 @@
 {
   "name": "dsh-personal-memory",
-  "version": "1.8.0",
+  "version": "2.5.1",
   "private": true,
   "type": "module",
   "description": "Local session library and on-demand recall for DeepSeek Harness",
@@ -17,11 +17,17 @@
     "profile.js",
     "fusion.js",
     "insights.js",
+    "knowledge.js",
+    "evidence.js",
+    "investigation.js",
+    "relations.js",
+    "synthesis.js",
     "imports.js",
     "recap.js",
     "client.js",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "PROCESSING.md"
   ],
   "dsh": {
     "bundle": {

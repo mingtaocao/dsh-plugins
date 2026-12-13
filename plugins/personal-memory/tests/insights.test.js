@@ -81,3 +81,42 @@ test("attention skips private, archived, draft replacements and finished work", 
   assert.deepEqual(queue.reviews.map(c => c.id), ["visible"]);
   assert.deepEqual(queue.tasks.map(c => [c.project, c.blocked]), [["/b/demo", true], ["/a/demo", false]]);
 });
+
+import { userTakeaways } from "../insights.js";
+test("local quotes skip commands and questions, keeping the original user position", () => {
+  assert.deepEqual(userTakeaways([
+    { role: "user", text: "<command-name>请记住这段内容</command-name>" },
+    { role: "user", text: "我希望如何做呢？" },
+    { role: "user", position: 28, text: "&#x20;请记住以后都使用中文。" },
+  ]), [{ kind: "规则", text: "请记住以后都使用中文。", position: 28 }]);
+});
+test("review previews keep unapproved follow-ups out of confirmed tasks", () => {
+  const queue = attention({ recaps: { "/a": { cards: [], draft: { proposals: [
+    { category: "followup", title: "复测" }, { category: "followup", title: "发布" },
+  ] } } } });
+  assert.equal(queue.tasks.length, 0);
+  assert.deepEqual(queue.drafts[0].sample, [{ category: "followup", count: 2, title: "复测" }]);
+});
+
+import { ask } from "../insights.js";
+function streamFixture(chunks, efforts) {
+  return {prepareCall:async(options,signal,choose)=>{
+    assert.equal(options.maxTokens,8000);
+    const config=choose({reasoningEffort:"high"},{reasoning:{efforts}});
+    assert.equal(config.reasoningEffort,efforts.some(e=>e.id==="off")?"off":"high");
+    return {config,async *stream(){yield* chunks;}};
+  }};
+}
+test("structured requests disable optional reasoning only when supported",async()=>{
+  for (const efforts of [[{id:"off"}],[{id:"high"}]]) {
+    const runtime=streamFixture([{type:"text-delta",text:"{}"},{type:"finish",reason:{kind:"stop"}}],efforts);
+    assert.equal(await ask(runtime,{},"test",{},new AbortController().signal),"{}");
+  }
+});
+for (const [kind,pattern] of [["max-tokens",/上限/],["error",/HTTP 429/],["aborted",/中止/],["stop",/未返回正文/],["incomplete",/提前结束/]]) {
+  test("model failure diagnostics "+kind,async()=>{
+    const chunks=kind==="incomplete"?[]:[{type:"finish",reason:{kind,error:{status:429,message:"private"}}}];
+    await assert.rejects(ask(streamFixture(chunks,[]),{},"test",{},new AbortController().signal),
+      e=>pattern.test(e.message) && !e.message.includes("private"));
+  });
+}

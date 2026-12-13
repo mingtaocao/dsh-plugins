@@ -1,9 +1,12 @@
+import { investigations } from "./investigation.js";
+import { prepareSynthesis, synthesize, synthesisSchema } from "./synthesis.js";
+import { buildKnowledge, questionMatcher, citedAnswer } from "./knowledge.js";
 import { profile, windowsFor } from "./profile.js";
 import { createHash, randomUUID } from "node:crypto";
 import { compareMemories, mergeMemories } from "./fusion.js";
 import { projectIndex, projectKey, memoryLayers } from "./project.js";
 import { openIndex, possibleHit, storageRoot, timelineIndex } from "./read-index.js";
-import { attention, digestOf, reviewStatus, semanticPreview, semanticSearch, discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
+import { ask, personalMatches, attention, digestOf, reviewStatus, semanticPreview, semanticSearch, discover, analyze, analysisSchema, prepareAnalysis, transcriptDigest, overview } from "./insights.js";
 import { localCatalog } from "./local.js";
 import { z } from "zod";
 import { dshContextSummaries, dshTranscript, imports, parseImport, searchSession, searchSessions, sessionOverview, summary } from "./history.js";
@@ -14,7 +17,10 @@ import { checkDuplicates, relatedCards, bundleSchema, approveRecap, collectChang
 export const inject = ["storageDomain", "connection"];
 const route = "/api/dsh-personal-memory";
 const stateSchema = z.object({
+  dismissed: z.array(z.string().length(64)).max(1000).optional(),
+  savedTopics: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
   automatic: z.object({ sources: z.array(z.enum(["dsh", ...imports])), provider: z.string(), model: z.string() }).optional(),
+  syntheses: z.array(synthesisSchema).max(60).optional(),
   analyses: z.array(analysisSchema).max(300).optional(),
   allowRecall: z.boolean().optional(),
   includeImports: z.boolean(),
@@ -34,7 +40,7 @@ const byDate = (a, b) => b.at.localeCompare(a.at);
 const pageOffset = value => Number.isSafeInteger(value) && value > 0 ? value : 0;
 
 const checksum = data => createHash("sha256").update(JSON.stringify(data)).digest("hex");
-const knowledge = ({ memory, recaps, saved }) => ({ memory, recaps, saved });
+const knowledge = ({ memory, recaps, saved, dismissed, savedTopics }) => ({ memory, recaps, saved, dismissed, savedTopics });
 const backupSchema = z.object({ format: z.literal("dsh-personal-memory/1"), checksum: z.string(), data: stateSchema });
 function readBackup(file) {
   const parsed = backupSchema.safeParse(file);
@@ -274,10 +280,150 @@ export async function install(ctx, local, store) {
   ctx.effect(() => () => { local.close?.(); timeline.close(); });
 
 
+  const questions = investigations({
+    model, runtime:()=>ctx.get("llm"),cached:timeline.cached,
+    async snapshot(scope,signal,fast=false) {
+      const data=domain.global.get();
+      const [native,external]=await Promise.all([catalog(signal),
+        fast?local.list(false,true).then(snapshot=>externalRows(data,snapshot)):externalRows(data)]);
+      signal.throwIfAborted();
+      const rows=[...native,...external]
+        .filter(row=>!scope.project || scope.project===row.project).sort(byDate);
+      return {data,rows:await titles(rows,signal)};
+    },
+    read:(row,signal)=>row.local ? local.read(row.id,signal) : readHistory(row),
+  });
+  const synthJobs = new Map();
+  function cancelSyntheses() {
+    questions.clear();
+    for (const controller of synthJobs.values()) controller.abort();
+  }
+  ctx.effect(() => cancelSyntheses);
+  async function synthesisRequest(input, requestSignal) {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([requestSignal,controller.signal,AbortSignal.timeout(110000)]);
+    const selection = model();
+    async function prepare() {
+      const data = domain.global.get();
+      let native;
+      return prepareSynthesis(input,data,model(),async id => {
+        if (id.startsWith("dsh:")) native ??= new Map((await catalog(signal)).map(r=>[r.id,r]));
+        const row = id.startsWith("dsh:") ? native.get(id) : await externalById(data,id);
+        return row && readHistory(row);
+      },signal);
+    }
+    const preview = await prepare();
+    if (input.op === "synthesis-preview") return preview;
+    const {key,cached}=preview;
+    if (key!==input.previewId || selection?.model!==preview.model || selection.provider!==preview.provider)
+      throw Error("材料、模型或分析方式已变化，请重新预览。");
+    if (cached) return {items:cached,at:preview.at};
+    if (synthJobs.has(key)) throw Error("同一批材料正在归纳，请稍后查看。");
+    synthJobs.set(key,controller);
+    try {
+      const items = await synthesize(ctx.get("llm"),selection,preview,signal);
+      return await write(async()=>{
+        signal.throwIfAborted();
+        if ((await prepare()).key!==key) throw Error("归纳时材料或模型发生变化，结果未保存。");
+        signal.throwIfAborted();
+        const data=domain.global.get();
+        const record={key,items,origins:preview.origins,at:new Date().toISOString()};
+        await domain.global.set({...data,syntheses:[record,...(data.syntheses??[]).filter(r=>r.key!==key)].slice(0,60)});
+        return record;
+      });
+    } finally { synthJobs.delete(key); }
+  }
+
+  async function desk(input, signal) {
+    const data = domain.global.get();
+    const snapshot = await local.list(false, true);
+    const rows = [...await catalog(signal), ...await externalRows(data, snapshot)].sort(byDate);
+    const selected = rows.slice(0, 500);
+    const analyses = new Map(data.analyses?.map(a=>[a.id,a]));
+    const results = selected.map(row => timeline.lookup(row,analyses.get(row.id)));
+    const sessions = results.flatMap(r => r.outline && !r.failed ? [{ ...r.session, outline:r.outline, tech:r.tech?.map(([name]) => name), digest:r.digest }] : []);
+    const keyword = typeof input.keyword === "string" ? input.keyword.slice(0,120) : "";
+    for (const s of sessions) {
+      if (!s.summary) continue;
+      const saved=analyses.get(s.id);
+      const positions=new Set(saved.facts.map(f=>f.position));
+      s.outline = {...s.outline,title:saved.title || s.outline.title,
+        events:s.outline.events.map(e=>positions.has(e.position) && e.role==="user" ?
+          {...e,tags:[...new Set([...e.tags,...saved.topics])]} : e)};
+    }
+    const result = buildKnowledge(sessions, data, Date.now(), input.span, input.offset, keyword);
+    const summaries = new Map(sessions.map(s => [s.id, s.outline]));
+    function withReplies(e) {
+      const events = summaries.get(e.sessionId).events;
+      const start = events.findIndex(m=>m.position===e.position);
+      if (start<0 || e.role!=="user") return e;
+      const context=[];
+      for (const next of events.slice(start+1,start+5)) {
+        if (next.ordinal !== e.ordinal+context.length+1) break;
+        const item={...next,sessionId:e.sessionId,source:e.source,title:e.title};
+        if (next.role==="assistant") return {...e,context,reply:item};
+        // Stop when the next request clearly changes the object of work.
+        const clarification = /主要看|重点是|具体是|说的是|指的是|准确地说|补充一下|to clarify/i.test(next.text) &&
+          (!next.action || !e.action || next.action===e.action);
+        if (e.target && next.target && e.target!==next.target && !clarification) break;
+        context.push(item);
+      }
+      return e;
+    }
+    const compact = (list, limit) => list.slice(0,limit).map(g => ({ ...g, rows:g.rows.slice(0,24).map(withReplies) }));
+    const total = rows.length;
+    const stats = { total, summaries:sessions.filter(s=>s.summary).length, used:sessions.length, pending:results.filter(r => r.pending).length,
+      failures:results.filter(r => r.failed).length, scanning:!!snapshot.scan?.active, omitted:result.omitted };
+    const titles = Object.fromEntries(sessions.map(s => [s.id, s.outline.title]));
+    const confirmed = (data.memory?.cards ?? []).filter(c => c.scope &&
+      !data.memory.draft?.proposals.some(p => p.replace === c.id));
+    const latest = sessions[0];
+    const related = latest ? personalMatches({project:latest.project,messages:latest.outline.events}, {cards:confirmed}) : [];
+    const recent = result.recent;
+    for (const r of recent) r.ai = sessions.find(s=>s.id===r.id)?.summary;
+    const modelRefs=latest?.outline.events.filter(e=>e.role==="user").slice(-3).map(e=>({sessionId:latest.id,position:e.position})) ?? [];
+    const report = result.report;
+    if (input.home) return { stats, titles, related, recent, modelRefs, topics:compact(result.topics,3),
+      routines:compact(result.routines,2), candidates:result.candidates.slice(0,3),
+      report:{ start:report.start, end:report.end, highlights:result.highlights } };
+    const seeds=sessions.flatMap(s=>{
+      const users=s.outline.events.filter(e=>e.role==="user");
+      const lead=users.find(e=>e.kind==="决定" || e.kind==="偏好" || e.kind==="做法") || users[0];
+      return lead ? [{sessionId:s.id,position:lead.position,source:s.source}] : [];
+    });
+    return { ...result, stats, titles, related, seeds, topics:compact(result.topics,60), histories:compact(result.histories,100),
+      routines:compact(result.routines,60), candidates:result.candidates.slice(0,150).map(withReplies),
+      tools: [...new Set(sessions.flatMap(s => s.tech ?? []))], savedTopics:data.savedTopics ?? [] };
+  }
+
+  async function historyAnswer(input, signal) {
+    const matcher = questionMatcher(input.query);
+    const cache = new Map(domain.global.get().analyses?.map(a=>[a.id,a]));
+    const data = domain.global.get();
+    const rows = [...await catalog(signal), ...await externalRows(data)].filter(r => !input.project || input.project === r.project).sort(byDate);
+    let failed = 0;
+    for (const row of rows) {
+      signal.throwIfAborted();
+      try { matcher.add(await readHistory(row),cache.get(row.id)); }
+      catch { signal.throwIfAborted(); failed++; }
+    }
+    const answer = matcher.answer();
+    const query = input.query.trim();
+    const selection = model();
+    const payload = { query, sources:answer.refs.map(({ role, at, text },i) => ({ id:i+1, role, at, text })) };
+    const previewId = digestOf([payload, selection, answer.refs.map(e => [e.sessionId, e.position])]);
+    if (input.op === "question") return { ...answer, failed, total:rows.length, model:selection?.model, previewId, payload };
+    if (!selection || !answer.refs.length || input.previewId !== previewId) throw Error("来源或模型已变化，请重新提问并预览。");
+    const raw = await ask(ctx.get("llm"), selection,
+      '依据给定记录回答问题。先给结论，再区分用户反馈、助手建议、失败和后续改变。无法证实时指出局限，不把助手声称成功当作验收。仅输出 JSON {"items":[{"text":"中文回答","refs":[1]}]}。每条不超过500字，引用实际支持它的来源编号，最多8条，无证据返回空数组。',
+      payload, AbortSignal.any([signal, AbortSignal.timeout(90000)]));
+    return citedAnswer(raw,answer.refs);
+  }
+
   function autoStatus() {
     const selection = model();
     const saved = domain.global.get().automatic;
-    return { cached: domain.global.get().analyses?.length ?? 0, sources: saved?.sources ?? [], model: selection?.model, provider: selection?.provider,
+    return { synthesized: domain.global.get().syntheses?.length ?? 0, cached: domain.global.get().analyses?.length ?? 0, sources: saved?.sources ?? [], model: selection?.model, provider: selection?.provider,
       paused: !!saved?.sources.length && (saved.model !== selection?.model || saved.provider !== selection?.provider) };
   }
 
@@ -579,12 +725,32 @@ export async function install(ctx, local, store) {
         } else input = await request.json();
         op = input.op;
         let value;
-        if (op === "attention") value = attention(domain.global.get());
+        if (op === "synthesis-preview" || op === "synthesis-generate") value = await synthesisRequest(input,request.signal);
+        else if (op === "desk") value = await desk(input,request.signal);
+        else if (typeof op==="string" && op.startsWith("qa-")) value=await questions.run(input,request.signal);
+        else if (op === "question" || op === "answer") value = await historyAnswer(input,request.signal);
+        else if (op === "dismiss" || op === "topic") value = await write(async () => {
+          const data = domain.global.get();
+          const field = op === "topic" ? "savedTopics" : "dismissed";
+          const key = typeof input.key === "string" ? input.key.trim() : "";
+          const all = new Set(data[field] ?? []);
+          if (op === "dismiss" && input.reset === true) all.clear();
+          else {
+            if (op === "topic" ? !key || key.length > 120 : !/^[a-f0-9]{64}$/.test(key)) throw Error("无效的条目。");
+            if (input.remove) all.delete(key);
+            else all.add(key);
+          }
+          if (all.size > (op === "topic" ? 50 : 1000)) throw Error("条目已达上限，请先清理。");
+          await domain.global.set({ ...data, [field]:[...all] });
+          return true;
+        });
+        else if (op === "attention") value = attention(domain.global.get());
         else if (op === "auto-status") value = autoStatus();
         else if (op === "clear-analyses") {
           value = await write(async () => {
             autoController?.abort();
-            await domain.global.set({ ...domain.global.get(), analyses: [], automatic: undefined });
+            cancelSyntheses();
+            await domain.global.set({ ...domain.global.get(), analyses: [], syntheses: [], automatic: undefined });
             return autoStatus();
           });
         }
@@ -620,7 +786,7 @@ export async function install(ctx, local, store) {
           let file = input.file;
           if (partial) {
             if (!file.data || checksum(file.data) !== file.checksum ||
-              Object.keys(file.data).some(k => !["memory", "recaps", "saved"].includes(k)))
+              Object.keys(file.data).some(k => !["memory", "recaps", "saved", "dismissed", "savedTopics"].includes(k)))
               throw Error("记忆备份已损坏。");
             const payload = { ...file.data, sessions: [], includeImports: false };
             file = { format: "dsh-personal-memory/1", data: payload, checksum: checksum(payload) };
@@ -634,6 +800,7 @@ export async function install(ctx, local, store) {
               projects: Object.keys(data.recaps ?? {}).length };
             if (generating.size || input.revision !== revision) throw Error("数据正在变化，请重新预览。");
             autoController?.abort();
+            cancelSyntheses();
             await domain.global.set(partial ? { ...current, ...knowledge(data), allowRecall: false } : data);
             if (!partial) {
               await local.reset?.();
@@ -726,7 +893,7 @@ export async function install(ctx, local, store) {
             overall: rows.length, saved: rows.filter(row => favorite(data.saved?.[row.id])).map(row => row.id),
             includeImports: data.includeImports, dshAvailable: !!sessionQuery,
           };
-        } else if (["open", "session-overview", "summary-preview", "summary-generate"].includes(op)) {
+        } else if (["open", "personal-matches", "session-overview", "summary-preview", "summary-generate"].includes(op)) {
           let row;
           if (typeof input.id === "string" && input.id.startsWith("dsh:")) {
             const [match] = await titles((await catalog(request.signal)).filter(row => row.id === input.id), request.signal);
@@ -736,12 +903,13 @@ export async function install(ctx, local, store) {
             if (match) row = await readHistory(match);
           }
           if (!row) throw Error("会话已不存在。");
+          if (op === "personal-matches") return Response.json({ ok: true, value: personalMatches(row, domain.global.get().memory) });
           if (op.startsWith("summary-")) {
             const selection = model();
             if (!selection) throw Error("请先配置默认模型。");
             const signal = AbortSignal.any([request.signal, AbortSignal.timeout(110_000)]);
             const prior = domain.global.get().analyses?.find(item => item.id === row.id);
-            const batch = await prepareAnalysis(row, selection, prior, signal);
+            const batch = await prepareAnalysis(row, selection, prior?.relations ? prior : undefined, signal);
             if (op === "summary-preview") return Response.json({ ok: true, value: batch });
             if (input.previewId !== batch.previewId || !batch.messages.length) throw Error("请重新预览会话。");
             const result = batch.cached ? prior : await analyze(ctx.get("llm"), selection, row, batch, signal, prior);
@@ -802,7 +970,7 @@ export async function install(ctx, local, store) {
             if (!data.sessions.some(row => row.id === input.id)) return;
             delete saved[input.id];
             timeline.remove(input.id);
-            return domain.global.set({ ...data, saved, analyses: data.analyses?.filter(a => a.id !== input.id), sessions: data.sessions.filter(row => row.id !== input.id) });
+            return domain.global.set({ ...data, saved, syntheses: [], analyses: data.analyses?.filter(a => a.id !== input.id), sessions: data.sessions.filter(row => row.id !== input.id) });
           });
           value = true;
         } else if (op === "save" && typeof input.id === "string" &&

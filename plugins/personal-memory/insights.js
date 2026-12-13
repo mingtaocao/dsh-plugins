@@ -33,10 +33,12 @@ import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
 import { collectChanges, fingerprintBatch } from "./recap.js";
 
-const kinds = ["问题","建议","已验证","偏好","纠正","想法","待跟进","决策","进展"];
+import { relation, relationPrompt, supported } from "./relations.js";
+
+const kinds = ["问题","建议","已验证","偏好","纠正","想法","待跟进","决策","进展","目标","做法","失败","原因"];
 const finding = z.object({ kind: z.enum(kinds), text: z.string().trim().min(1).max(400),
-  position: z.number().int().positive() });
-const resultSchema = z.object({ summary: z.string().trim().min(1).max(1600),
+  position: z.number().int().nonnegative() });
+const resultSchema = z.object({ relations: z.array(relation).max(36).optional(), title: z.string().trim().min(1).max(60).optional(), summary: z.string().trim().min(1).max(1600),
   topics: z.array(z.string().trim().min(1).max(40)).max(5), facts: z.array(finding).max(12) });
 export const analysisSchema = resultSchema.extend({
   length: z.number().int().nonnegative().optional(), provider: z.string().optional(),
@@ -74,11 +76,24 @@ export function attention(data, now = Date.now()) {
     reviews.push({ id, title, detail, scope, category, ...status });
   }
   reviews.sort((a, b) => (a.due ?? "").localeCompare(b.due ?? ""));
-  return { tasks, reviews };
+  const drafts = [];
+  for (const [project, recap] of Object.entries(data.recaps ?? {})) {
+    const rows = recap.draft?.proposals;
+    if (!rows?.length) continue;
+    const sample = ["followup", "decision", "progress"].flatMap(category => {
+      const matches = rows.filter(r => r.category === category);
+      return matches.length ? [{ category, count: matches.length, title: matches[0].title }] : [];
+    });
+    drafts.push({ project, count: rows.length, sample });
+  }
+  return { tasks, reviews, drafts };
 }
 
-export async function ask(runtime, selection, instruction, input, signal) {
-  const prepared = await runtime.prepareCall({ ...selection, maxTokens: 2200 }, signal, controls => controls);
+export async function ask(runtime, selection, instruction, input, signal, maxTokens = 8000) {
+  const prepared = await runtime.prepareCall({ ...selection, maxTokens }, signal, (controls, model) => ({
+    ...controls,
+    ...(model?.reasoning?.efforts?.some(e => e.id === "off") ? { reasoningEffort: "off" } : {}),
+  }));
   let text = "", done = false;
   for await (const chunk of prepared.stream({ ...prepared.config, signal, tools: [], messages: [
     { id: randomUUID(), role: "system", source: { kind: "system-prompt" },
@@ -89,9 +104,19 @@ export async function ask(runtime, selection, instruction, input, signal) {
     signal.throwIfAborted();
     if (chunk.type === "text-delta") text += chunk.text;
     if (text.length > 32000) throw Error("模型输出过长。");
-    if (chunk.type === "finish") done = !["error", "aborted", "max-tokens"].includes(chunk.reason?.kind);
+    if (chunk.type !== "finish") continue;
+    const reason = chunk.reason?.kind;
+    if (reason === "max-tokens") throw Error("模型输出达到上限，请减少材料后重试。");
+    if (reason === "aborted") throw Error("模型请求被中止，请检查连接后重试。");
+    if (reason === "error") {
+      const status = chunk.reason?.error?.status ?? chunk.reason?.error?.statusCode;
+      const code = Number.isInteger(status) && status >= 400 && status < 600 ? "（HTTP " + status + "）" : "";
+      throw Error("模型服务返回错误" + code + "，请检查 DSH 的模型配置、登录和可用额度。");
+    }
+    done = true;
   }
-  if (!done || !text.trim()) throw Error("模型未完成分析，请重试。");
+  if (!done) throw Error("模型响应提前结束，未收到完成信号，请重试。");
+  if (!text.trim()) throw Error("模型未返回正文，请检查模型设置后重试。");
   return text.trim().replace(/^```(?:json)?\s*|\s*```$/gi, "");
 }
 
@@ -118,19 +143,30 @@ export async function prepareAnalysis(row, selection, prior, signal) {
 
 export async function analyze(runtime, selection, row, batch, signal, prior) {
   const text = await ask(runtime, selection,
-    '从双方会话提取目标、问题、解决方案和变化。只给 JSON {"summary":"中文摘要","topics":["主题"],"facts":[{"kind":"问题","text":"结论","position":1}]}。主题最多5个，每个40字以内。事实最多12条，每条400字以内。position 必须是依据消息的编号。kind 只能为 ' +
-    kinds.join("、") + "。只有用户明确反馈成功才可标为已验证，AI 提议仅为建议。待跟进仅表示未见完成记录。", batch.messages, signal);
+    '从双方会话提取目标、问题、原因、失败尝试、解决方案、验收和后续变化。标题用具体对象和动作，跳过问候和无关命令。摘要说明实际结果和仍需核实的部分。只给 JSON {"title":"具体标题，60字以内","summary":"中文摘要","topics":["主题"],"facts":[{"kind":"问题","text":"结论","position":1}]}。主题最多5个，每个40字以内。事实最多12条，每条400字以内。position 必须是依据消息的编号。kind 只能为 ' +
+    kinds.join("、") + "。只有用户明确反馈成功才可标为已验证，AI 提议仅为建议。待跟进仅表示未见完成记录。" + relationPrompt, batch.messages, signal);
   let result;
-  try { result = resultSchema.parse(JSON.parse(text)); }
+  try {
+    const raw = JSON.parse(text);
+    const relations = Array.isArray(raw.relations) ? raw.relations.slice(0,12)
+      .map(item=>relation.safeParse(item)).filter(r=>r.success).map(r=>r.data) : [];
+    result = resultSchema.parse({...raw,relations});
+  }
   catch { throw Error("模型未返回有效的结构化摘要，请重试。"); }
+  result.relations = result.relations.filter(r =>
+    supported(r, batch.messages.find(m => m.position === r.position)));
   const facts = result.facts.filter(f => {
     const m = batch.messages.find(msg => msg.position === f.position);
-    return m && (m.role === "user" || ["建议","进展","问题"].includes(f.kind));
+    if (f.kind === "已验证" && (!m || !/成功|通过|解决了|正常了|works now|passed/i.test(m.text) ||
+        /[?？]|如果|没有|未通过|不通过|失败|未成功|没解决|未解决|not /i.test(m.text))) return false;
+    return m && (m.role === "user" || ["建议","进展","问题","失败"].includes(f.kind));
   });
   if (batch.incremental && prior) {
+    result.title = prior.title || result.title;
     result.summary = (prior.summary + "\n续 · " + result.summary).slice(-1600);
     result.topics = [...new Set([...result.topics, ...prior.topics])].slice(0, 5);
     facts.unshift(...prior.facts);
+    result.relations = [...(prior.relations || []), ...result.relations].slice(-36);
   }
   return { ...result, facts: facts.slice(-12), at: new Date().toISOString(), id: row.id,
     length: row.messages.length, provider: selection.provider, model: selection.model,
@@ -218,4 +254,50 @@ export async function semanticSearch(runtime, selection, preview, signal) {
     const numbers = z.array(z.number().int().positive().max(preview.ids.length)).max(10).parse(JSON.parse(raw).matches);
     return [...new Set(numbers)].map(n => preview.ids[n - 1]);
   } catch { throw Error("检索结果格式无效，请重试。"); }
+}
+
+// Only the personal panel can request these matches. Never feed them to Agent recall.
+export function personalMatches(row, memory) {
+  const texts = row.messages.filter(m => m.role === "user").slice(-8).reverse()
+    .map(m => m.text.slice(0, 600).toLowerCase());
+  const matches = [];
+  for (const card of memory?.cards ?? []) {
+    if (card.scope && card.scope !== "*" && card.scope !== row.project) continue;
+    if (memory.draft?.proposals.some(p => p.replace === card.id)) continue;
+    const title = card.title.toLowerCase();
+    const terms = new Set(title.match(/[a-z][a-z0-9_]{2,}/g));
+    for (const pair of title.matchAll(/(?=(\p{Script=Han}{2}))/gu)) terms.add(pair[1]);
+    let best = 0, hits;
+    for (const [i, text] of texts.entries()) {
+      const shared = [...terms].filter(t => text.includes(t));
+      const specific = shared.length >= 3 || (shared.length >= 2 && shared.some(t => /[a-z]/.test(t)));
+      if (!specific && !(title.length >= 4 && text.includes(title))) continue;
+      const score = shared.length + (text.includes(title) ? 10 : 0) - i / 8;
+      if (score > best) { best = score; hits = shared; }
+    }
+    if (hits) matches.push({ card, hits: hits.slice(0, 4), score: best });
+  }
+  return matches.sort((a,b) => b.score - a.score).slice(0, 3);
+}
+
+// Extract sentences from the user's own messages, even when a question precedes the goal.
+export function userTakeaways(messages) {
+  const rules = [
+    ["目标", /初衷|目的是|目标是|就是为了|我希望|我想要/],
+    ["规则", /请记住|我习惯|以后都|每次都|默认使用|始终使用|不要再|always use|i prefer /i],
+    ["做法", /解决办法[:：]|解决方案[:：]|修复方法|用.{1,80}解决了|fixed by|solved by/i],
+  ];
+  const result = new Map();
+  for (let i = messages.length - 1; i >= 0 && result.size < rules.length; i--) {
+    const m = messages[i];
+    if (m.role !== "user" || /^\s*<(?:command-|local-command|system-)/i.test(m.text)) continue;
+    const parts = m.text.slice(0, 2400).replace(/&#x20;|&#32;|&nbsp;|\\\n/gi, " ")
+      .split(/(?<=[。！？!?])|\n/u).map(s => s.trim());
+    for (const [kind, pattern] of rules) {
+      if (result.has(kind)) continue;
+      const part = parts.find(s => s.length >= 8 && s.length <= 240 && pattern.test(s) && !/[?？]|^>|^\x60/.test(s));
+      if (part) result.set(kind, { kind, text: part, position: m.position ?? i + 1 });
+    }
+  }
+  return [...result.values()];
 }
