@@ -408,3 +408,26 @@ test("session tags count unique sessions and dates without guessing labels for o
   assert.equal(groups.find(t=>t.word==="开发").days.size,1);
   assert.ok(groups.find(t=>t.word==="未归类").all.has("c"));
 });
+
+test("board chart counts use distinct sessions, days and project paths",()=>{
+  let build;
+  vm.runInNewContext(source.replace("    const css = ","    return {boardStats,chartRows}; const css = "),{
+    window:{__ModuleLoader__:{load(mod){build=mod.factory(()=>({}));}}}
+  });
+  const now=Date.parse("2026-12-14T10:00:00Z");
+  const rows=[0,0,1,2,3,10].map((days,i)=>{
+    const at=new Date(now-days*86400000).toISOString();
+    const items=[{at,keywords:["缓存","缓存"],action:"检查缓存"}];
+    if(i!==1&&i!==5) items.push({at,keywords:["缓存"],action:"检查索引"});
+    return {sessionId:String(i),project:i%2?"/b/app":"/a/app",at,summary:"测试",items};
+  });
+  const stats=build.boardStats(rows,now);
+  const [hot,repeated,common,projects]=build.chartRows(stats,stats.projects);
+  assert.equal(hot.rows[0].count,5);
+  assert.equal(repeated.rows[0].count,5);
+  assert.equal(repeated.rows[0].extra,"6 个会话");
+  assert.equal(common.rows[0].count,2);
+  assert.deepEqual(Array.from(common.rows[0].paths).sort(),["/a/app","/b/app"]);
+  assert.equal(projects.rows.length,2);
+  assert.equal(projects.rows[0].count,3);
+});

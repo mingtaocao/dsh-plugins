@@ -1673,11 +1673,58 @@ window.__ModuleLoader__.load({
       return {...state,value:state.version===version?state.value:null,refresh:()=>load(true)};
     }
 
+    function chartRows(stats,projects) {
+      const byDays=[...stats.repeated].sort((a,b)=>b.days.size-a.days.size||b.all.size-a.all.size);
+      return [
+        {id:"hot",name:"近 7 天热点",hint:"最近 7 天至少两个会话提及的关键词",unit:"个会话",
+          rows:stats.hot.map(g=>({key:g.key,name:g.word,count:g.week.size}))},
+        {id:"repeated",name:"反复做的事",hint:"跨天且在多个会话中出现的动作",unit:"天",
+          rows:byDays.map(g=>({key:g.key,name:g.word,count:g.days.size,extra:g.all.size+" 个会话"}))},
+        {id:"common",name:"项目共性",hint:"至少两个项目都提到的关键词",unit:"个项目",
+          rows:stats.common.map(g=>({key:g.key,name:g.word,count:g.projects.size,paths:[...g.projects]}))},
+        {id:"projects",name:"活跃项目",hint:"当前 Agent 范围内有总结的会话数",unit:"个会话",
+          rows:[...projects].sort((a,b)=>b[1]-a[1]).map(([key,count])=>({key,count}))}
+      ];
+    }
+
+    function BoardChart({charts,kind,pick,label,project,choose,topic,change}) {
+      const chart=charts.find(c=>c.id===kind)||charts.find(c=>c.rows.length);
+      if(!chart) return null;
+      const projects=chart.id==="projects";
+      const peak=chart.rows[0]?.count;
+      return h("section",{className:"pm-chart","aria-label":"提炼统计"},
+        h("div",{className:"pm-chart-nav",role:"group","aria-label":"统计维度"},
+          charts.map(c=>h("button",{key:c.id,"aria-pressed":c===chart,onClick:()=>{
+            pick(c.id);
+            if(topic&&topic.kind!=="tags") change("activity");
+          }},c.name))),
+        h("small",null,chart.hint),
+        !peak&&h("p",null,chart.id==="common"&&project!==null?"选择全部项目后可比较不同项目。":"当前范围暂无符合条件的记录"),
+        chart.rows.slice(0,5).map(row=>{
+          const name=projects?label(row.key)||"未分配项目":row.name;
+          const selected=projects?project===row.key:topic?.kind===chart.id&&topic.key===row.key;
+          const paths=row.paths?.map(label);
+          const amount=row.count+" "+chart.unit;
+          return h("button",{key:row.key,className:"pm-chart-row","aria-pressed":selected,
+            title:row.paths?row.paths.join(" · "):projects?row.key||name:name+" · "+amount,
+            onClick:()=>{
+              if(projects) choose(selected?null:row.key);
+              change("activity",projects||selected?null:{kind:chart.id,key:row.key});
+            }},
+            h("span",{className:"pm-chart-name"},name),
+            paths?h("span",{className:"pm-chart-paths"},paths.slice(0,3).map((path,i)=>h("small",{key:i},path)),
+              paths.length>3&&h("small",null,"+"+(paths.length-3))):
+              h("span",{className:"pm-chart-track","aria-hidden":true},h("span",{style:{width:100*row.count/peak+"%"}})),
+            h("span",{className:"pm-chart-count"},row.extra&&h("small",null,row.extra),amount));
+        }));
+    }
+
     function ExtractionBoard({active,version,scanRevision,open,extract}) {
       const request=useDistillation(active,version,scanRevision);
       const refresh=request.refresh;
       const [project,choose]=useState(null), [agent,select]=useState("");
       const [showAll,expand]=useState(false);
+      const [chart,pickChart]=useState(null);
       const [tab,switchTab]=useState("activity"), [topic,filter]=useState(null);
       const [limit,more]=useState(15);
       const data=request.value;
@@ -1686,7 +1733,10 @@ window.__ModuleLoader__.load({
         const rows=data.rows.filter(r=>r.status!=="empty"&&r.status!=="checking");
         const scoped=rows.filter(r=>(project===null||r.project===project)&&(!agent||agent===r.source));
         const stats=boardStats(scoped);
-        return {rows,scoped,stats,tags:tagStats(stats.sessions)};
+        const projects=new Map();
+        for(const row of rows) if(row.summary&&(!agent||agent===row.source))
+          projects.set(row.project,(projects.get(row.project)||0)+1);
+        return {rows,scoped,stats,tags:tagStats(stats.sessions),charts:chartRows(stats,projects)};
       },[data,project,agent]);
       if(!active) return null;
       if(!data) return h("div",{className:"dpm-row",role:"status"},request.error||"正在核对提炼记录…",
@@ -1704,13 +1754,8 @@ window.__ModuleLoader__.load({
       const last=rows.reduce((latest,r)=>Math.max(latest,boardTime(r.extractedAt)),0);
       const waiting=scoped.filter(r=>r.status!=="done").sort((a,b)=>boardTime(b.at)-boardTime(a.at));
       const empty=scoped.filter(r=>r.status==="done"&&!r.summary);
-      const topics=[
-        ["hot","近 7 天热点","至少两个会话提及",stats.hot,g=>g.week.size+" 个会话"],
-        ["repeated","反复做的事","跨天、跨会话记录的动作",stats.repeated,g=>g.days.size+" 天 · "+g.all.size+" 个会话"],
-        ["common","项目共性","多个项目使用相同关键词",stats.common,g=>g.projects.size+" 个项目"]
-      ];
       function change(next,tag=null) {switchTab(next);filter(tag);more(15);}
-      const current=topic?.kind==="tags"?tags.find(g=>g.key===topic.key):topic&&topics.find(([key])=>key===topic.kind)?.[3].find(g=>g.key===topic.key);
+      const current=topic&&(topic.kind==="tags"?tags:stats[topic.kind]).find(g=>g.key===topic.key);
       const activeTab=current?"activity":tab;
       const buttons=[["activity","最近在做",stats.sessions.length],["results","产出记录",stats.achievements.length],
         ["extracted","最近提炼",stats.sessions.length+empty.length],["waiting","待处理",waiting.length]];
@@ -1770,21 +1815,14 @@ window.__ModuleLoader__.load({
             h("select",{"aria-label":"按 Agent 查看",value:agent,onChange:e=>{select(e.target.value);change("activity");}},
               h("option",{value:""},"全部 Agent"),names.map(n=>h("option",{key:n,value:n},sources[n]?.name||n)))),
           h("small",null,"当前范围 · ",complete(scoped)," / ",scoped.length," 个会话已完成",empty.length?" · "+empty.length+" 个无有效记忆":"")),
-        stats.sessions.length>0&&h("section",{className:"pm-facets"},
+        tags.length>0&&h("div",{className:"pm-facets dpm-row"},
           h("strong",null,"标签"),
-          h("div",{className:"dpm-row"},tags.length?tags.slice(0,showAll?tags.length:6).map(g=>h("button",{key:g.key,
+          tags.slice(0,showAll?tags.length:6).map(g=>h("button",{key:g.key,
+            title:g.word+" · "+g.all.size+" 个会话 · "+g.days.size+" 天",
             "aria-pressed":current===g,onClick:()=>change("activity",current===g?null:{kind:"tags",key:g.key})},
-            g.word,h("small",null,g.all.size," 个会话 · ",g.days.size," 天"))):h("small",null,"暂无标签"),
-            tags.length>6&&h("button",{className:"pm-link",onClick:()=>expand(!showAll)},showAll?"收起":"全部 "+tags.length+" 个"))),
-        stats.sessions.length>0&&h("div",{className:"pm-board-grid"},
-          topics.map(([kind,name,hint,groups,count])=>h("section",{key:kind},
-            h("h3",null,name),h("small",null,hint),
-            groups.length?groups.slice(0,5).map(g=>h("button",{key:g.key,"aria-pressed":current===g&&topic.kind===kind,
-              onClick:()=>change("activity",current===g&&topic.kind===kind?null:{kind,key:g.key})},
-              h("span",null,g.word),h("small",null,count(g)))):h("p",null,kind==="repeated"?"暂无重复动作":"暂无符合条件的关键词")))),
-        stats.projects.size>1&&h("div",{className:"dpm-row pm-projects"},h("small",null,"活跃项目 · 有总结的会话数"),
-          [...stats.projects].sort((a,b)=>b[1]-a[1]).slice(0,5).map(([p,n])=>h("button",{key:p,title:p,
-            onClick:()=>{choose(p);change("activity");}},label(p)||"未分配项目"," · ",n))),
+            g.word,h("small",null,g.all.size))),
+          tags.length>6&&h("button",{className:"pm-link","aria-expanded":showAll,onClick:()=>expand(!showAll)},showAll?"收起":"全部 "+tags.length+" 个")),
+        h(BoardChart,{charts:snapshot.charts,kind:chart,pick:pickChart,label,project,choose,topic,change}),
         h("div",{className:"dpm-row pm-board-tabs"},buttons.map(([id,text,n])=>h("button",{key:id,
           "aria-pressed":!current&&activeTab===id,onClick:()=>change(id)},text," ",n))),
         current&&h("div",{className:"dpm-row"},h("strong",null,current.word," · ",feed.length," 个会话"),
@@ -1999,7 +2037,7 @@ window.__ModuleLoader__.load({
               edit(e.target.value);showTimeline(false);
               if(!composing.current && !e.nativeEvent?.isComposing) commit(e.target.value);
             }})),
-        !empty && !text && h("small",null,"仅查本机 · 空格分隔关键词 · ↑ ↓ 选择 · 回车展开或查看原文"),
+        !empty && !text && h("small",null,"空格分隔关键词 · ↑ ↓ 选择 · 回车展开或查看原文"),
         text && h("div",{className:"dpm-row pm-between"},
           h("small",{role:"status"},timeline?"相关时间线":request.error || (!result?"正在查找…":
             !result.matches.length?(result.failed?"部分会话读取失败，暂未找到匹配。":"没找到相关对话，试试更短的关键词。"):
@@ -2680,8 +2718,8 @@ window.__ModuleLoader__.load({
           try {
             const result = await call("auto-step", {}, controller.signal);
             if (controller.signal.aborted) return;
-            if (result.processed) { autoReport("已更新 1 个会话摘要"); updateSummaries(n => n + 1); }
-            else if (result.skipped) autoReport(result.skipped + " 个会话无法读取");
+            if (result.processed) updateSummaries(n => n + 1);
+            autoReport(result.skipped ? result.skipped + " 个会话无法读取" : "");
           } catch (error) {
             if (!controller.signal.aborted) autoReport(error.message);
           }
@@ -2811,8 +2849,8 @@ window.__ModuleLoader__.load({
         view === "backup" && h(React.Fragment, null,
           settings.value ? h(Automation, { refresh, settings: auto ?? settings.value, update: configure }) : h("p", null, settings.error || "读取设置…"),
           h(Storage, { refresh }), h(Backup, { restored })),
-        auto?.sources.length > 0 && view !== "backup" && h("small", { role: "status" },
-          auto.paused ? "自动分析已暂停，请在数据管理中重新授权。" : "自动分析已开启 · " + (autoMessage || auto.model)),
+        auto?.sources.length > 0 && view !== "backup" && (auto.paused || autoMessage) && h("small", { role: "status" },
+          auto.paused ? "自动分析已暂停，请在数据管理中重新授权。" : autoMessage),
         view === "discover" && h(Discoveries, insights),
         view === "profile" && h(Profile, { version, open: openEvidence,
           project: path => { setRecapProject(path); setView("recap"); } }),
@@ -3331,19 +3369,36 @@ window.__ModuleLoader__.load({
       .pm-progress-line progress {accent-color:var(--pm-accent);flex:1;min-width:80px;max-width:100%;height:9px}
       .pm-board select {max-width:100%;text-overflow:ellipsis}
       .pm-board .dpm-row {min-width:0}
-      .pm-facets {display:grid;gap:10px;min-width:0}
-      .pm-facets button {padding:5px 9px;overflow-wrap:anywhere}
-      .pm-facets button small {margin-left:7px}
       .pm-session-summary .pm-tag {background:var(--pm-wash);color:var(--pm-accent);padding:1px 6px;border-radius:6px}
-      .pm-board-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(235px,100%),1fr));gap:12px}
-      .pm-board-grid section {border:1px solid var(--pm-line);border-radius:12px;padding:14px;min-width:0}
-      .pm-board-grid h3 {margin:0;font-size:15px}
-      .pm-board-grid section>small {display:block;margin:2px 0 8px}
-      .pm-board-grid p,.pm-board-feed>p {color:var(--pm-muted);margin:14px 0}
-      .pm-board-grid button {width:100%;display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:6px;border:0;text-align:left}
-      .pm-board-grid button span,.pm-projects button,.pm-board-feed {overflow-wrap:anywhere}
-      .pm-board-grid button small {flex:none}
-      .pm-board-tabs button,.pm-projects button {padding:5px 10px}
+      .pm-facets {gap:6px}
+      .pm-facets strong {margin-right:4px}
+      .dpm .pm-facets button {padding:4px 10px;border-radius:16px;overflow-wrap:anywhere;max-width:100%}
+      .pm-facets button small {margin-left:6px;font-variant-numeric:tabular-nums}
+      .pm-chart {border:1px solid var(--pm-line);border-radius:12px;padding:12px;min-width:0}
+      .pm-chart-nav {display:flex;gap:6px;flex-wrap:wrap}
+      .dpm .pm-chart-nav button {border:0;padding:6px 10px;color:var(--pm-muted)}
+      .dpm .pm-chart-nav button[aria-pressed=true] {color:var(--pm-accent);font-weight:600}
+      .pm-chart>small {display:block;margin:8px 7px 4px}
+      .dpm .pm-chart-row {display:grid;grid-template-columns:minmax(0,24%) minmax(0,1fr) 125px;
+        align-items:center;gap:12px;width:100%;padding:6px 8px;border:0;text-align:left}
+      .pm-chart-name,.pm-chart-paths small {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .pm-chart-count {display:flex;gap:10px;justify-content:end;align-items:baseline;font-variant-numeric:tabular-nums}
+      .pm-chart-track {height:8px;border-radius:6px;background:var(--pm-wash)}
+      .pm-chart-track span {display:block;height:100%;border-radius:inherit;background:var(--pm-accent)}
+      .pm-chart-paths {display:flex;gap:4px;min-width:0}
+      .pm-chart-paths small {padding:1px 6px;border-radius:5px;background:var(--pm-wash);color:var(--pm-text)}
+      .pm-chart p,.pm-board-feed>p {color:var(--pm-muted);margin:14px 0}
+      .pm-board-feed {overflow-wrap:anywhere}
+      .pm-board-tabs button {padding:5px 10px}
+      @container memory-panel (max-width:560px) {
+        .pm-chart {padding:8px}
+        .pm-chart-nav {display:grid;grid-template-columns:repeat(4,1fr);gap:0}
+        .dpm .pm-chart-nav button {padding:6px 1px;font-size:12px}
+        .dpm .pm-chart-row {grid-template-columns:minmax(0,35%) minmax(0,1fr) auto;gap:8px;padding:7px 5px}
+        .pm-chart-count {gap:5px;font-size:12px}
+        .pm-chart-row:has(.pm-chart-paths) {grid-template-columns:minmax(0,1fr) auto}
+        .pm-chart-paths {grid-row:2;grid-column:1/-1}
+      }
       .pm-board-wait {padding:12px 0;border-top:1px solid var(--pm-line)}
       .pm-board-wait>div {display:grid;min-width:0;flex:1}
       .pm-board-wait button.pm-link {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;text-align:left;padding:2px 0}
