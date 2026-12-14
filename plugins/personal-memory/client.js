@@ -1593,10 +1593,12 @@ window.__ModuleLoader__.load({
     function boardStats(rows,now=Date.now()) {
       const groups=new Map(),actions=new Map(),projects=new Map(),achievements=[];
       const recent=at=>boardTime(at)>=now-7*86400000 && boardTime(at)<=now;
+      const counts={"决策":0,"经验":0,"成果":0,"偏好":0};
       const sessions=rows.filter(row=>row.summary).sort((a,b)=>boardTime(b.at)-boardTime(a.at));
       for(const row of sessions) {
         projects.set(row.project,(projects.get(row.project)||0)+1);
         for(const item of row.items) {
+          if(Object.hasOwn(counts,item.kind)) counts[item.kind]++;
           if(item.kind==="成果") achievements.push({row,item});
           if(item.action && item.basis!=="待核实" && !item.conflictsWith && boardTime(item.at)) {
             const key=keywordKey(item.action);
@@ -1619,7 +1621,7 @@ window.__ModuleLoader__.load({
       }
       const list=[...groups.values()];
       const rank=(a,b)=>b.all.size-a.all.size||b.days.size-a.days.size||a.word.localeCompare(b.word);
-      return {sessions,projects,recent,
+      return {sessions,projects,recent,counts,
         achievements:achievements.sort((a,b)=>boardTime(b.item.at)-boardTime(a.item.at)),
         hot:list.filter(g=>g.week.size>=2).sort((a,b)=>b.week.size-a.week.size||rank(a,b)),
         repeated:[...actions.values()].filter(g=>g.all.size>=2&&g.days.size>=2).sort(rank),
@@ -1757,8 +1759,10 @@ window.__ModuleLoader__.load({
       function change(next,tag=null) {switchTab(next);filter(tag);more(15);}
       const current=topic&&(topic.kind==="tags"?tags:stats[topic.kind]).find(g=>g.key===topic.key);
       const activeTab=current?"activity":tab;
-      const buttons=[["activity","最近在做",stats.sessions.length],["results","产出记录",stats.achievements.length],
-        ["extracted","最近提炼",stats.sessions.length+empty.length],["waiting","待处理",waiting.length]];
+      const buttons=[["activity","会话总结",stats.sessions.length],["results","成果条目",stats.achievements.length],
+        ["extracted","提炼记录",stats.sessions.length+empty.length],["waiting","待处理",waiting.length]];
+      const partial=waiting.filter(r=>r.status==="partial").length;
+      const unavailable=waiting.filter(r=>r.status==="unavailable").length;
       let feed=stats.sessions;
       if(current) feed=feed.filter(r=>(topic.kind==="hot"?current.week:current.all).has(r.sessionId));
       else if(activeTab==="results") feed=stats.achievements;
@@ -1776,7 +1780,7 @@ window.__ModuleLoader__.load({
             h("strong",null,item.title),h("span",null,item.detail));
         }
         if(activeTab==="waiting"||!row.summary) {
-          const state={pending:"未提炼",partial:"有未处理消息",unavailable:"读取失败",done:"无有效记忆"}[row.status];
+          const state={pending:"未提炼",partial:"有未处理消息",unavailable:"读取失败",done:"已处理 · 未生成总结"}[row.status];
           return h("div",{className:"pm-board-wait dpm-row pm-between",key:row.sessionId},
             h("div",null,h("small",null,meta.join(" · ")," · ",state),
               h("button",{className:"pm-link",onClick:()=>open({sessionId:row.sessionId,full:true,title:row.title})},
@@ -1814,7 +1818,7 @@ window.__ModuleLoader__.load({
               h("option",{value:""},"全部项目"),paths.map((p,i)=>h("option",{key:p,value:i},label(p)||"未分配项目"))),
             h("select",{"aria-label":"按 Agent 查看",value:agent,onChange:e=>{select(e.target.value);change("activity");}},
               h("option",{value:""},"全部 Agent"),names.map(n=>h("option",{key:n,value:n},sources[n]?.name||n)))),
-          h("small",null,"当前范围 · ",complete(scoped)," / ",scoped.length," 个会话已完成",empty.length?" · "+empty.length+" 个无有效记忆":"")),
+          h("small",null,"当前范围 · ",complete(scoped)," / ",scoped.length," 个会话已完成",empty.length?" · "+empty.length+" 个未生成总结":"")),
         tags.length>0&&h("div",{className:"pm-facets dpm-row"},
           h("strong",null,"标签"),
           tags.slice(0,showAll?tags.length:6).map(g=>h("button",{key:g.key,
@@ -1824,19 +1828,29 @@ window.__ModuleLoader__.load({
           tags.length>6&&h("button",{className:"pm-link","aria-expanded":showAll,onClick:()=>expand(!showAll)},showAll?"收起":"全部 "+tags.length+" 个")),
         h(BoardChart,{charts:snapshot.charts,kind:chart,pick:pickChart,label,project,choose,topic,change}),
         h("div",{className:"dpm-row pm-board-tabs"},buttons.map(([id,text,n])=>h("button",{key:id,
-          "aria-pressed":!current&&activeTab===id,onClick:()=>change(id)},text," ",n))),
+          "aria-pressed":!current&&activeTab===id,onClick:()=>change(id)},text," ",n,id==="results"?" 条":" 个"))),
         current&&h("div",{className:"dpm-row"},h("strong",null,current.word," · ",feed.length," 个会话"),
           h("small",null,topic.kind==="tags"?"按会话标签筛选":"展开仅显示相关记忆"),h("button",{className:"pm-link",onClick:()=>change("activity")},"清除筛选")),
-        !current&&activeTab==="results"&&h("small",null,"按成果条目列出，可能多次涉及同一产物。点开核对原文。"),
+        !current&&activeTab==="activity"&&h("small",null,"按会话活动时间排序，展开查看提炼内容和出处。 ",
+          Object.entries(stats.counts).map(([kind,n])=>kind+" "+n+" 条").join(" · ")),
+        !current&&activeTab==="results"&&h("small",null,"来自 ",new Set(stats.achievements.map(a=>a.row.sessionId)).size,
+          " 个会话。一次会话可有多条成果，点开核对原文。"),
+        !current&&activeTab==="extracted"&&h("small",null,"按提炼时间排序 · 有总结 ",stats.sessions.length,
+          " 个 · 未生成总结 ",empty.length," 个",partial?"。部分提炼的会话也列在待处理中。":""),
+        !current&&activeTab==="waiting"&&h("div",{className:"dpm-row pm-between"},
+          h("small",null,"未提炼 ",waiting.length-partial-unavailable," 个 · 有新消息或未完成 ",partial," 个 · 读取失败 ",unavailable," 个"),
+          h("button",{className:"dpm-primary",disabled:!waiting.length||!!request.busy||!!request.error,
+            onClick:()=>extract({queue:{ids:waiting.map(r=>r.sessionId),project,agent}})},
+            "批量提炼待处理（",waiting.length,"）")),
         h("div",{className:"pm-board-feed"},feed.slice(0,limit).map(entry),
           !feed.length&&h("p",null,(data.checking||data.scanning)?"当前范围还没有已核对的记录。":!rows.length?"暂无会话，请先检查会话来源。":activeTab==="activity"&&waiting.length?
             "还没有会话总结。可以从「待处理」选择一条会话试提炼。":"当前范围没有相关记录。"),
           feed.length>limit&&h("button",{className:"pm-link",onClick:()=>more(limit+15)},"查看更多")));
     }
 
-    function DistillDialog({id,close}) {
+    function DistillDialog({id,queue,close}) {
       const dialog=useRef(null), controller=useRef(null);
-      const plan=useRequest("distill-plan",{id});
+      const plan=useRequest(queue?"distill-pending-plan":"distill-plan",queue||{id});
       const [progress,set]=useState("");
       const [busy,run]=useState(false);
       useEffect(()=>{
@@ -1869,8 +1883,10 @@ window.__ModuleLoader__.load({
       const p=plan.value;
       const finish=()=>close(!!controller.current);
       return h("dialog",{className:"dpm-dialog",ref:dialog,onClose:finish,"aria-label":"提炼搜索摘要"},
-        h("h2",null,id?"提炼此会话":"提炼搜索摘要"),
-        p?h("p",null,id?"仅处理当前会话。旧摘要缺少标签时会重新发送该会话全文。":p.recent?"仅检查最近 30 天有新消息的会话。":"首次全量处理历史会话，已完成的部分将跳过。",
+        h("h2",null,queue?"批量提炼待处理会话":id?"提炼此会话":"提炼搜索摘要"),
+        queue&&h("p",null,queue.project===null?"全部项目":queue.project||"未分配项目"," · ",sources[queue.agent]?.name||"全部 Agent",
+          "。仅处理当前筛选下的全部待处理会话，包括未展开的记录。不限日期，已完成的会话会跳过。"),
+        p?h("p",null,queue?null:id?"仅处理当前会话。旧摘要缺少标签时会重新发送该会话全文。":p.recent?"仅检查最近 30 天有新消息的会话。":"首次全量处理历史会话，已完成的部分将跳过。",
           "将检查 ",p.ids.length," 个会话。待提炼的原文、相关上下文和同项目标签及别名会发给 ",p.provider," / ",p.name,"，长会话可能多次调用并计费。发送前会掩码可识别的凭据，仍请核对敏感内容。"):
           h("p",null,plan.error||"正在查看会话范围…"),
         h("p",{role:"status"},progress),
@@ -2823,7 +2839,7 @@ window.__ModuleLoader__.load({
 
       return h("section", { className: "dpm", ref: panel },
         h("style", null, css),
-        extractTarget && h(DistillDialog,{id:extractTarget.id,close:started=>{extractToSearch(null);if(started)refresh();}}),
+        extractTarget && h(DistillDialog,{id:extractTarget.id,queue:extractTarget.queue,close:started=>{extractToSearch(null);if(started)refresh();}}),
         citation && h(citation.full?SessionDialog:Context, { citation, close: () => openEvidence(null) }),
         h("datalist", { id: "dpm-paths" }, overview?.recapProjects?.map(path => h("option", { key: path, value: path }))),
         h("header", { className: "dpm-header dpm-row" },

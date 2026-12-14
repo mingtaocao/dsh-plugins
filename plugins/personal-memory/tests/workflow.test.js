@@ -1858,3 +1858,38 @@ test("an empty incremental result retains prior items and masks the historical c
   assert.deepEqual(result.tags,prior.tags);
   assert.equal(result.length,row.messages.length);
 });
+
+test("pending batch covers 150 selected older sessions only and does not complete the first global pass",async()=>{
+  const selected=Array.from({length:150},(_,i)=>({...synthesisSessions[0],id:"codex:q"+i,at:"2000-01-01"}));
+  const model=fakeSynthesis(()=>({summary:"",tags:null,items:[]}));
+  const {call}=await fixture({sessions:[...selected,...synthesisSessions]},model);
+  const ids=selected.map(r=>r.id);
+  const scope={ids,agent:"codex",project:selected[0].project};
+  for(const change of [{ids:[]},{ids:["codex:none"]},{ids:[ids[0],ids[0]]},{project:"/else"},{agent:"claude-code"}])
+    await assert.rejects(call("distill-pending-plan",{...scope,...change}),/范围|变化/);
+  const plan=await call("distill-pending-plan",scope);
+  assert.deepEqual(plan.ids,ids);
+  assert.equal(model.calls.length,0);
+  await assert.rejects(call("distill-step",{id:synthesisSessions[0].id,key:plan.key}),/计划/);
+  for(const id of ids) await call("distill-step",{id,key:plan.key});
+  assert.deepEqual(model.calls.map(c=>c.sessionId),ids);
+  assert.equal((await call("distill-plan")).recent,false);
+  const again=await call("distill-pending-plan",scope);
+  assert.equal((await call("distill-step",{key:again.key,id:ids[0]})).skipped,true);
+  assert.equal(model.calls.length,150);
+});
+
+test("pending batch bypasses the global date limit and continues from a verified prefix",async()=>{
+  const row={...synthesisSessions[0],at:"2000-01-01"};
+  const prior={project:row.project,length:1,digest:transcriptDigest({messages:row.messages.slice(0,1)}),
+    summary:"历史总结",items:[]};
+  const model=fakeSynthesis(()=>({summary:"",tags:null,items:[]}));
+  const {call}=await fixture({sessions:[row],distilledOnce:true,distilled:{[row.id]:prior}},model);
+  const full=await call("distill-plan");
+  assert.equal((await call("distill-step",{id:row.id,key:full.key})).skipped,true);
+  const plan=await call("distill-pending-plan",{ids:[row.id],project:null,agent:""});
+  assert.equal(plan.recent,false);
+  await call("distill-step",{id:row.id,key:plan.key});
+  assert.deepEqual(model.calls[0].messages.map(m=>m.position),[20]);
+  assert.equal((await call("distill-plan")).recent,true);
+});

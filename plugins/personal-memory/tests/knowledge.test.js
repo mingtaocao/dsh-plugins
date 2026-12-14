@@ -389,6 +389,7 @@ test("dashboard separates current keywords, recurring work, cross-project overla
   assert.equal(result.common.length,1);
   assert.equal(result.common[0].projects.size,2);
   assert.equal(result.achievements.length,5);
+  assert.equal(result.counts["成果"],5);
   assert.equal(result.sessions.at(-1).sessionId,"codex:2");
   assert.equal(stats([first],now).hot.length,0);
   assert.equal(stats([first,old],now).common.length,0);

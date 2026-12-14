@@ -302,17 +302,31 @@ export async function install(ctx, local, store) {
     const selection=model();
     if(!selection) throw Error("请先配置默认模型。");
     const provider=selection.provider, name=selection.model;
-    if(input.op==="distill-plan") {
+    const scoped=input.op==="distill-pending-plan";
+    if(input.op==="distill-plan" || scoped) {
       if(plan?.busy) throw Error("正在提炼，请稍后再试。");
       const data=domain.global.get();
-      const rows=input.id ? [input.id.startsWith("dsh:") ?
+      const single=!scoped && !!input.id;
+      let rows=single ? [input.id.startsWith("dsh:") ?
         (await catalog(signal)).find(r=>r.id===input.id) : await externalById(data,input.id)].filter(Boolean) :
         [...await catalog(signal),...await externalRows(data)];
+      if(scoped) {
+        // Freeze exactly the visible queue, including rows beyond the current page.
+        const {ids,project,agent}=input;
+        if(!Array.isArray(ids)||!ids.length||new Set(ids).size!==ids.length||
+          (project!==null&&typeof project!=="string")||typeof agent!=="string")
+          throw Error("待处理范围无效，请刷新。");
+        const byId=new Map(rows.map(row=>[row.id,row]));
+        rows=ids.map(id=>byId.get(id));
+        if(rows.some(r=>!r||(project!==null&&r.project!==project)||(agent&&r.source!==agent)))
+          throw Error("待处理会话或所属项目已变化，请刷新后重试。");
+      }
       if(!rows.length) throw Error("没有可提炼的会话。");
       signal.throwIfAborted();
       const pending=new Map(rows.map(r=>[r.id,r]));
-      const recent=!input.id && !!data.distilledOnce;
-      plan={pending,recent,all:!input.id,provider,name,key:randomUUID()};
+      const all=!single&&!scoped;
+      const recent=all && !!data.distilledOnce;
+      plan={pending,recent,all,single,scoped,provider,name,key:randomUUID()};
       return {key:plan.key,ids:[...pending.keys()],provider,name,recent};
     }
     const job=plan;
@@ -329,7 +343,9 @@ export async function install(ctx, local, store) {
       };
       const row=await current();
       const saved=domain.global.get().distilled?.[match.id];
-      const batch=prepareDistillation(row,!job.all&&saved?.summary&&!saved.tags?undefined:saved,job.recent);
+      if(job.scoped && (row.project!==match.project || row.source!==match.source))
+        throw Error("会话范围已变化，请重新确认。");
+      const batch=prepareDistillation(row,job.single&&saved?.summary&&!saved.tags?undefined:saved,job.recent);
       let result;
       if(batch) {
         batch.input.knownTopics=tagVocabulary(domain.global.get().distilled,row);
@@ -797,7 +813,7 @@ export async function install(ctx, local, store) {
             checking:verified.filter(row=>row.status==="checking").length,
             scanning:!!snapshot.scan?.active};
         }
-        else if (op==="distill-plan" || op==="distill-step") value=await extractSessions(input,request.signal);
+        else if (op==="distill-plan" || op==="distill-pending-plan" || op==="distill-step") value=await extractSessions(input,request.signal);
         else if (op === "desk") value = await desk(input,request.signal);
         else if (typeof op==="string" && op.startsWith("qa-")) value=await questions.run(input,request.signal);
         else if (op === "question" || op === "answer") value = await historyAnswer(input,request.signal);
