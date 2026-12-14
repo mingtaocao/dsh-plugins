@@ -1,3 +1,4 @@
+import { userInputs } from "./instructions.js";
 import { extract } from "./knowledge.js";
 import { technologies } from "./profile.js";
 import { homedir } from "node:os";
@@ -95,7 +96,7 @@ export function possibleHit(row, entry, query, bits) {
 }
 
 export function timelineIndex(store, local, read) {
-  const jobs = new Map(), failures = new Map();
+  const jobs = new Map(), failures = new Map(), inputs = new Map();
   let generation = 0, running = false, invalidated = 0;
   const key = row => (row.local ? "local:" : "session:") + row.id;
   const stamp = row => row.local ? local.stamp?.(row.id) ?? "local" :
@@ -108,10 +109,12 @@ export function timelineIndex(store, local, read) {
       const job = jobs.values().next().value;
       const { row, version, epoch, resolve } = job;
       try {
-        const entry = projectRow(await read(row), true);
+        const full = await read(row);
         if (epoch === generation && jobs.get(row.id) === job && stamp(row) === version) {
           failures.delete(row.id);
-          store.set(key(row), { ...entry, version, checked: Date.now() });
+          const checked = Date.now();
+          if (job.index) store.set(key(row), { ...projectRow(full,true), version, checked });
+          if (job.withInputs) inputs.set(row.id, { version, checked, items:userInputs(full.messages) });
         }
       } catch {
         if (epoch === generation && jobs.get(row.id) === job) failures.set(row.id, { version, at: Date.now() });
@@ -124,12 +127,12 @@ export function timelineIndex(store, local, read) {
     running = false;
   }
 
-  function lookup(row, ai, withTech = false) {
+  function lookup(row, ai, withTech = false, withInputs = false) {
     const version = stamp(row);
-    const cached = store.get(key(row));
-    const valid = cached?.version === version && Array.isArray(cached?.facts);
-    const fresh = valid && (!withTech || Array.isArray(cached.tech)) && cached.factsVersion === 7 && (row.source !== "dsh" ||
-      (cached.checked > invalidated && Date.now() - cached.checked < 60000));
+    const cached = withInputs ? inputs.get(row.id) : store.get(key(row));
+    const valid = cached?.version === version && (withInputs || Array.isArray(cached?.facts));
+    const fresh = valid && (withInputs || ((!withTech || Array.isArray(cached.tech)) && cached.factsVersion === 7)) &&
+      (row.source !== "dsh" || (cached.checked > invalidated && Date.now() - cached.checked < 60000));
     const failure = failures.get(row.id);
     const failed = !fresh && !!failure && failure.version === version && Date.now() - failure.at < 30000;
     if (!fresh && !failed && !jobs.has(row.id)) {
@@ -137,6 +140,12 @@ export function timelineIndex(store, local, read) {
       jobs.set(row.id, { row, version, epoch: generation, promise, resolve });
       if (!running && jobs.size === 1) setImmediate(drain);
     }
+    if (!fresh && !failed) {
+      const job = jobs.get(row.id);
+      if (withInputs) job.withInputs = true;
+      else job.index = true;
+    }
+    if (withInputs) return { inputs:fresh ? cached.items : [], failed, pending:!fresh && !failed };
     const { id, title, source, project, at } = row;
     const saved = valid && ai?.digest === cached.digest ? ai : null;
     return { outline: valid ? cached.outline : undefined, tech: valid ? cached.tech : undefined, digest: valid ? cached.digest : undefined, session: { id, title, source, project, at, summary: saved?.summary,
@@ -148,10 +157,16 @@ export function timelineIndex(store, local, read) {
     generation++;
     for (const job of jobs.values()) job.resolve();
     jobs.clear();
+    inputs.clear();
     failures.clear();
   }
   return {
     lookup,
+    instructions(rows) {
+      const ids = new Set(rows.map(row=>row.id));
+      for (const id of inputs.keys()) if (!ids.has(id)) inputs.delete(id);
+      return row=>lookup(row,undefined,false,true);
+    },
     cached(row) {
       const entry=store.get(key(row));
       if (!entry || entry.version!==stamp(row)) return;
@@ -160,6 +175,7 @@ export function timelineIndex(store, local, read) {
     },
     retry() { failures.clear(); invalidated = Date.now(); },
     remove(id) {
+      inputs.delete(id);
       jobs.get(id)?.resolve();
       jobs.delete(id);
       failures.delete(id);

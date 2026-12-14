@@ -1,3 +1,4 @@
+import { instructionReport } from "./instructions.js";
 import { tagVocabulary, distillationRows, recordSchema, prepareDistillation, validPrefix, distill } from "./distill.js";
 import { investigations } from "./investigation.js";
 import { prepareSynthesis, synthesize, synthesisSchema } from "./synthesis.js";
@@ -868,6 +869,12 @@ export async function install(ctx, local, store) {
           if(background.status.running) background.status.stopping=true;
           background.controller.abort();
           value=background.status;
+        }
+        else if (op==="instructions") {
+          const data=domain.global.get();
+          const [native,snapshot]=await Promise.all([catalog(request.signal),local.list(false,true)]);
+          const rows=[...native,...await externalRows(data,snapshot)];
+          value={...instructionReport(rows,timeline.instructions(rows),input),scan:snapshot.scan};
         }
         else if (op==="distill-list") {
           const data=domain.global.get();

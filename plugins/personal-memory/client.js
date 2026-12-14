@@ -50,13 +50,13 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!key) return;
         const controller = new AbortController();
-        let timer, delay = 50;
+        let timer, delay = op === "instructions" ? 400 : 50;
         async function load() {
           try {
             const value = await call(op, JSON.parse(key), controller.signal);
             if (controller.signal.aborted) return;
             setRequest({ key, op, value });
-            if ((op === "desk" && (value.stats?.pending || value.stats?.scanning)) || (op === "list" && value.scan?.active) || (op === "profile" && (value.scan?.active || value.pending))) {
+            if ((op === "desk" && (value.stats?.pending || value.stats?.scanning)) || (op === "list" && value.scan?.active) || ((op === "profile" || op === "instructions") && (value.scan?.active || value.pending))) {
               timer = setTimeout(load, op === "desk" ? Math.max(delay, 650) : delay);
               delay = Math.min(1000, delay * 4);
             }
@@ -1872,6 +1872,63 @@ window.__ModuleLoader__.load({
         }));
     }
 
+    function Instructions({open,version}) {
+      const [filters,setFilters]=useState({agent:"",project:null,kind:"",query:"",offset:0,recent:false});
+      const [text,type]=useState(""),[reload,refresh]=useState(0),[copied,mark]=useState("");
+      const request=useRequest("instructions",filters,version+":"+reload);
+      const [last,save]=useState(null);
+      useEffect(()=>{if(request.value) save(request.value);},[request.value]);
+      const data=request.value||last;
+      function change(patch) {setFilters({...filters,offset:0,...patch});mark("");}
+      const label=projectLabels(data?.projects||[]);
+      const busy=request.loading||data?.pending>0||data?.scan?.active;
+      async function copy(g) {
+        try {await navigator.clipboard.writeText(g.text);mark(g.id);}
+        catch {mark("error");}
+      }
+      return h("section",{className:"pm-board pm-instructions"},
+        h("div",{className:"dpm-row pm-between"},h("h2",null,"我的指令"),
+          h("button",{onClick:()=>refresh(n=>n+1)},"刷新")),
+        h("small",null,"仅统计你的输入，合并空白和全半角差异。分类由本机规则估算。"),
+        h("form",{className:"dpm-row",onSubmit:e=>{e.preventDefault();change({query:text.trim(),kind:""});}},
+          h("select",{"aria-label":"指令来源",value:filters.agent,onChange:e=>change({agent:e.target.value,kind:""})},
+            h("option",{value:""},"全部 Agent"),data?.agents.map(id=>h("option",{key:id,value:id},sources[id]?.name||id))),
+          h("select",{"aria-label":"指令项目",value:filters.project===null?"":String(data?.projects.indexOf(filters.project)),
+            onChange:e=>change({project:e.target.value===""?null:data.projects[Number(e.target.value)],kind:""})},
+            h("option",{value:""},"全部项目"),data?.projects.map((p,i)=>h("option",{key:p,value:i},label(p)||"未分配项目"))),
+          h("input",{type:"search",placeholder:"搜索原话片段","aria-label":"搜索原话片段",value:text,onChange:e=>type(e.target.value)}),
+          h("button",{type:"submit"},"搜索"),
+          filters.query&&h("button",{type:"button",onClick:()=>{type("");change({query:"",kind:""});}},"清除搜索")),
+        request.error&&h("span",{role:"alert"},request.error),
+        h("small",{role:"status"},busy?"正在本机统计… ":"",data&&("已读取 "+data.covered+" 个会话 · "+data.total+" 次输入"+
+          (data.pending?" · 还有 "+data.pending+" 个会话":"")+(data.failed?" · "+data.failed+" 个读取失败":""))),
+        data&&h(React.Fragment,null,
+          !filters.recent&&!data.offset&&data.items[0]?.count>1&&h("div",{className:"pm-progress-line pm-top-input"},
+            h("small",null,"最常输入"),h("strong",null,data.items[0].text),h("small",null,data.items[0].count," 次")),
+          data.kinds.length>0&&h("div",{className:"pm-chart"},
+            h("small",null,"指令类型 · 点击筛选原话"),
+            h("div",{className:"pm-command-bars"},data.kinds.map(([kind,n])=>
+              h("button",{key:kind,"aria-pressed":kind===filters.kind,onClick:()=>change({kind:kind===filters.kind?"":kind})},
+                kind,h("span",{className:"pm-chart-track"},h("span",{style:{width:n*100/data.kinds[0][1]+"%"}})),n+" 次")))),
+          h("div",{className:"dpm-row pm-between"},
+            h("strong",null,filters.kind||"全部原话"," · ",data.unique," 种"),
+            filters.kind&&h("button",{onClick:()=>change({kind:""})},"清除分类"),
+            h("div",{className:"pm-chart-nav"},["最常输入","最近输入"].map((name,i)=>h("button",{key:name,
+              "aria-pressed":filters.recent===!!i,onClick:()=>change({recent:!!i})},name)))),
+          !busy&&!data.items.length&&h("p",null,"当前范围没有匹配的输入。"),
+          copied==="error"&&h("small",{role:"alert"},"无法复制，请选中文本手动复制。"),
+          h("div",null,data.items.map(g=>h("article",{key:g.id,className:"pm-command"},
+            h("div",{className:"dpm-row pm-between"},
+              h("small",null,g.kind," · ",g.count," 次 · ",g.sessions," 个会话"),
+              !g.clipped&&h("button",{className:"pm-link",onClick:()=>copy(g)},copied===g.id?"已复制":"复制原话")),
+            h("div",null,g.text,g.clipped?"…":""),
+            h("details",null,h("summary",null,"查看来源",g.count>g.hits.length?"（最近 8 次）":""),
+              g.hits.map(hit=>h("button",{key:JSON.stringify([hit.sessionId,hit.position]),className:"pm-context-hit",
+                onClick:()=>open({...hit,full:true,title:g.text})},
+                [boardDay(hit.at),sources[hit.source]?.name||hit.source,label(hit.project)||"未分配项目","#"+hit.position].join(" · "))))))),
+          h(Pager,{offset:data.offset,total:data.unique,move:offset=>change({offset})})));
+    }
+
     function ExtractionBoard({active,version,scanRevision,running,open,extract}) {
       const request=useDistillation(active,version,scanRevision);
       const refresh=request.refresh;
@@ -2824,7 +2881,7 @@ window.__ModuleLoader__.load({
     function Workspace({ openDsh, restored }) {
       const [view, setView] = useState("home");
       const [note, output] = useState(null);
-      const sections = [[["home","首页"]],[["library","全部会话"]],[["distill","记忆提炼"]]];
+      const sections = [[["home","首页"]],[["library","全部会话"]],[["distill","记忆提炼"]],[["instructions","我的指令"]]];
       const activeGroup = sections.find(group => group.some(([id]) => id===view));
       const panel = useRef(null);
       React.useLayoutEffect(() => { panel.current.scrollTop = 0; }, [view]);
@@ -3064,6 +3121,7 @@ window.__ModuleLoader__.load({
         view === "discover" && h(Discoveries, insights),
         view === "profile" && h(Profile, { version, open: openEvidence,
           project: path => { setRecapProject(path); setView("recap"); } }),
+        view==="instructions"&&h(Instructions,{open:openEvidence,version}),
         h(ExtractionBoard,{active:view==="distill",version,scanRevision:scanRevision+task.revision,running:task.running,extract:extractToSearch,open:openEvidence}),
         view === "home" && (overview ? h(ContextSearch,{key:version,revision:task.revision,overview,open:openEvidence,showSources:()=>setImportSource("chatgpt")}) :
           h("p",null,library.error || "正在读取会话…")),
@@ -3574,6 +3632,20 @@ window.__ModuleLoader__.load({
       .pm-context-head small {flex:none}
       .pm-context-turn {display:grid;grid-template-columns:30px minmax(0,1fr);gap:6px;line-height:1.65;overflow-wrap:anywhere}
       .pm-board {display:grid;grid-template-columns:minmax(0,1fr);gap:16px;width:min(100%,1040px);margin:10px auto 32px;align-content:start}
+      .pm-instructions select,.pm-instructions input {max-width:100%}
+      .pm-top-input strong {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .pm-instructions .pm-chart-nav {display:flex;gap:8px}
+      .pm-command-bars {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:3px 14px}
+      .dpm .pm-command-bars button {display:grid;align-items:center;grid-template-columns:6em 1fr 5em;gap:6px;border-color:transparent;font-size:13px}
+      @media (max-width:600px) {
+        .pm-command-bars {grid-template-columns:repeat(2,minmax(0,1fr));gap:3px}
+        .dpm .pm-command-bars button {grid-template-columns:1fr auto;font-size:12px;gap:3px;padding:5px;text-align:left}
+        .pm-command-bars .pm-chart-track {grid-row:2;grid-column:1/-1;height:4px}
+      }
+      .pm-command-bars .pm-chart-track span {background:#7894d5}
+      .pm-command {border-top:1px solid var(--pm-line);padding:12px 0;overflow-wrap:anywhere}
+      .pm-command>div:nth-child(2) {white-space:pre-wrap;line-height:1.6;margin:4px 0}
+      .pm-command summary {cursor:pointer;color:var(--pm-accent);font-size:12px}
       .pm-board-top h2 {font-size:20px;margin-bottom:4px}
       .pm-progress-line {display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding:14px 16px;background:var(--pm-wash);border-radius:12px}
       .pm-progress-line progress {accent-color:var(--pm-accent);flex:1;min-width:80px;max-width:100%;height:9px}

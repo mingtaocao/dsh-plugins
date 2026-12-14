@@ -1976,3 +1976,52 @@ test("background queue honors the confirmed scope and clearing AI cache invalida
   assert.equal((await call("auto-status")).distilled,0);
   assert.equal(model.calls.length,1);
 });
+
+test("my instructions counts user inputs only, preserves short prompts and links to the original position",async()=>{
+  const sessions=["codex","chatgpt"].map((source,i)=>({source,id:source+":s",title:"任务",at:"2026-12-01",project:i?"/b":"/a",
+    messages:["继续","合并并推送","<environment_context>工具","请使用 token: secret123","谢谢",i?"继续":"规划方案"].map((text,j)=>
+      ({text,role:"user",at:"2026-12-01",position:j+12})).concat({role:"assistant",at:"",text:"继续"})}));
+  const {call}=await fixture({sessions});
+  let report;
+  for(let i=0;i<100;i++){
+    report=await call("instructions");
+    if(!report.pending&&!report.scan?.active) break;
+    await new Promise(r=>setTimeout(r,5));
+  }
+  assert.equal(report.covered,2);
+  assert.equal(report.total,6);
+  assert.equal(report.unique,3);
+  assert.equal(report.items[0].text,"继续");
+  assert.equal(report.items[0].count,3);
+  assert.equal(report.items[0].sessions,2);
+  assert.doesNotMatch(JSON.stringify(report),/secret123|环境提示|environment_context/);
+  const scoped=await call("instructions",{project:"/a",agent:"codex",query:"合并"});
+  assert.equal(scoped.pending,0);
+  assert.equal(scoped.total,1);
+  const hit=scoped.items[0].hits[0];
+  const result=await call("open",{id:hit.sessionId,position:hit.position});
+  assert.equal(result.rows.find(m=>m.position===hit.position).text,"合并并推送");
+  assert.equal((await call("instructions",{kind:"继续执行"})).unique,1);
+});
+
+test("instruction projection is lazy, memory-only and invalidated with the index",async()=>{
+  const row={id:"codex:test",source:"codex",project:"",at:"",title:"任务",
+    messages:["A","B"].map(end=>({role:"user",text:"修改".repeat(180)+end,at:""}))};
+  let reads=0;
+  const store=await openIndex("");
+  const timeline=timelineIndex(store,{},async r=>{reads++;return r;});
+  const lookup=timeline.instructions([row]);
+  assert.equal(reads,0);
+  assert.ok(lookup(row).pending);
+  for(let i=0;i<20&&lookup(row).pending;i++) await new Promise(resolve=>setImmediate(resolve));
+  const {inputs}=lookup(row);
+  assert.equal(reads,1);
+  assert.equal(inputs.length,2);
+  assert.equal(inputs[0].text,inputs[1].text);
+  assert.notEqual(inputs[0].id,inputs[1].id);
+  assert.ok(inputs[0].clipped);
+  assert.equal(store.status().entries,0);
+  timeline.clear();
+  assert.ok(lookup(row).pending);
+  timeline.close();
+});
