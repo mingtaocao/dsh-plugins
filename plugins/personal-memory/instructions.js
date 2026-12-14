@@ -1,3 +1,6 @@
+import { z } from "zod";
+import { ask } from "./insights.js";
+import { maskedCopy } from "./distill.js";
 import { sensitive } from "./relations.js";
 import { createHash } from "node:crypto";
 
@@ -27,15 +30,17 @@ export function userInputs(messages) {
     const key = raw.normalize("NFKC").replace(/\s+/gu," ");
     result.push({
       id:createHash("sha256").update(key).digest("hex"),
+      sample:raw.length>640?raw.slice(0,420)+"…"+raw.slice(-219):raw,
       text:raw.slice(0,240), clipped:raw.length>240,
-      kind:categories.find(([,pattern])=>pattern.test(key.slice(0,500)))?.[0] || "其他输入",
+      kind:categories.find(([,pattern])=>pattern.test(key.slice(0,500)))?.[0] || "待分析",
       position:m.position ?? i+1, at:m.at,
     });
   }
   return result;
 }
 
-export function instructionReport(rows, lookup, input) {
+export function instructionReport(rows, lookup, input, labels={}) {
+  const seen=new Set(), analyzed=new Set();
   const groups=new Map(), counts=new Map();
   const query=String(input.query||"").normalize("NFKC").trim().toLowerCase();
   let pending=0,failed=0,total=0,covered=0;
@@ -45,7 +50,14 @@ export function instructionReport(rows, lookup, input) {
     if(entry.failed) { failed++; continue; }
     if(entry.pending) { pending++; continue; }
     covered++;
-    for(const item of entry.inputs) {
+    for(const {sample,...item} of entry.inputs) {
+      seen.add(item.id);
+      const label=labels[item.id];
+      if(label) {
+        analyzed.add(item.id);
+        item.kind=label.kind;
+        item.intent=label.intent;
+      }
       if(!item.text.normalize("NFKC").toLowerCase().includes(query)) continue;
       total++;
       counts.set(item.kind,(counts.get(item.kind)||0)+1);
@@ -70,7 +82,49 @@ export function instructionReport(rows, lookup, input) {
   }
   list.sort((a,b)=>(input.recent?0:b.count-a.count)||time(b.hits[0])-time(a.hits[0]));
   const offset=Math.min(Math.max(0,Math.floor((Number(input.offset)||0)/30)*30),Math.max(0,Math.floor((list.length-1)/30)*30));
-  return {pending,failed,total,covered,offset,unique:list.length,items:list.slice(offset,offset+30),
+  return {hasAnalysis:Object.keys(labels).length>0,analyzed:analyzed.size,distinct:seen.size,pending,failed,total,covered,offset,unique:list.length,items:list.slice(offset,offset+30),
     kinds:[...counts].sort((a,b)=>b[1]-a[1]),
     projects:[...new Set(rows.map(r=>r.project))].sort(),agents:[...new Set(rows.map(r=>r.source))].sort()};
+}
+
+const kinds=[...categories.map(([name])=>name),"信息检索","内容创作","配置与安装","数据处理","沟通与确认","反馈与纠正","补充材料","提问与学习","上下文不足"];
+export const classification=z.object({
+  kind:z.enum(kinds),
+  intent:z.string().trim().min(2).max(48).refine(s=>!sensitive.test(s)&&!/[\r\n]|\bBearer\s+|authorization:|\bAKIA[A-Z0-9]{16}/i.test(s)),
+});
+const prompt="分析用户给 AI 的每条输入。按真实意图选一个最贴切的类型，不按字面关键词机械归类。"+
+  "特别区分请求、反馈、补充材料、确认和限制。使用动宾短语概括具体目的，不输出人名、路径、账号或原文。"+
+  "确实无法判断时选上下文不足，并说明缺少什么信息。可选类型："+kinds.join("、")+
+  '。只输出 JSON {"items":[{"n":1,"kind":"优化体验","intent":"减少页面切换时的闪烁"}]}，严格逐一对应输入编号。';
+
+export const instructionBatchSize=16;
+export async function classifyInputs(runtime,selection,batch,signal) {
+  const inputs=batch.map(({text},i)=>({n:i+1,text}));
+  const response=await ask(runtime,selection,prompt,maskedCopy({inputs}),signal,3200);
+  let result;
+  try { result=JSON.parse(response.trim().replace(/^```(?:json)?\s*|\s*```$/gi,"")); } catch { return {}; }
+  if(!Array.isArray(result?.items)) return {};
+  const labels={};
+  for(const [i,item] of batch.entries()) {
+    const matches=result.items.filter(v=>v?.n===i+1);
+    if(matches.length!==1) continue;
+    const parsed=classification.safeParse(matches[0]);
+    if(parsed.success) labels[item.id]=parsed.data;
+  }
+  return labels;
+}
+
+export function instructionQueue(rows,lookup,labels,force) {
+  const unique=new Map();
+  let pending=0,failed=0;
+  for(const row of rows) {
+    const entry=lookup(row);
+    if(entry.pending) {pending++;continue;}
+    if(entry.failed) {failed++;continue;}
+    for(const item of entry.inputs) if(!unique.has(item.id))
+      unique.set(item.id,{id:item.id,text:item.sample||item.text});
+  }
+  if(pending) throw Error("正在统计全库指令，请稍后重试。");
+  const queue=[...unique.values()].filter(item=>force||!labels[item.id]).sort((a,b)=>a.id.localeCompare(b.id));
+  return {queue,failed};
 }

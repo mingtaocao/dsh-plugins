@@ -2025,3 +2025,85 @@ test("instruction projection is lazy, memory-only and invalidated with the index
   assert.ok(lookup(row).pending);
   timeline.close();
 });
+
+async function inputsReady(call) {
+  for(let i=0;i<100;i++){
+    const report=await call("instructions");
+    if(!report.pending&&!report.scan?.active) return report;
+    await new Promise(resolve=>setTimeout(resolve,5));
+  }
+  assert.fail("inputs not ready");
+}
+const instructionRows=[...synthesisSessions,{...synthesisSessions[0],id:"codex:two",messages:
+  ["继续","继续","蓝色太重了","api_key: secret123"].map(text=>({role:"user",text,at:""}))}];
+const classified=({inputs})=>({items:inputs.map(({n})=>({n,kind:"反馈与纠正",intent:"调整视觉风格"}))});
+
+test("instruction analysis covers all types across filters, deduplicates and supports forced reanalysis",async()=>{
+  const model=fakeSynthesis(classified);
+  const {call}=await fixture({sessions:instructionRows},model);
+  const before=await inputsReady(call);
+  assert.equal(before.distinct,4);
+  const plan=await call("instructions-plan",{agent:"none",kind:"待分析"});
+  assert.equal(plan.total,4);
+  assert.equal(model.calls.length,0);
+  await assert.rejects(call("instructions-start",{key:plan.key,force:true}),/重新确认/);
+  await call("instructions-start",{key:plan.key});
+  assert.equal((await settledTask(call)).processed,4);
+  assert.equal(model.calls[0].inputs.length,4);
+  assert.doesNotMatch(JSON.stringify(model.calls),/private|secret123|已提交|原始标题|codex/);
+  const after=await inputsReady(call);
+  assert.equal(after.analyzed,4);
+  assert.equal(after.items[0].intent,"调整视觉风格");
+  assert.equal(after.items[0].count,2);
+  assert.equal((await call("instructions-plan")).total,0);
+  const again=await call("instructions-plan",{force:true});
+  await call("instructions-start",{key:again.key,force:true});
+  assert.equal((await settledTask(call)).processed,4);
+  assert.equal(model.calls.length,2);
+  await call("clear-analyses");
+  assert.equal((await inputsReady(call)).analyzed,0);
+});
+
+test("instruction analysis saves valid entries only, retries gaps and rechecks model",async()=>{
+  const model=fakeSynthesis(payload=>{
+    const {items}=classified(payload);
+    if(items.length===4) {
+      items[0].kind="其他输入";
+      items[1].intent="token: hidden";
+      items.push(items[2]);
+    }
+    return {items};
+  });
+  const {call}=await fixture({sessions:instructionRows},model);
+  await inputsReady(call);
+  const plan=await call("instructions-plan");
+  await call("instructions-start",{key:plan.key});
+  assert.equal((await settledTask(call)).failed,3);
+  const retry=await call("instructions-plan");
+  assert.equal(retry.total,3);
+  await call("instructions-start",{key:retry.key});
+  assert.equal((await settledTask(call)).processed,3);
+  const again=await call("instructions-plan",{force:true});
+  model.change();
+  await assert.rejects(call("instructions-start",{key:again.key,force:true}),/重新确认/);
+});
+
+test("stopping instruction analysis keeps completed batches and rejects late writes",async()=>{
+  const block=Promise.withResolvers();
+  const model=fakeSynthesis(async payload=>{
+    if(model.calls.length===2) await block.promise;
+    return classified(payload);
+  });
+  const sessions=[{...instructionRows[0],messages:Array.from({length:20},(_,i)=>({role:"user",text:"问题"+i,at:""}))}];
+  const {call}=await fixture({sessions},model);
+  await inputsReady(call);
+  const plan=await call("instructions-plan");
+  assert.equal(plan.batches,2);
+  const run=await call("instructions-start",{key:plan.key});
+  for(let i=0;i<50&&model.calls.length<2;i++) await new Promise(resolve=>setImmediate(resolve));
+  await assert.rejects(call("distill-plan"),/后台/);
+  await call("distill-stop",{id:run.id});
+  block.resolve();
+  assert.equal((await settledTask(call)).processed,16);
+  assert.equal((await call("instructions-plan")).total,4);
+});

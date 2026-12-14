@@ -1,4 +1,4 @@
-import { instructionReport } from "./instructions.js";
+import { instructionReport, instructionQueue, classification, classifyInputs, instructionBatchSize } from "./instructions.js";
 import { tagVocabulary, distillationRows, recordSchema, prepareDistillation, validPrefix, distill } from "./distill.js";
 import { investigations } from "./investigation.js";
 import { prepareSynthesis, synthesize, synthesisSchema } from "./synthesis.js";
@@ -19,6 +19,7 @@ import { checkDuplicates, relatedCards, bundleSchema, approveRecap, collectChang
 export const inject = ["storageDomain", "connection"];
 const route = "/api/dsh-personal-memory";
 const stateSchema = z.object({
+  instructionLabels:z.record(z.string().regex(/^[a-f0-9]{64}$/),classification).optional(),
   distilled:z.record(z.string(),recordSchema).optional(),
   distilledOnce:z.boolean().optional(),
   dismissed: z.array(z.string().length(64)).max(1000).optional(),
@@ -301,8 +302,77 @@ export async function install(ctx, local, store) {
   let plan;
   // The host owns the run. HTTP requests only start, observe or stop it.
   let background;
+  let inputPreview;
+  async function analyzeInstructions(input,signal) {
+    const selection=model();
+    if(!selection) throw Error("请先在 DSH 配置默认模型。");
+    const {provider,model:name}=selection;
+    const data=domain.global.get();
+    const [native,snapshot]=await Promise.all([catalog(signal),local.list(false,true)]);
+    if(snapshot.scan?.active) throw Error("本机会话仍在扫描，请稍后再试。");
+    const rows=[...native,...await externalRows(data,snapshot)];
+    const force=input.force===true;
+    const labels=data.instructionLabels||{};
+    const {queue,failed}=instructionQueue(rows,timeline.instructions(rows),labels,force);
+    if(background?.status.running||plan?.busy) throw Error("已有后台任务，请等待完成。");
+    signal.throwIfAborted();
+    const signature=checksum([provider,name,force,queue,failed]);
+    if(input.op==="instructions-plan") {
+      const key=randomUUID();
+      inputPreview={key,signature,expires:Date.now()+300000};
+      return {key,provider,failed,model:name,total:queue.length,batches:Math.ceil(queue.length/instructionBatchSize)};
+    }
+    if(!inputPreview||inputPreview.key!==input.key||inputPreview.signature!==signature||
+       Date.now()>inputPreview.expires||!queue.length) throw Error("指令范围或模型已变化，请重新确认。");
+    inputPreview=null;
+    plan=null;
+    const status={id:randomUUID(),type:"instructions",running:true,total:queue.length,processed:0,skipped:0,failed:0,error:""};
+    const controller=new AbortController();
+    background={controller,status};
+    const check=()=>{
+      controller.signal.throwIfAborted();
+      const current=model();
+      if(current?.provider!==provider||current?.model!==name) throw Error("模型已切换，请重新确认。");
+    };
+    async function run() {
+      for(let i=0;i<queue.length;i+=instructionBatchSize) {
+        check();
+        const batch=queue.slice(i,i+instructionBatchSize);
+        let results;
+        try {
+          results=await classifyInputs(ctx.get("llm"),selection,batch,
+            AbortSignal.any([controller.signal,AbortSignal.timeout(110000)]));
+        } catch(e) {
+          check();
+          status.failed+=batch.length;
+          status.error=e.name==="TimeoutError"?"模型请求超时，请重试。":"模型调用失败，请检查配置后重试。";
+          return;
+        }
+        const count=Object.keys(results).length;
+        if(count) await write(async()=>{
+          check();
+          const latest=domain.global.get();
+          await domain.global.set({...latest,instructionLabels:{...latest.instructionLabels,...results}});
+        });
+        status.processed+=count;
+        status.failed+=batch.length-count;
+        if(count<batch.length) status.error="部分分类缺失、重复或格式异常，请重试。";
+        if(!count) return;
+      }
+    }
+    run().catch(()=>{
+      if(!controller.signal.aborted) status.error="模型已变化或保存失败，请重新确认。";
+    }).finally(()=>{
+      status.running=false;
+      status.stopping=false;
+      status.stopped=controller.signal.aborted||status.processed+status.failed<status.total;
+    });
+    return status;
+  }
+
   function cancelDistillation() {
     background?.controller.abort();
+    inputPreview=null;
     background=undefined;
     plan=null;
   }
@@ -559,7 +629,7 @@ export async function install(ctx, local, store) {
   function autoStatus() {
     const selection = model();
     const saved = domain.global.get().automatic;
-    return { distilled:Object.keys(domain.global.get().distilled??{}).length, synthesized: domain.global.get().syntheses?.length ?? 0, cached: domain.global.get().analyses?.length ?? 0, sources: saved?.sources ?? [], model: selection?.model, provider: selection?.provider,
+    return { classified:Object.keys(domain.global.get().instructionLabels||{}).length, distilled:Object.keys(domain.global.get().distilled??{}).length, synthesized: domain.global.get().syntheses?.length ?? 0, cached: domain.global.get().analyses?.length ?? 0, sources: saved?.sources ?? [], model: selection?.model, provider: selection?.provider,
       paused: !!saved?.sources.length && (saved.model !== selection?.model || saved.provider !== selection?.provider) };
   }
 
@@ -870,11 +940,12 @@ export async function install(ctx, local, store) {
           background.controller.abort();
           value=background.status;
         }
+        else if (op==="instructions-plan"||op==="instructions-start") value=await analyzeInstructions(input,request.signal);
         else if (op==="instructions") {
           const data=domain.global.get();
           const [native,snapshot]=await Promise.all([catalog(request.signal),local.list(false,true)]);
           const rows=[...native,...await externalRows(data,snapshot)];
-          value={...instructionReport(rows,timeline.instructions(rows),input),scan:snapshot.scan};
+          value={...instructionReport(rows,timeline.instructions(rows),input,data.instructionLabels),scan:snapshot.scan};
         }
         else if (op==="distill-list") {
           const data=domain.global.get();
@@ -913,7 +984,7 @@ export async function install(ctx, local, store) {
             autoController?.abort();
             cancelSyntheses();
             cancelDistillation();
-            await domain.global.set({ ...domain.global.get(), distilled:{}, distilledOnce:false, analyses: [], syntheses: [], automatic: undefined });
+            await domain.global.set({ ...domain.global.get(), instructionLabels:{}, distilled:{}, distilledOnce:false, analyses: [], syntheses: [], automatic: undefined });
             return autoStatus();
           });
         }

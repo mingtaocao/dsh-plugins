@@ -703,12 +703,12 @@ window.__ModuleLoader__.load({
           h("button", { disabled: busy || !chosen.length || !settings.model, onClick: () => save(chosen) }, "确认授权"),
           settings.sources.length > 0 && h("button", { disabled: busy, onClick: () => save([]) }, "停止自动分析")),
         h("button", { disabled: busy || (!settings.cached && !settings.synthesized && !settings.distilled), onClick: async () => {
-          if (!window.confirm("停止自动分析并清空所有 AI 摘要与跨会话归纳？已确认记忆和原始会话将保留。")) return;
+          if (!window.confirm("停止自动分析并清空指令分类、所有 AI 摘要与跨会话归纳？已确认记忆和原始会话将保留。")) return;
           wait(true);
           try { update(await call("clear-analyses")); choose([]); refresh(); }
           catch (error) { report(error.message); }
           finally { wait(false); }
-        } }, "清空 AI 缓存（搜索摘要 " + (settings.distilled||0) + " · 摘要 " + settings.cached + " · 归纳 " + (settings.synthesized||0) + "）"),
+        } }, "清空 AI 缓存（指令 "+(settings.classified||0)+" · 搜索摘要 " + (settings.distilled||0) + " · 摘要 " + settings.cached + " · 归纳 " + (settings.synthesized||0) + "）"),
         problem && h("p", {role:"alert"}, problem));
     }
 
@@ -1872,7 +1872,24 @@ window.__ModuleLoader__.load({
         }));
     }
 
-    function Instructions({open,version}) {
+    function Instructions({open,version,task}) {
+      const [preview,review]=useState(null),[working,work]=useState(false),[notice,notify]=useState("");
+      async function analyze(force,key) {
+        work(true);notify("");
+        try {
+          if(key) {
+            const status=await call("instructions-start",{force,key});
+            task.started(status);
+            review(null);
+            change({kind:""});
+          } else {
+            const plan=await call("instructions-plan",{force});
+            if(plan.total) review({...plan,force});
+            else notify(plan.failed?"可读会话中没有待分析指令，部分会话读取失败。":"全库暂无待分析指令。");
+          }
+        } catch(e) {review(null);notify(e.message);}
+        finally {work(false);}
+      }
       const [filters,setFilters]=useState({agent:"",project:null,kind:"",query:"",offset:0,recent:false});
       const [text,type]=useState(""),[reload,refresh]=useState(0),[copied,mark]=useState("");
       const request=useRequest("instructions",filters,version+":"+reload);
@@ -1888,8 +1905,19 @@ window.__ModuleLoader__.load({
       }
       return h("section",{className:"pm-board pm-instructions"},
         h("div",{className:"dpm-row pm-between"},h("h2",null,"我的指令"),
-          h("button",{onClick:()=>refresh(n=>n+1)},"刷新")),
-        h("small",null,"仅统计你的输入，合并空白和全半角差异。分类由本机规则估算。"),
+          h("div",{className:"dpm-row"},
+            h("button",{onClick:()=>refresh(n=>n+1)},"刷新"),
+            !preview&&h("button",{className:"dpm-primary",disabled:!!busy||working||task.running,onClick:()=>analyze(false)},
+              data?.hasAnalysis?"分析新增指令":"分析全库指令"),
+            !preview&&data?.hasAnalysis&&h("button",{disabled:!!busy||working||task.running,onClick:()=>analyze(true)},"全量重分析"))),
+        preview&&h("div",{className:"pm-progress-line"},
+          h("strong",null,preview.force?"全量重分析":"分析未完成指令"," · ",preview.total," 种 · ",preview.batches," 批"),
+          preview.failed>0&&h("small",null,"跳过 ",preview.failed," 个读取失败的会话"),
+          h("span",null,"将向 ",preview.provider," / ",preview.model," 发送全部项目和 Agent 中去重的用户输入，忽略当前筛选。每条最多 640 字符，长文本取首尾。可能产生费用。"),
+          h("button",{disabled:working,onClick:()=>review(null)},"取消"),
+          h("button",{className:"dpm-primary",disabled:working||task.running,onClick:()=>analyze(preview.force,preview.key)},"确认发送并后台分析")),
+        notice&&h("small",{role:"status"},notice),
+        h("small",null,"当前范围 · 模型已分析 ",data?.analyzed||0," / ",data?.distinct||0," 种原话。未分析的暂用本地分类。"),
         h("form",{className:"dpm-row",onSubmit:e=>{e.preventDefault();change({query:text.trim(),kind:""});}},
           h("select",{"aria-label":"指令来源",value:filters.agent,onChange:e=>change({agent:e.target.value,kind:""})},
             h("option",{value:""},"全部 Agent"),data?.agents.map(id=>h("option",{key:id,value:id},sources[id]?.name||id))),
@@ -1919,7 +1947,8 @@ window.__ModuleLoader__.load({
           copied==="error"&&h("small",{role:"alert"},"无法复制，请选中文本手动复制。"),
           h("div",null,data.items.map(g=>h("article",{key:g.id,className:"pm-command"},
             h("div",{className:"dpm-row pm-between"},
-              h("small",null,g.kind," · ",g.count," 次 · ",g.sessions," 个会话"),
+              g.intent&&h("strong",null,g.intent),
+              h("small",null,g.intent?"模型 · ":"本地 · ",g.kind," · ",g.count," 次 · ",g.sessions," 个会话"),
               !g.clipped&&h("button",{className:"pm-link",onClick:()=>copy(g)},copied===g.id?"已复制":"复制原话")),
             h("div",null,g.text,g.clipped?"…":""),
             h("details",null,h("summary",null,"查看来源",g.count>g.hits.length?"（最近 8 次）":""),
@@ -2100,12 +2129,13 @@ window.__ModuleLoader__.load({
         accept(result);
       }
       const done=task?task.processed+task.skipped+task.failed:0;
+      const action=task?.type==="instructions"?"指令分析":"提炼";
       const bar=task&&task.id!==hidden&&h("div",{className:"pm-task-progress dpm-row pm-between"},
-        h("div",{role:"status"},task.running?"后台提炼 "+done+" / "+task.total:task.stopped?"提炼已停止":"提炼完成",
-          !task.running&&" · 已提炼 "+task.processed+" 个 · 跳过 "+task.skipped+" 个",
+        h("div",{role:"status"},task.running?"后台"+action+" "+done+" / "+task.total:action+(task.stopped?"已停止":"完成"),
+          !task.running&&" · 成功 "+task.processed+" 个 · 跳过 "+task.skipped+" 个",
           task.failed>0&&" · 失败 "+task.failed+" 个",
           (error||task.error)&&h("small",null," ",error||task.error)),
-        task.running?h("button",{onClick:stop,disabled:!!task.stopping},task.stopping?"正在停止…":"停止提炼"):
+        task.running?h("button",{onClick:stop,disabled:!!task.stopping},task.stopping?"正在停止…":"停止"+action):
           h("button",{onClick:()=>dismiss(task.id)},"收起"));
       return {running:!!task?.running,started,revision,bar};
     }
@@ -3121,7 +3151,7 @@ window.__ModuleLoader__.load({
         view === "discover" && h(Discoveries, insights),
         view === "profile" && h(Profile, { version, open: openEvidence,
           project: path => { setRecapProject(path); setView("recap"); } }),
-        view==="instructions"&&h(Instructions,{open:openEvidence,version}),
+        view==="instructions"&&h(Instructions,{open:openEvidence,task,version:version+":"+task.revision}),
         h(ExtractionBoard,{active:view==="distill",version,scanRevision:scanRevision+task.revision,running:task.running,extract:extractToSearch,open:openEvidence}),
         view === "home" && (overview ? h(ContextSearch,{key:version,revision:task.revision,overview,open:openEvidence,showSources:()=>setImportSource("chatgpt")}) :
           h("p",null,library.error || "正在读取会话…")),

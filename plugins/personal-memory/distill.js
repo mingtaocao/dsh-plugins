@@ -126,7 +126,7 @@ function maskText(value) {
     .replace(/(?:["']?(?:password|secret|token|api[_ -]?key|密码|密钥)["']?)\s*[:=：]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s，。；,;]+)/gi,hidden);
 }
 
-function maskedCopy(value) {
+export function maskedCopy(value) {
   const json=JSON.stringify(value,(_,v)=>typeof v==="string"?maskText(v):v);
   if(sensitive.test(json)) throw Error("仍有无法安全掩码的敏感信息，进度未更新。");
   return JSON.parse(json);
