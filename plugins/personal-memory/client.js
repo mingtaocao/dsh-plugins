@@ -1579,16 +1579,161 @@ window.__ModuleLoader__.load({
     function tagStats(rows) {
       const groups=new Map();
       for(const r of rows) {
-        const words=r.tags?.map(t=>t.name)||["未归类"];
-        for(const word of words) {
+        const labels=r.tags?.length?r.tags:[{name:"未归类"}];
+        for(const {name:word,aliases=[]} of labels) {
           const key=keywordKey(word);
-          if(!groups.has(key)) groups.set(key,{key,word,all:new Set(),days:new Set()});
+          if(!groups.has(key)) groups.set(key,{key,word,aliases:new Set(),all:new Set(),days:new Set()});
           const g=groups.get(key);
+          for(const alias of aliases) g.aliases.add(alias);
           g.all.add(r.sessionId);
           if(boardTime(r.at)) g.days.add(boardDay(r.at));
         }
       }
       return [...groups.values()].sort((a,b)=>b.all.size-a.all.size||b.days.size-a.days.size||a.word.localeCompare(b.word));
+    }
+
+    // Calendar days keep the heatmap stable across daylight saving changes.
+    function calendarDay(time) {
+      const d=new Date(time);
+      return Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())/86400000;
+    }
+
+    function atlasData(rows,span,now=Date.now()) {
+      const today=calendarDay(now);
+      const dated=rows.map(row=>({row,at:boardTime(row.at)}));
+      const age=at=>at?today-calendarDay(at):Infinity;
+      for(const d of dated) d.age=age(d.at);
+      const visible=dated.filter(({at,age})=>!span||(at<=now&&age<span));
+      const tags=tagStats(visible.map(x=>x.row));
+      const times=new Map(dated.map(d=>[d.row.sessionId,d]));
+      const oldest=visible.reduce((n,{at,age})=>at?Math.max(n,age):n,0);
+      const width=Math.ceil((span||Math.max(7,oldest+1))/7);
+      const date=n=>new Date((today-n)*86400000).toISOString().slice(0,10);
+      const ranges=Array.from({length:7},(_,i)=>{
+        const end=(6-i)*width,start=end+width-1;
+        return {label:date(end).slice(5),title:start===end?date(end):date(start)+" 至 "+date(end)};
+      });
+      const past=new Map();
+      for(const {row,at,age} of dated) {
+        if(!at||at>now||age<7) continue;
+        for(const key of new Set((row.tags||[]).map(t=>keywordKey(t.name)))) {
+          past.set(key,(past.get(key)||0)+Number(age<14));
+        }
+      }
+      for(const g of tags) {
+        g.cells=ranges.map(()=>new Set());
+        g.last=0;
+        g.week=0;
+        for(const id of g.all) {
+          const {at,age}=times.get(id);
+          g.last=Math.max(g.last,at);
+          if(!at||at>now) continue;
+          g.cells[6-Math.floor(age/width)].add(id);
+          if(age<7) g.week++;
+        }
+        g.delta=g.week-(past.get(g.key)||0);
+        g.fresh=g.week>0&&!past.has(g.key);
+      }
+      const actual=tags.filter(g=>g.word!=="未归类");
+      const rising=actual.filter(g=>!g.fresh&&g.delta>0).sort((a,b)=>b.delta-a.delta);
+      const added=actual.filter(g=>g.fresh).sort((a,b)=>b.week-a.week);
+      return {tags,ranges,rising,added};
+    }
+
+    function tagLinks(tags,focus) {
+      if(!focus) return [];
+      return tags.filter(g=>g!==focus).map(g=>{
+        const all=new Set();
+        for(const id of g.all) if(focus.all.has(id)) all.add(id);
+        return {...g,all,word:focus.word+" × "+g.word,peer:g.word};
+      }).filter(g=>g.all.size).sort((a,b)=>b.all.size-a.all.size);
+    }
+
+    // Split on the longer side near half of the accumulated weight.
+    function tagTiles(groups,x=0,y=0,w=100,hgt=100) {
+      if(!groups.length) return [];
+      if(groups.length===1) return [{g:groups[0],x,y,w,hgt}];
+      const total=groups.reduce((sum,g)=>sum+g.all.size,0);
+      let middle=1,sum=groups[0].all.size;
+      while(middle<groups.length-1&&2*sum+groups[middle].all.size<=total)
+        sum+=groups[middle++].all.size;
+      const across=w*2>hgt,dx=across?w*sum/total:0,dy=across?0:hgt*sum/total;
+      return [...tagTiles(groups.slice(0,middle),x,y,dx||w,dy||hgt),
+        ...tagTiles(groups.slice(middle),x+dx,y+dy,w-dx,hgt-dy)];
+    }
+
+    function TagAtlas({atlas,span,setSpan,topic,current,change,focus,links}) {
+      const [view,switchView]=useState("分布"),[query,search]=useState(""),[sort,order]=useState("频次"),[page,go]=useState(0);
+      const {tags,ranges,rising,added}=atlas;
+      const selected=topic?.kind==="tags"?current:null;
+      function hit(g,extra={},name=g.word) {
+        const pressed=!!selected&&topic.key===g.key&&topic.cell===extra.cell&&topic.focus===extra.focus;
+        return {key:g.key,title:name+" · "+g.all.size+" 个会话","aria-pressed":pressed,
+          onClick:()=>change("activity",pressed?null:{kind:"tags",key:g.key,...extra})};
+      }
+      const chip=g=>h("button",hit(g),g.word,h("small",null,g.all.size));
+      function distribution() {
+        let top=tags.slice(0,8),tiles=tagTiles(top);
+        while(tiles.some(t=>t.w<14||t.hgt<21)) tiles=tagTiles(top=top.slice(0,-1));
+        const colors=["#22796e","#3361ae","#7355a6","#a45632"];
+        return h(React.Fragment,null,
+          h("small",null,"前 "+top.length+" 个标签 · 面积表示会话数，点色块筛选"),
+          h("div",{className:"pm-treemap"},tiles.map(({g,x,y,w,hgt},i)=>
+            h("button",{...hit(g),style:{left:x+"%",top:y+"%",width:w+"%",height:hgt+"%","--tile":colors[i%4]}},
+              h("span",null,g.word),h("b",null,g.all.size)))),
+          top.length<4&&tags.length>top.length&&h("div",{className:"dpm-row pm-facets"},tags.slice(top.length,4).map(chip)));
+      }
+      function trends() {
+        const top=tags.filter(g=>g.cells.some(c=>c.size)).slice(0,6);
+        if(!top.length) return h("small",null,"没有可用的会话日期。");
+        const max=Math.max(...top.flatMap(g=>g.cells.map(c=>c.size)));
+        return h(React.Fragment,null,h("small",null,"按活动日期分段，列头为截止日 · 颜色越深会话越多，忽略未知和未来日期"),
+          h("div",{className:"pm-heat"},h("small",null,"标签"),ranges.map(r=>h("small",{key:r.title,title:r.title},r.label)),
+            top.map(g=>h(React.Fragment,{key:g.key},h("button",hit(g),g.word),
+              g.cells.map((all,i)=>{
+                const name=g.word+" · "+ranges[i].title;
+                return h("button",{...hit({...g,all},{cell:i},name),key:i,disabled:!all.size,
+                  "aria-label":name+" · "+all.size+" 个会话",style:{"--heat":Math.round(5+35*all.size/max)+"%"}},all.size||"–");
+              })))));
+      }
+      function relations() {
+        const peers=links.slice(0,5);
+        if(!peers.length) return h("small",null,"「",focus.word,"」没有共同出现的标签。可在全部标签中另选中心。");
+        return h(React.Fragment,null,h("small",null,"线越粗，共同出现的会话越多 · 点右侧查看交集，可在全部标签中选择中心"),
+          h("div",{className:"pm-links"},h("button",hit(focus),focus.word," · ",focus.all.size),
+            h("svg",{viewBox:"0 0 100 100",preserveAspectRatio:"none","aria-hidden":true},
+              peers.map((g,i)=>h("line",{key:g.key,x1:0,y1:50,x2:100,y2:100*(i+.5)/peers.length,
+                stroke:"currentColor",strokeWidth:1+4*g.all.size/peers[0].all.size,vectorEffect:"non-scaling-stroke"}))),
+            h("div",null,peers.map(g=>h("button",hit(g,{focus:focus.key}),g.peer," · ",g.all.size)))));
+      }
+      function directory() {
+        const q=keywordKey(query);
+        const list=tags.filter(g=>g.key.includes(q)||[...g.aliases].some(alias=>keywordKey(alias).includes(q)));
+        if(sort==="最近") list.sort((a,b)=>b.last-a.last);
+        const pages=Math.ceil(list.length/12),index=Math.max(0,Math.min(page,pages-1));
+        return h(React.Fragment,null,h("div",{className:"dpm-row"},
+          h("input",{placeholder:"搜索标签或别名","aria-label":"搜索标签或别名",value:query,onChange:e=>{search(e.target.value);go(0);}}),
+          h("select",{"aria-label":"标签排序",value:sort,onChange:e=>{order(e.target.value);go(0);}},
+            h("option",null,"频次"),h("option",null,"最近")),h("small",null,list.length+" 个匹配")),
+          h("div",{className:"pm-facets dpm-row"},list.slice(index*12,index*12+12).map(chip)),
+          pages>1&&h("div",{className:"dpm-row"},h("button",{disabled:!index,onClick:()=>go(index-1)},"上一页"),
+            index+1+" / "+pages,h("button",{disabled:index+1>=pages,onClick:()=>go(index+1)},"下一页")));
+      }
+      return h("section",{className:"pm-chart pm-atlas","aria-label":"关注图谱"},
+        h("div",{className:"dpm-row pm-between"},h("strong",null,"关注图谱"),
+          h("div",{className:"pm-chart-nav"},["分布","趋势","关联","全部标签"].map(name=>
+            h("button",{key:name,"aria-pressed":view===name,onClick:()=>switchView(name)},name,name==="全部标签"?" "+tags.length:""))),
+          h("select",{"aria-label":"图谱时间范围",value:span,onChange:e=>{setSpan(Number(e.target.value));go(0);if(selected) change("activity");}},
+            [7,28,84,0].map(n=>h("option",{key:n,value:n},n?"近 "+n+" 天":"全部时间")))),
+        !tags.length?h("small",null,"这段时间没有标签，请切换时间范围。"):
+          view==="分布"?distribution():view==="趋势"?trends():view==="关联"?relations():directory(),
+        view==="分布"&&(rising.length+added.length>0)&&h("div",{className:"dpm-row pm-facets"},
+          rising.length>0&&h("small",{title:"最近 7 天会话数比前 7 天增加"},"近 7 天升温"),
+          rising.slice(0,2).map(g=>h("button",hit(g),g.word," ↑",g.delta)),
+          added.length>0&&h("small",{title:"当前项目和 Agent 范围内，最近 7 天首次出现"},"近 7 天新增"),
+          added.slice(0,2).map(g=>h("button",hit(g),g.word))),
+        selected&&h("div",{className:"dpm-row pm-facets",role:"status"},selected.word," · ",selected.all.size," 个会话",
+          h("button",{onClick:()=>change("activity")},"清除标签")));
     }
 
     function boardStats(rows,now=Date.now()) {
@@ -1729,7 +1874,7 @@ window.__ModuleLoader__.load({
       const request=useDistillation(active,version,scanRevision);
       const refresh=request.refresh;
       const [project,choose]=useState(null), [agent,select]=useState("");
-      const [showAll,expand]=useState(false);
+      const [span,setSpan]=useState(28);
       const [chart,pickChart]=useState(null);
       const [tab,switchTab]=useState("activity"), [topic,filter]=useState(null);
       const [limit,more]=useState(15);
@@ -1742,12 +1887,17 @@ window.__ModuleLoader__.load({
         const projects=new Map();
         for(const row of rows) if(row.summary&&(!agent||agent===row.source))
           projects.set(row.project,(projects.get(row.project)||0)+1);
-        return {rows,scoped,stats,tags:tagStats(stats.sessions),charts:chartRows(stats,projects)};
+        return {rows,scoped,stats,charts:chartRows(stats,projects)};
       },[data,project,agent]);
+      const atlas=React.useMemo(()=>atlasData(snapshot?.stats.sessions||[],span),[snapshot,span]);
+      const tags=atlas.tags;
+      const target=topic?.kind==="tags"?tags.find(g=>g.key===topic.key):null;
+      const focus=(topic?.focus?tags.find(g=>g.key===topic.focus):target)||tags.find(g=>g.word!=="未归类")||tags[0];
+      const links=React.useMemo(()=>tagLinks(tags,focus),[tags,focus]);
       if(!active) return null;
       if(!data) return h("div",{className:"dpm-row",role:"status"},request.error||"正在核对提炼记录…",
         request.error&&h("button",{onClick:refresh},"重试"));
-      const {rows,scoped,stats,tags}=snapshot;
+      const {rows,scoped,stats}=snapshot;
       const available=data.rows.filter(r=>r.status!=="empty");
       const ignored=data.rows.length-available.length;
       const names=[...new Set(available.map(r=>r.source))].sort();
@@ -1761,7 +1911,12 @@ window.__ModuleLoader__.load({
       const waiting=scoped.filter(r=>r.status!=="done").sort((a,b)=>boardTime(b.at)-boardTime(a.at));
       const empty=scoped.filter(r=>r.status==="done"&&!r.summary);
       function change(next,tag=null) {switchTab(next);filter(tag);more(15);}
-      const current=topic&&(topic.kind==="tags"?tags:stats[topic.kind]).find(g=>g.key===topic.key);
+      let current=topic?.kind==="tags"?target:topic&&stats[topic.kind].find(g=>g.key===topic.key);
+      if(topic?.focus) current=focus?.key===topic.focus&&links.find(g=>g.key===topic.key);
+      if(target&&topic.cell!=null) {
+        const all=target.cells[topic.cell];
+        current=all.size?{...target,all,word:target.word+" · "+atlas.ranges[topic.cell].title}:null;
+      }
       const activeTab=current?"activity":tab;
       const buttons=[["activity","会话总结",stats.sessions.length],["results","成果条目",stats.achievements.length],
         ["extracted","提炼记录",stats.sessions.length+empty.length],["waiting","待处理",waiting.length]];
@@ -1823,13 +1978,7 @@ window.__ModuleLoader__.load({
             h("select",{"aria-label":"按 Agent 查看",value:agent,onChange:e=>{select(e.target.value);change("activity");}},
               h("option",{value:""},"全部 Agent"),names.map(n=>h("option",{key:n,value:n},sources[n]?.name||n)))),
           h("small",null,"当前范围 · ",complete(scoped)," / ",scoped.length," 个会话已完成",empty.length?" · "+empty.length+" 个未生成总结":"")),
-        tags.length>0&&h("div",{className:"pm-facets dpm-row"},
-          h("strong",null,"标签"),
-          tags.slice(0,showAll?tags.length:6).map(g=>h("button",{key:g.key,
-            title:g.word+" · "+g.all.size+" 个会话 · "+g.days.size+" 天",
-            "aria-pressed":current===g,onClick:()=>change("activity",current===g?null:{kind:"tags",key:g.key})},
-            g.word,h("small",null,g.all.size))),
-          tags.length>6&&h("button",{className:"pm-link","aria-expanded":showAll,onClick:()=>expand(!showAll)},showAll?"收起":"全部 "+tags.length+" 个")),
+        stats.sessions.length>0&&h(TagAtlas,{atlas,span,setSpan,topic,current,change,focus,links}),
         h(BoardChart,{charts:snapshot.charts,kind:chart,pick:pickChart,label,project,choose,topic,change}),
         h("div",{className:"dpm-row pm-board-tabs"},buttons.map(([id,text,n])=>h("button",{key:id,
           "aria-pressed":!current&&activeTab===id,onClick:()=>change(id)},text," ",n,id==="results"?" 条":" 个"))),
@@ -3429,6 +3578,36 @@ window.__ModuleLoader__.load({
       .pm-board select {max-width:100%;text-overflow:ellipsis}
       .pm-board .dpm-row {min-width:0}
       .pm-session-summary .pm-tag {background:var(--pm-wash);color:var(--pm-accent);padding:1px 6px;border-radius:6px}
+      .pm-atlas {display:grid;grid-template-columns:minmax(0,1fr);gap:9px;container-type:inline-size}
+      .pm-atlas>small {margin:0}
+      .pm-atlas input {max-width:100%}
+      .pm-treemap {position:relative;height:176px}
+      .dpm .pm-treemap button {position:absolute;display:flex;justify-content:center;align-items:center;gap:5px;
+        border:2px solid var(--pm-paper);background:var(--tile);color:white;padding:3px 6px;overflow:hidden}
+      .dpm .pm-treemap button:hover:not(:disabled) {background:var(--tile);filter:brightness(1.12)}
+      .pm-treemap span,.pm-heat button {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+      .pm-treemap b {font-variant-numeric:tabular-nums}
+      .pm-atlas button[aria-pressed=true]:not(.pm-chart-nav button) {outline:2px solid currentColor;outline-offset:-4px}
+      .pm-heat {display:grid;grid-template-columns:minmax(0,1.6fr) repeat(7,minmax(0,1fr));gap:4px;text-align:center;align-items:center}
+      .dpm .pm-heat button {font-size:12px;padding:6px 1px;border:none;border-radius:5px;font-variant-numeric:tabular-nums}
+      .dpm .pm-heat button:not(:nth-child(8n+1)) {background:color-mix(in srgb,var(--pm-accent) var(--heat),var(--pm-paper))}
+      .pm-heat button:hover {outline:1px solid var(--pm-accent)}
+      .pm-links {position:relative;display:grid;grid-template-columns:36% 22% 42%;align-items:center}
+      .pm-links svg {height:100%;color:var(--pm-accent);opacity:.58;position:absolute;top:0}
+      .pm-links svg {left:36%;width:22%;pointer-events:none}
+      .pm-links>div {grid-column:3;display:grid;gap:4px;min-width:0}
+      .pm-links button {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+      @container (max-width:540px) {
+        .pm-heat {gap:2px;grid-template-columns:minmax(0,2fr) repeat(7,minmax(0,1fr))}
+        .pm-heat small {font-size:9px;letter-spacing:-.4px}
+        .pm-treemap {height:218px}
+        .dpm .pm-treemap button {flex-direction:column;gap:0;font-size:12px;padding:1px}
+        .pm-treemap span {max-width:100%;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;
+          -webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.15}
+        .pm-treemap b {line-height:1.15}
+        .pm-atlas .pm-chart-nav {gap:1px}
+        .dpm .pm-atlas .pm-chart-nav button {padding:5px}
+      }
       .pm-facets {gap:6px}
       .pm-facets strong {margin-right:4px}
       .dpm .pm-facets button {padding:4px 10px;border-radius:16px;overflow-wrap:anywhere;max-width:100%}

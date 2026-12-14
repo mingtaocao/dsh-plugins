@@ -442,3 +442,32 @@ test("the new conversation library name matches its earlier name without conflat
   assert.equal(target("会话知识库插件"),target("个人记忆"));
   assert.notEqual(target("会话知识库插件"),target("知识库插件"));
 });
+
+test("tag atlas uses distinct sessions, local calendar windows, aliases and co-occurrence",()=>{
+  let api;
+  vm.runInNewContext(source.replace("    const css = ","    return {atlasData,tagLinks,tagTiles}; const css = "),{
+    window:{__ModuleLoader__:{load(mod){api=mod.factory(()=>({}));}}}
+  });
+  const now=new Date(2026,2,13,18).getTime();
+  const rows=[0,1,6,7,27,28,-1,null].map((age,i)=>({
+    sessionId:String(i),at:age===null?"":new Date(2026,2,13-age,9).toISOString(),
+    tags:[{name:"Ａ",aliases:["关键词"]},{name:"a"},...(i<2?[{name:"B"}]:[])]
+  }));
+  const {tags,rising,added}=api.atlasData(rows,28,now);
+  const [a,b]=tags;
+  assert.equal(tags.length,2);
+  assert.equal(a.all.size,5);
+  assert.ok(a.aliases.has("关键词"));
+  assert.deepEqual(Array.from(a.cells,c=>c.size),[1,0,0,0,0,2,2]);
+  assert.equal(rising[0].delta,2);
+  assert.equal(added[0],b);
+  assert.deepEqual([...api.tagLinks(tags,a)[0].all],["0","1"]);
+  assert.equal(api.atlasData(rows,7,now).tags[0].all.size,3);
+  const all=api.atlasData(rows,0,now).tags[0];
+  assert.equal(all.all.size,8);
+  assert.equal(all.cells.reduce((n,c)=>n+c.size,0),6);
+  const tiles=api.tagTiles(tags);
+  assert.equal(tiles.length,2);
+  assert.ok(Math.abs(tiles[0].w*tiles[0].hgt-10000*5/7)<1e-6);
+  assert.equal(api.atlasData([],28,now).tags.length,0);
+});
