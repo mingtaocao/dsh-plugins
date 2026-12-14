@@ -24,6 +24,7 @@ async function fixture(seed = {}, model, local = localCatalog([]), store) {
     effect: run => run(),
     get: key => model?.[key],
     inject: ([service], run) => {
+      if (service === "sessionQuery" && model?.sessionQuery) run({ sessionQuery: model.sessionQuery, effect() {} });
       if (service === "tools") run({ tools: { register: def => { tools[def.name] = def; } } });
     },
   }, local, store);
@@ -1726,4 +1727,53 @@ test("legacy labels flatten in search and management without model calls or fabr
   const {key}=await call("distill-plan",{id:row.id});
   assert.equal((await call("distill-step",{key,id:row.id})).skipped,true);
   assert.equal(model.calls.length,0);
+});
+
+test("fast distillation board bounds reads for 300 native sessions and never reports unchecked evidence", async () => {
+  let reads = 0;
+  const headers = Array.from({ length: 300 }, (_, i) => ({
+    header: { id: String(i), cwd: "/demo", createdAt: Date.UTC(2026, 11, 14) - i * 1000 }
+  }));
+  const sessionQuery = {
+    listSessions: async () => headers,
+    async readSession(id) {
+      reads++;
+      if (id === "299") throw Error("unavailable");
+      return { session: { cwd: "/demo" }, events: id === "298" ? [] : [
+        { type: "user/message", seq: 1, data: { content: "任务 " + id } }
+      ] };
+    }
+  };
+  const stale = { project: "/demo", length: 1, digest: "obsolete", summary: "旧摘要不可见", items: [] };
+  const { call } = await fixture({ distilled: { "dsh:200": stale } }, { sessionQuery });
+  const first = await call("distill-list", { fast: true });
+  assert.equal(reads, 12);
+  assert.equal(first.rows.length, 300);
+  assert.equal(first.checking, 288);
+  assert.equal(first.rows[0].title, "任务 0");
+  assert.equal(first.rows[200].status, "checking");
+  assert.doesNotMatch(JSON.stringify(first), /旧摘要不可见/);
+  const full = await call("distill-list");
+  assert.equal(full.checking, 0);
+  assert.equal(full.rows[200].status, "pending");
+  assert.equal(full.rows[298].status, "empty");
+  assert.equal(full.rows[299].status, "unavailable");
+  assert.doesNotMatch(JSON.stringify(full), /旧摘要不可见/);
+});
+
+test("fast distillation board uses local digests even beyond its read budget", async () => {
+  const { distillationRows } = await import("../distill.js");
+  const rows = Array.from({length: 300}, (_, i) => ({
+    id: "codex:" + i, source: "codex", local: true, project: "/repo", at: "2026-12-14"
+  }));
+  const saved = Object.fromEntries(rows.map(row => [row.id, {
+    project: row.project, digest: row.id, activityAt: row.at, summary: "核对过的内容", length: 1, items: []
+  }]));
+  let reads = 0;
+  const result = await distillationRows(rows, saved, async () => { reads++; },
+    row => ({ digest: row.id === "codex:99" ? "changed" : row.id }), new AbortController().signal, 0);
+  assert.equal(reads, 0);
+  assert.equal(result.filter(r => r.status === "done").length, 299);
+  assert.equal(result[99].status, "checking");
+  assert.equal(result[99].summary, undefined);
 });

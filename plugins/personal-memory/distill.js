@@ -166,7 +166,14 @@ function messageDates(row,length) {
 
 // Verify that stored evidence still belongs to a live session. Never return
 // transcript text or superseded items as part of the dashboard snapshot.
-export async function distillationRows(rows,saved,read,cached,signal) {
+export async function distillationRows(rows,saved,read,cached,signal,readLimit=Infinity) {
+  // Only bound slow transcript reads on the first paint. Never expose a saved
+  // summary until its prefix or indexed digest has been verified.
+  function defer(view) {
+    if(readLimit>0) {readLimit--;return false;}
+    view.status="checking";
+    return true;
+  }
   const result=rows.map(({id,source,project,title,at})=>({
     sessionId:id,source,project,title,at,status:"pending",items:[]
   }));
@@ -177,7 +184,7 @@ export async function distillationRows(rows,saved,read,cached,signal) {
       const index=next++;
       const row=rows[index], view=result[index], record=saved?.[row.id];
       if(!record || record.project!==row.project) {
-        if(row.source==="dsh") {
+        if(row.source==="dsh" && !defer(view)) {
           try {
             const doc=await read(row);
             if(!doc.messages.length) view.status="empty";
@@ -190,6 +197,7 @@ export async function distillationRows(rows,saved,read,cached,signal) {
         let dates, count=record.length;
         const indexed=row.local && record.activityAt && cached(row)?.digest===record.digest;
         if(!indexed) {
+          if(defer(view)) continue;
           const doc=await read(row);
           if(doc.id!==row.id || !validPrefix(doc,record)) continue;
           count=doc.messages.length;

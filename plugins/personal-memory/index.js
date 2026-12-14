@@ -788,9 +788,14 @@ export async function install(ctx, local, store) {
         if (op === "synthesis-preview" || op === "synthesis-generate") value = await synthesisRequest(input,request.signal);
         else if (op==="distill-list") {
           const data=domain.global.get();
-          const rows=[...await catalog(request.signal),...await externalRows(data)];
-          value={incremental:!!data.distilledOnce,
-            rows:await distillationRows(rows,data.distilled,readHistory,timeline.cached,request.signal)};
+          const fast=input.fast===true;
+          const [native,snapshot]=await Promise.all([catalog(request.signal),local.list(false,fast)]);
+          const rows=[...native,...await externalRows(data,snapshot)];
+          const verified=await distillationRows(rows,data.distilled,readHistory,timeline.cached,request.signal,
+            fast?12:Infinity);
+          value={incremental:!!data.distilledOnce,rows:verified,
+            checking:verified.filter(row=>row.status==="checking").length,
+            scanning:!!snapshot.scan?.active};
         }
         else if (op==="distill-plan" || op==="distill-step") value=await extractSessions(input,request.signal);
         else if (op === "desk") value = await desk(input,request.signal);

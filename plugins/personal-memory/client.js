@@ -677,7 +677,7 @@ window.__ModuleLoader__.load({
                 h("blockquote", null, sample.excerpt))) : h("p", null, "这个 session 暂无待处理的用户指令。")))));
     }
 
-    function Automation({ settings, update }) {
+    function Automation({ settings, update, refresh }) {
       const [chosen, choose] = useState(settings.sources);
       const [problem, report] = useState("");
       const [busy, wait] = useState(false);
@@ -704,7 +704,7 @@ window.__ModuleLoader__.load({
         h("button", { disabled: busy || (!settings.cached && !settings.synthesized && !settings.distilled), onClick: async () => {
           if (!window.confirm("停止自动分析并清空所有 AI 摘要与跨会话归纳？已确认记忆和原始会话将保留。")) return;
           wait(true);
-          try { update(await call("clear-analyses")); choose([]); }
+          try { update(await call("clear-analyses")); choose([]); refresh(); }
           catch (error) { report(error.message); }
           finally { wait(false); }
         } }, "清空 AI 缓存（搜索摘要 " + (settings.distilled||0) + " · 摘要 " + settings.cached + " · 归纳 " + (settings.synthesized||0) + "）"),
@@ -1627,22 +1627,78 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function ExtractionBoard({version,open,extract,refresh}) {
-      const request=useRequest("distill-list",{version});
+    // Keep one verified snapshot per panel. Switching tabs neither cancels a
+    // useful read nor starts a duplicate. A new library version invalidates it.
+    function useDistillation(active,version,scanRevision) {
+      const [state,set]=useState({});
+      const job=useRef(null);
+      const fresh=useRef(null);
+      function cancel() {
+        job.current?.abort();
+        job.current=null;
+      }
+      useEffect(()=>{
+        fresh.current=null;
+        set({});
+        return cancel;
+      },[version]);
+      async function load(force=false) {
+        if(job.current && !force) return;
+        if(!force && fresh.current?.scan===scanRevision && Date.now()-fresh.current.at<30000) return;
+        cancel();
+        const controller=new AbortController();
+        job.current=controller;
+        const {signal}=controller;
+        set(old=>({...old,busy:true,error:null}));
+        try {
+          let value=await call("distill-list",{fast:!force&&!fresh.current},signal);
+          if(signal.aborted) return;
+          if(value.checking||value.scanning) {
+            set({version,value,busy:true});
+            value=await call("distill-list",{},signal);
+            if(signal.aborted) return;
+          }
+          fresh.current={at:Date.now(),scan:scanRevision};
+          set({version,value});
+        } catch(error) {
+          if(!signal.aborted) {
+            fresh.current=null;
+            set(old=>({...old,busy:false,error:error.message}));
+          }
+        } finally {
+          if(job.current===controller) job.current=null;
+        }
+      }
+      useEffect(()=>{if(active) load();},[active,version,scanRevision]);
+      return {...state,value:state.version===version?state.value:null,refresh:()=>load(true)};
+    }
+
+    function ExtractionBoard({active,version,scanRevision,open,extract}) {
+      const request=useDistillation(active,version,scanRevision);
+      const refresh=request.refresh;
       const [project,choose]=useState(null), [agent,select]=useState("");
       const [showAll,expand]=useState(false);
       const [tab,switchTab]=useState("activity"), [topic,filter]=useState(null);
       const [limit,more]=useState(15);
       const data=request.value;
+      const snapshot=React.useMemo(()=>{
+        if(!data) return null;
+        const rows=data.rows.filter(r=>r.status!=="empty"&&r.status!=="checking");
+        const scoped=rows.filter(r=>(project===null||r.project===project)&&(!agent||agent===r.source));
+        const stats=boardStats(scoped);
+        return {rows,scoped,stats,tags:tagStats(stats.sessions)};
+      },[data,project,agent]);
+      if(!active) return null;
       if(!data) return h("div",{className:"dpm-row",role:"status"},request.error||"正在核对提炼记录…",
         request.error&&h("button",{onClick:refresh},"重试"));
-      const rows=data.rows.filter(r=>r.status!=="empty");
-      const ignored=data.rows.length-rows.length;
-      const names=[...new Set(rows.map(r=>r.source))].sort();
-      const paths=[...new Set(rows.map(r=>r.project))].sort();
+      const {rows,scoped,stats,tags}=snapshot;
+      const available=data.rows.filter(r=>r.status!=="empty");
+      const ignored=data.rows.length-available.length;
+      const names=[...new Set(available.map(r=>r.source))].sort();
+      const paths=[...new Set(available.map(r=>r.project))].sort();
+      if(project!==null&&!paths.includes(project)) paths.push(project);
+      if(agent&&!names.includes(agent)) names.push(agent);
       const label=projectLabels(paths);
-      const scoped=rows.filter(r=>(project===null||r.project===project)&&(!agent||agent===r.source));
-      const stats=boardStats(scoped);
       const complete=list=>list.filter(r=>r.status==="done").length;
       const done=complete(rows);
       const last=rows.reduce((latest,r)=>Math.max(latest,boardTime(r.extractedAt)),0);
@@ -1654,7 +1710,6 @@ window.__ModuleLoader__.load({
         ["common","项目共性","多个项目使用相同关键词",stats.common,g=>g.projects.size+" 个项目"]
       ];
       function change(next,tag=null) {switchTab(next);filter(tag);more(15);}
-      const tags=tagStats(stats.sessions);
       const current=topic?.kind==="tags"?tags.find(g=>g.key===topic.key):topic&&topics.find(([key])=>key===topic.kind)?.[3].find(g=>g.key===topic.key);
       const activeTab=current?"activity":tab;
       const buttons=[["activity","最近在做",stats.sessions.length],["results","产出记录",stats.achievements.length],
@@ -1695,11 +1750,13 @@ window.__ModuleLoader__.load({
         h("div",{className:"pm-board-top dpm-row pm-between"},
           h("div",null,h("h2",null,"记忆提炼"),h("small",null,last?"上次提炼 "+new Date(last).toLocaleString("zh-CN"):"尚无提炼时间",
             " · ",data.incremental?"增量检查最近 30 天":"首次批量覆盖全部历史")),
-          h("div",{className:"dpm-row"},h("button",{onClick:refresh},"刷新"),
-            h("button",{className:"dpm-primary",disabled:!rows.length,onClick:()=>extract({})},
+          h("div",{className:"dpm-row"},h("button",{onClick:refresh,disabled:!!request.busy},"刷新"),
+            h("button",{className:"dpm-primary",disabled:!rows.length||!!request.busy,onClick:()=>extract({})},
               data.incremental?"提炼全库增量":"开始全库提炼"))),
+        request.error&&h("small",{role:"alert",className:"dpm-error"},"更新失败，当前显示上次核对结果。",request.error),
+        request.busy&&h("small",{role:"status"},data.checking?"后台核对中 · 还有 "+data.checking+" 个会话":data.scanning?"正在扫描本机会话…":"正在后台更新…"),
         h("div",{className:"pm-progress-line"},
-          h("strong",null,"全库已完成 ",done," / ",rows.length," 个会话"),
+          h("strong",null,data.checking||data.scanning?"已核对范围内完成 ":"全库已完成 ",done," / ",rows.length," 个会话"),
           h("progress",{value:done,max:rows.length||1,"aria-label":"全库提炼进度"}),
           h("small",null,names.map(n=>{
             const subset=rows.filter(r=>r.source===n);
@@ -1734,7 +1791,7 @@ window.__ModuleLoader__.load({
           h("small",null,topic.kind==="tags"?"按会话标签筛选":"展开仅显示相关记忆"),h("button",{className:"pm-link",onClick:()=>change("activity")},"清除筛选")),
         !current&&activeTab==="results"&&h("small",null,"按成果条目列出，可能多次涉及同一产物。点开核对原文。"),
         h("div",{className:"pm-board-feed"},feed.slice(0,limit).map(entry),
-          !feed.length&&h("p",null,!rows.length?"暂无会话，请先检查会话来源。":activeTab==="activity"&&waiting.length?
+          !feed.length&&h("p",null,(data.checking||data.scanning)?"当前范围还没有已核对的记录。":!rows.length?"暂无会话，请先检查会话来源。":activeTab==="activity"&&waiting.length?
             "还没有会话总结。可以从「待处理」选择一条会话试提炼。":"当前范围没有相关记录。"),
           feed.length>limit&&h("button",{className:"pm-link",onClick:()=>more(limit+15)},"查看更多")));
     }
@@ -1772,7 +1829,8 @@ window.__ModuleLoader__.load({
         run(false);
       }
       const p=plan.value;
-      return h("dialog",{className:"dpm-dialog",ref:dialog,onClose:close,"aria-label":"提炼搜索摘要"},
+      const finish=()=>close(!!controller.current);
+      return h("dialog",{className:"dpm-dialog",ref:dialog,onClose:finish,"aria-label":"提炼搜索摘要"},
         h("h2",null,id?"提炼此会话":"提炼搜索摘要"),
         p?h("p",null,id?"仅处理当前会话。旧摘要缺少标签时会重新发送该会话全文。":p.recent?"仅检查最近 30 天有新消息的会话。":"首次全量处理历史会话，已完成的部分将跳过。",
           "将检查 ",p.ids.length," 个会话。待提炼的原文、相关上下文和同项目标签及别名会发给 ",p.provider," / ",p.name,"，长会话可能多次调用并计费。"):
@@ -1780,7 +1838,7 @@ window.__ModuleLoader__.load({
         h("p",{role:"status"},progress),
         h("div",{className:"dpm-row"},
           busy?h("button",{onClick:()=>controller.current.abort()},"停止"):
-            h("button",{onClick:close},progress?"完成":"取消"),
+            h("button",{onClick:finish},progress?"完成":"取消"),
           p&&!busy&&!progress&&h("button",{onClick:start},"确认发送并提炼")));
     }
 
@@ -2727,7 +2785,7 @@ window.__ModuleLoader__.load({
 
       return h("section", { className: "dpm", ref: panel },
         h("style", null, css),
-        extractTarget && h(DistillDialog,{id:extractTarget.id,close:()=>{extractToSearch(null);refresh();}}),
+        extractTarget && h(DistillDialog,{id:extractTarget.id,close:started=>{extractToSearch(null);if(started)refresh();}}),
         citation && h(citation.full?SessionDialog:Context, { citation, close: () => openEvidence(null) }),
         h("datalist", { id: "dpm-paths" }, overview?.recapProjects?.map(path => h("option", { key: path, value: path }))),
         h("header", { className: "dpm-header dpm-row" },
@@ -2751,14 +2809,14 @@ window.__ModuleLoader__.load({
           "正在后台扫描本机会话 · 已检查 ", overview.scan.checked, " 个文件，已解析 ", overview.scan.parsed, " 个"),
         overview?.scan?.error && h("small", { role: "alert" }, overview.scan.error),
         view === "backup" && h(React.Fragment, null,
-          settings.value ? h(Automation, { settings: auto ?? settings.value, update: configure }) : h("p", null, settings.error || "读取设置…"),
+          settings.value ? h(Automation, { refresh, settings: auto ?? settings.value, update: configure }) : h("p", null, settings.error || "读取设置…"),
           h(Storage, { refresh }), h(Backup, { restored })),
         auto?.sources.length > 0 && view !== "backup" && h("small", { role: "status" },
           auto.paused ? "自动分析已暂停，请在数据管理中重新授权。" : "自动分析已开启 · " + (autoMessage || auto.model)),
         view === "discover" && h(Discoveries, insights),
         view === "profile" && h(Profile, { version, open: openEvidence,
           project: path => { setRecapProject(path); setView("recap"); } }),
-        view === "distill" && h(ExtractionBoard,{version,refresh,extract:extractToSearch,open:openEvidence}),
+        h(ExtractionBoard,{active:view==="distill",version,scanRevision,extract:extractToSearch,open:openEvidence}),
         view === "home" && (overview ? h(ContextSearch,{key:version,overview,open:openEvidence,showSources:()=>setImportSource("chatgpt")}) :
           h("p",null,library.error || "正在读取会话…")),
         view === "ask" && (overview ? h(AskHistory,{open:openEvidence,create:insights.create,returnAnswer,projects:overview.projects,browse,
