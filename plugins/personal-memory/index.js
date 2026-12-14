@@ -221,7 +221,7 @@ export async function install(ctx, local, store) {
       },
       async execute(args, exec) {
         const session = exec.agent?.session;
-        if (!session) throw Error("请在 DSH 会话中使用个人记忆。");
+        if (!session) throw Error("请在 DSH 会话中使用会话知识库。");
         const data = domain.global.get();
         if (!data.allowRecall) return { enabled: false, items: [] };
         const { query } = querySchema.parse(args);
@@ -251,7 +251,7 @@ export async function install(ctx, local, store) {
         render: (_args, value) => [{ type: "text", text: JSON.stringify(value) }],
       },
       async execute(args, exec) {
-        if (!exec.agent?.session) throw Error("请在 DSH 会话中使用个人记忆。");
+        if (!exec.agent?.session) throw Error("请在 DSH 会话中使用会话知识库。");
         const session = exec.agent.session;
         const parsed = input.parse(args);
         return search(parsed, {
@@ -1116,7 +1116,7 @@ export async function install(ctx, local, store) {
             }
             const next = { ...previous, sessions: [...merged.values()] };
             if (next.sessions.length > 3000 || Buffer.byteLength(JSON.stringify(next)) > 32 * 1024 * 1024)
-              throw Error("个人记忆的本地导入库已达到 3000 条会话或 32 MiB 上限。");
+              throw Error("会话知识库的本地导入库已达到 3000 条会话或 32 MiB 上限。");
             if (op === "import" && (added || updated)) await domain.global.set(next);
             return { added, updated, same, skipped: parsed.skipped, examples: [...distinct.values()].slice(0, 5).map(summary) };
           };
@@ -1168,7 +1168,7 @@ export async function install(ctx, local, store) {
         return Response.json({ ok: true, value });
       } catch (error) {
         const message = error?.name === "TimeoutError" ? "生成回顾超时，请重试。" : error instanceof SyntaxError ? "文件格式无效，请检查 JSON 或 JSONL 文件。" :
-          error instanceof Error ? error.message : "个人记忆暂时不可用。";
+          error instanceof Error ? error.message : "会话知识库暂时不可用。";
         return Response.json({ ok: false, error: message });
       }
     },

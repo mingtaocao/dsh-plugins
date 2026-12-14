@@ -432,3 +432,11 @@ test("board chart counts use distinct sessions, days and project paths",()=>{
   assert.equal(projects.rows.length,2);
   assert.equal(projects.rows[0].count,3);
 });
+
+test("the new conversation library name matches its earlier name without conflating HTML Library",()=>{
+  const [previous,unrelated]=vectorRank("会话知识库",["个人记忆","安装 Python"]);
+  assert.ok(previous>unrelated);
+  const target=text=>session("dsh:test",[text+"更新失败了"]).outline.events[0].target;
+  assert.equal(target("会话知识库插件"),target("个人记忆"));
+  assert.notEqual(target("会话知识库插件"),target("知识库插件"));
+});

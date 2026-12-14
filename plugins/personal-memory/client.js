@@ -4,6 +4,7 @@ window.__ModuleLoader__.load({
     const React = require("react");
     const h = React.createElement;
     const { useEffect, useRef, useState } = React;
+    const pluginName = "会话知识库";
     const sources = {
       dsh: { name: "DSH", color: "#5379d9" },
       deepseek: { name: "DeepSeek 网页版", color: "#4973d0" },
@@ -489,7 +490,7 @@ window.__ModuleLoader__.load({
     };
 
     function memoryMarkdown(cards) {
-      const text = ["# 个人记忆"];
+      const text = ["# " + pluginName + " · 已确认记忆"];
       for (const [id, type] of Object.entries(memoryTypes)) {
         const lines = cards.filter(card => card.category === id).flatMap(card =>
           ["### " + card.title, scopeLabel(card.scope), card.detail, "出处：" + card.evidence.map(ref => (sources[evidenceSource(ref)]?.name || "") + " " + ref.title + " #" + ref.position).join("；")]);
@@ -2884,7 +2885,7 @@ window.__ModuleLoader__.load({
         citation && h(citation.full?SessionDialog:Context, { citation, close: () => openEvidence(null) }),
         h("datalist", { id: "dpm-paths" }, overview?.recapProjects?.map(path => h("option", { key: path, value: path }))),
         h("header", { className: "dpm-header dpm-row" },
-          h("div", null, h("h1", null, "个人记忆")),
+          h("div", null, h("h1", null, pluginName)),
           h("details",{className:"dpm-more pm-settings",onKeyDown:e=>{
             if(e.key==="Escape") e.currentTarget.open=false;
           }},h("summary",null,"管理"),
@@ -2894,7 +2895,7 @@ window.__ModuleLoader__.load({
               h("button",{onClick:()=>setView("backup")},"数据管理"),
               h("button",{onClick:()=>setView("ask")},"历史问答"),
               h("button",{onClick:()=>setView("legacy")},"旧版问答")))),
-        h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },
+        h("nav", { className: "dpm-navigation dpm-row", "aria-label": pluginName + "视图" },
           sections.map(group => h("button",{ key:group[0][0], "aria-pressed":activeGroup===group,
             onClick:()=>setView(group[0][0]) },group[0][1],group[0][0]==="library" && overview && h("small",null,overview.overall)))),
         task.bar,
@@ -3525,7 +3526,7 @@ window.__ModuleLoader__.load({
           return workspace.openSession(id);
         };
         ctx.slots.inject("sidebar.panellist", () =>
-          ctx.slots.register({ name: "sidebar.panellist", id: "personal-memory", order: 43, label: () => "个人记忆" },
+          ctx.slots.register({ name: "sidebar.panellist", id: "personal-memory", order: 43, label: () => pluginName },
             () => h("span", { "aria-hidden": true }, "◫")));
         ctx.slots.inject("main", () =>
           ctx.slots.register({ name: "main", key: "personal-memory" }, () => h(Panel, { openDsh })));

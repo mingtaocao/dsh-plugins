@@ -61,13 +61,13 @@ function tagsFor(text) {
   return [...new Set(tags)].slice(0, 8);
 }
 function targetOf(text) {
-  const object = text.match(/personal-memory|dsh-html-library|dsh-json-diff|task-manager|dsh-gor-tasks|个人记忆|知识库插件|任务管理插件|文件对比插件|obsidian|vitepress|dsh\s*插件|dsh-plugins|[a-z][a-z0-9_-]{2,}\s*插件/iu)?.[0];
+  const object = text.match(/personal-memory|dsh-html-library|dsh-json-diff|task-manager|dsh-gor-tasks|会话知识库|个人记忆|知识库插件|任务管理插件|文件对比插件|obsidian|vitepress|dsh\s*插件|dsh-plugins|[a-z][a-z0-9_-]{2,}\s*插件/iu)?.[0];
   if (!object) {
     const named = text.match(/\b[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+\b/i)?.[0];
     return named?.toLowerCase() || technologies([{role:"user",text}])[0]?.[0] || "";
   }
   const key = object.toLowerCase().replace(/\s/g, "");
-  return ({ "personal-memory": "个人记忆", "dsh-html-library": "知识库插件", "task-manager": "任务管理插件",
+  return ({ "personal-memory": "个人记忆", "会话知识库": "个人记忆", "dsh-html-library": "知识库插件", "task-manager": "任务管理插件",
     "dsh-json-diff": "文件对比插件", "dsh-plugins": "dsh插件" })[key] ?? key;
 }
 const priority = { 用户确认: 10, 失败反馈: 9, 纠正: 8, 偏好: 8, 决定: 7, 做法: 7, 跟进意向: 6, 已搁置: 6,
@@ -214,7 +214,7 @@ function words(text) {
 // Binary term frequency + inverse document frequency. No external embedding service.
 // Compute weights over the eligible sessions for this query, never across scopes.
 const aliases = [
-  ["obsidian","黑曜石"],["personal-memory","个人记忆"],
+  ["obsidian","黑曜石"],["personal-memory","个人记忆","会话知识库"],
   ["dsh","deepseek harness"],["k8s","kubernetes"],
   ["node.js","nodejs"],["typescript","tsconfig"],["git push","推送代码","提交代码","push code"],
 ];
