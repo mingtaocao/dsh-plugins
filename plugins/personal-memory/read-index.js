@@ -141,7 +141,7 @@ export function timelineIndex(store, local, read) {
     running = false;
   }
 
-  function lookup(row, ai, withTech = false, withInputs = false) {
+  function lookup(row, ai, withTech = false, withInputs = false, asOf = Date.now()) {
     const version = stamp(row);
     const cached = withInputs ? cachedInputs(row) : store.get(key(row));
     const valid = cached?.version === version && (withInputs || Array.isArray(cached?.facts));
@@ -150,7 +150,7 @@ export function timelineIndex(store, local, read) {
     const boundary = withInputs ? inputsInvalidated : invalidated;
     const fresh = valid && (withInputs || ((!withTech || Array.isArray(cached.tech)) && cached.factsVersion === 7)) &&
       (row.source !== "dsh" || ((!withInputs || cached.live === row.live) &&
-        cached.checked > boundary && Date.now() - cached.checked < ttl));
+        cached.checked > boundary && asOf - cached.checked < ttl));
     const failure = failures.get(row.id);
     const failed = !fresh && !!failure && failure.version === version && Date.now() - failure.at < (withInputs ? 300000 : 30000);
     if (!fresh && !failed && !jobs.has(row.id)) {
@@ -184,6 +184,23 @@ export function timelineIndex(store, local, read) {
       const ids = new Set(rows.map(inputKey));
       for (const id of inputs.keys()) if (!ids.has(id)) inputs.delete(id);
       return row=>lookup(row,undefined,false,true);
+    },
+    async readyInstructions(rows, signal) {
+      // Pin expiry to the start of this pass so early rows cannot expire
+      // while a large queue is still draining.
+      const asOf = Date.now(), epoch = generation;
+      const entries = new Map();
+      await Promise.all(rows.map(async row => {
+        let entry = lookup(row, undefined, false, true, asOf);
+        if (entry.pending) {
+          await jobs.get(row.id).promise;
+          signal.throwIfAborted();
+          if (generation !== epoch) throw Error("索引已重建，请重新确认。");
+          entry = lookup(row, undefined, false, true, asOf);
+        }
+        entries.set(row.id, entry);
+      }));
+      return row => entries.get(row.id);
     },
     cached(row) {
       const entry=store.get(key(row));

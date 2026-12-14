@@ -1,6 +1,6 @@
 {
   "name": "dsh-personal-memory",
-  "version": "2.11.1",
+  "version": "2.11.2",
   "private": true,
   "type": "module",
   "description": "Recollect — Search conversations across agents and distill decisions, lessons, outcomes and preferences in DeepSeek Harness",

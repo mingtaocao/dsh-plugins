@@ -1892,7 +1892,7 @@ window.__ModuleLoader__.load({
       }
       const [filters,setFilters]=useState({agent:"",project:null,kind:"",query:"",offset:0,recent:false});
       const [text,type]=useState(""),[reload,refresh]=useState(0),[copied,mark]=useState("");
-      const request=useRequest("instructions",active?filters:null,version+":"+reload);
+      const request=useRequest("instructions",active?filters:null,version+":"+reload+":"+task.inputProgress);
       const [last,save]=useState(null);
       useEffect(()=>{if(request.value) save(request.value);},[request.value]);
       const data=request.value||last;
@@ -1915,9 +1915,10 @@ window.__ModuleLoader__.load({
         h("div",{className:"dpm-row pm-between"},h("h2",null,"我的指令"),
           h("div",{className:"dpm-row"},
             h("button",{onClick:()=>recheck(true)},"刷新"),
-            !preview&&h("button",{className:"dpm-primary",disabled:!!busy||working||task.running,onClick:()=>analyze(false)},
+            !preview&&h("button",{className:"dpm-primary",disabled:working||task.running,onClick:()=>analyze(false)},
               data?.hasAnalysis?"分析新增指令":"分析全库指令"),
-            !preview&&data?.hasAnalysis&&h("button",{disabled:!!busy||working||task.running,onClick:()=>analyze(true)},"全量重分析"))),
+            !preview&&data?.hasAnalysis&&h("button",{disabled:working||task.running,onClick:()=>analyze(true)},"全量重分析"))),
+        working&&h("small",{role:"status"},preview?"正在核对已确认的指令和模型…":"正在等待扫描并核对全库指令，完成后会显示确认选项…"),
         preview&&h("div",{className:"pm-progress-line"},
           h("strong",null,preview.force?"全量重分析":"分析未完成指令"," · ",preview.total," 种 · ",preview.batches," 批"),
           preview.failed>0&&h("small",null,"跳过 ",preview.failed," 个读取失败的会话"),
@@ -2143,14 +2144,17 @@ window.__ModuleLoader__.load({
       }
       const done=task?task.processed+task.skipped+task.failed:0;
       const action=task?.type==="instructions"?"指令分析":"提炼";
+      const outcome=task?.type==="instructions"&&task.error&&!task.processed?"失败":task?.stopped?"已停止":"完成";
       const bar=task&&task.id!==hidden&&h("div",{className:"pm-task-progress dpm-row pm-between"},
-        h("div",{role:"status"},task.running?"后台"+action+" "+done+" / "+task.total:action+(task.stopped?"已停止":"完成"),
+        h("div",{role:"status"},task.running?"后台"+action+" "+done+" / "+task.total:action+outcome,
+          task.running&&task.type==="instructions"&&task.batch&&
+            " · "+task.model+" · 第 "+task.batch+" / "+task.batches+" 批 · "+task.stage,
           !task.running&&" · 成功 "+task.processed+" 个 · 跳过 "+task.skipped+" 个",
           task.failed>0&&" · 失败 "+task.failed+" 个",
           (error||task.error)&&h("small",null," ",error||task.error)),
         task.running?h("button",{onClick:stop,disabled:!!task.stopping},task.stopping?"正在停止…":"停止"+action):
           h("button",{onClick:()=>dismiss(task.id)},"收起"));
-      return {running:!!task?.running,started,revision,bar};
+      return {running:!!task?.running,started,revision,bar,inputProgress:task?.type==="instructions"?task.processed:0};
     }
 
     function DistillDialog({id,queue,close,started}) {

@@ -307,13 +307,18 @@ export async function install(ctx, local, store) {
     const selection=model();
     if(!selection) throw Error("请先在 DSH 配置默认模型。");
     const {provider,model:name}=selection;
+    // Unlike the fast dashboard read, planning and confirmation need a
+    // complete catalog, including when list() itself starts a rescan.
+    const [native,snapshot]=await Promise.all([catalog(signal),local.list(false,false)]);
+    signal.throwIfAborted();
     const data=domain.global.get();
-    const [native,snapshot]=await Promise.all([catalog(signal),local.list(false,true)]);
-    if(snapshot.scan?.active) throw Error("本机会话仍在扫描，请稍后再试。");
     const rows=[...native,...await externalRows(data,snapshot)];
     const force=input.force===true;
     const labels=data.instructionLabels||{};
-    const {queue,failed}=instructionQueue(rows,timeline.instructions(rows),labels,force);
+    const ready=await timeline.readyInstructions(rows,signal);
+    const {queue,failed}=instructionQueue(rows,ready,labels,force);
+    const current=model();
+    if(current?.provider!==provider||current?.model!==name) throw Error("模型已变化，请重新确认。");
     if(background?.status.running||plan?.busy) throw Error("已有后台任务，请等待完成。");
     signal.throwIfAborted();
     const signature=checksum([provider,name,force,queue,failed]);
@@ -326,7 +331,7 @@ export async function install(ctx, local, store) {
        Date.now()>inputPreview.expires||!queue.length) throw Error("指令范围或模型已变化，请重新确认。");
     inputPreview=null;
     plan=null;
-    const status={id:randomUUID(),type:"instructions",running:true,total:queue.length,processed:0,skipped:0,failed:0,error:""};
+    const status={id:randomUUID(),type:"instructions",model:name,batches:Math.ceil(queue.length/instructionBatchSize),running:true,total:queue.length,processed:0,skipped:0,failed:0,error:""};
     const controller=new AbortController();
     background={controller,status};
     const check=()=>{
@@ -337,17 +342,23 @@ export async function install(ctx, local, store) {
     async function run() {
       for(let i=0;i<queue.length;i+=instructionBatchSize) {
         check();
+        status.batch=1+i/instructionBatchSize;
+        status.stage="准备模型请求";
         const batch=queue.slice(i,i+instructionBatchSize);
         let results;
         try {
           results=await classifyInputs(ctx.get("llm"),selection,batch,
-            AbortSignal.any([controller.signal,AbortSignal.timeout(110000)]));
+            AbortSignal.any([controller.signal,AbortSignal.timeout(110000)]),stage=>{status.stage=stage;});
         } catch(e) {
           check();
           status.failed+=batch.length;
-          status.error=e.name==="TimeoutError"?"模型请求超时，请重试。":"模型调用失败，请检查配置后重试。";
+          const code=e?.status??e?.statusCode??e?.message?.match(/HTTP (\d{3})/)?.[1];
+          const http=/^[45]\d{2}$/.test(String(code))?"（HTTP "+code+"）":"";
+          status.error=e?.name==="TimeoutError"?"模型请求超时，请重试。":
+            status.stage+"失败"+http+"，请检查 DSH 模型配置、登录和额度。";
           return;
         }
+        status.stage="保存分类";
         const count=Object.keys(results).length;
         if(count) await write(async()=>{
           check();
@@ -356,7 +367,7 @@ export async function install(ctx, local, store) {
         });
         status.processed+=count;
         status.failed+=batch.length-count;
-        if(count<batch.length) status.error="部分分类缺失、重复或格式异常，请重试。";
+        if(count<batch.length) status.error="已收到模型回复，但分类缺失、编号重复或格式异常，请重试。";
         if(!count) return;
       }
     }

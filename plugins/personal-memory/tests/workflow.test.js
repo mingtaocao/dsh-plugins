@@ -2181,3 +2181,64 @@ test("inactive DSH inputs keep counts during refresh and after failure, then ret
   assert.equal(store.status().entries,0);
   cold.close();
 });
+
+test("instruction plan and start join active log scans and await cold inputs before calling the model",async t=>{
+  const roots=await sandbox(t);
+  await mkdir(roots[0].dir,{recursive:true});
+  const file=path.join(roots[0].dir,"instructions.jsonl");
+  await writeFile(file,line("sample","检查新项目"));
+  const local=localCatalog(roots);
+  t.after(()=>local.close());
+  const model=fakeSynthesis(classified);
+  const {call}=await fixture({},model,local);
+  assert.equal((await local.list(true,true)).scan.active,true);
+  const plan=await call("instructions-plan");
+  assert.equal(plan.total,1);
+  assert.equal(model.calls.length,0);
+  assert.equal((await local.list(true,true)).scan.active,true);
+  await call("instructions-start",{key:plan.key});
+  assert.equal((await settledTask(call)).processed,1);
+  assert.deepEqual(model.calls,[{inputs:[{n:1,text:"检查新项目"}]}]);
+  const again=await call("instructions-plan",{force:true});
+  await appendFile(file,line("sample","这是未确认的新增内容"));
+  await local.list(true,true);
+  await assert.rejects(call("instructions-start",{key:again.key,force:true}),/重新确认/);
+  assert.equal(model.calls.length,1);
+});
+
+test("2066 inputs publish saved progress while model batch two is still running",async()=>{
+  const block=Promise.withResolvers();
+  const second=Promise.withResolvers();
+  const model=fakeSynthesis(async payload=>{
+    if(model.calls.length===2) {second.resolve();await block.promise;}
+    return classified(payload);
+  });
+  const sessions=[{...synthesisSessions[0],messages:Array.from({length:2066},(_,i)=>({role:"user",text:"优化第 "+i+" 个模块",at:""}))}];
+  const {call}=await fixture({sessions},model);
+  const plan=await call("instructions-plan");
+  assert.equal(plan.batches,130);
+  await call("instructions-start",{key:plan.key});
+  await second.promise;
+  try {
+    const task=await call("distill-status");
+    assert.equal(task.batch,2);
+    assert.equal(task.stage,"等待模型响应");
+    assert.equal(task.processed,16);
+    assert.equal((await call("instructions")).analyzed,16);
+  } finally {block.resolve();}
+  const done=await settledTask(call);
+  assert.equal(done.processed,2066);
+  assert.equal(model.calls.length,130);
+  assert.equal((await call("instructions")).analyzed,2066);
+});
+
+test("instruction model errors show HTTP status without provider response text",async()=>{
+  const model=fakeSynthesis(()=>{throw Object.assign(Error("sensitive provider detail"),{status:429});});
+  const {call}=await fixture({sessions:instructionRows},model);
+  const plan=await call("instructions-plan");
+  await call("instructions-start",{key:plan.key});
+  const status=await settledTask(call);
+  assert.match(status.error,/HTTP 429/);
+  assert.doesNotMatch(status.error,/sensitive/);
+  assert.equal(status.processed,0);
+});

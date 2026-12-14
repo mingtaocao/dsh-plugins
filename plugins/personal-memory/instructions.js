@@ -106,9 +106,9 @@ const prompt="分析用户给 AI 的每条输入。按真实意图选一个最�
   '。只输出 JSON {"items":[{"n":1,"kind":"优化体验","intent":"减少页面切换时的闪烁"}]}，严格逐一对应输入编号。';
 
 export const instructionBatchSize=16;
-export async function classifyInputs(runtime,selection,batch,signal) {
+export async function classifyInputs(runtime,selection,batch,signal,onStage) {
   const inputs=batch.map(({text},i)=>({n:i+1,text}));
-  const response=await ask(runtime,selection,prompt,maskedCopy({inputs}),signal,3200);
+  const response=await ask(runtime,selection,prompt,maskedCopy({inputs}),signal,3200,onStage);
   let result;
   try { result=JSON.parse(response.trim().replace(/^```(?:json)?\s*|\s*```$/gi,"")); } catch { return {}; }
   if(!Array.isArray(result?.items)) return {};
