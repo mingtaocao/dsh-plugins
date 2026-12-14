@@ -1649,6 +1649,7 @@ window.__ModuleLoader__.load({
         if(!force && fresh.current?.scan===scanRevision && Date.now()-fresh.current.at<30000) return;
         cancel();
         const controller=new AbortController();
+        controller.revision=scanRevision;
         job.current=controller;
         const {signal}=controller;
         set(old=>({...old,busy:true,error:null}));
@@ -1671,7 +1672,9 @@ window.__ModuleLoader__.load({
           if(job.current===controller) job.current=null;
         }
       }
-      useEffect(()=>{if(active) load();},[active,version,scanRevision]);
+      useEffect(()=>{
+        if(active) load(!!job.current && job.current.revision!==scanRevision);
+      },[active,version,scanRevision]);
       return {...state,value:state.version===version?state.value:null,refresh:()=>load(true)};
     }
 
@@ -1721,7 +1724,7 @@ window.__ModuleLoader__.load({
         }));
     }
 
-    function ExtractionBoard({active,version,scanRevision,open,extract}) {
+    function ExtractionBoard({active,version,scanRevision,running,open,extract}) {
       const request=useDistillation(active,version,scanRevision);
       const refresh=request.refresh;
       const [project,choose]=useState(null), [agent,select]=useState("");
@@ -1785,14 +1788,14 @@ window.__ModuleLoader__.load({
             h("div",null,h("small",null,meta.join(" · ")," · ",state),
               h("button",{className:"pm-link",onClick:()=>open({sessionId:row.sessionId,full:true,title:row.title})},
                 row.title||row.sessionId)),
-            row.status!=="done"&&h("button",{onClick:()=>extract({id:row.sessionId})},"单独提炼"));
+            row.status!=="done"&&h("button",{disabled:running,onClick:()=>extract({id:row.sessionId})},"单独提炼"));
         }
         const matched=i=>topic?.kind==="repeated"?
           i.action&&keywordKey(i.action)===current.key&&i.basis!=="待核实"&&!i.conflictsWith&&boardTime(i.at):
           i.keywords.some(k=>keywordKey(k)===current?.key)&&(topic?.kind!=="hot"||stats.recent(i.at));
         const shown=current&&topic.kind!=="tags"?{...row,items:row.items.filter(matched)}:row;
         const stamp=activeTab==="extracted"?(row.extractedAt?"提炼于 "+boardDay(row.extractedAt):"提炼时间未知"):boardDay(row.at);
-        return h(MemoryResult,{key:row.sessionId,row:shown,retag:()=>extract({id:row.sessionId}),open,highlight:current?.word||"",label:title,
+        return h(MemoryResult,{key:row.sessionId,row:shown,retag:running?null:()=>extract({id:row.sessionId}),open,highlight:current?.word||"",label:title,
           stamp:stamp+" · "+shown.items.length+" 条"+(current?"相关":"")+"记忆"+(row.status==="partial"?" · 未提炼完":"")});
       }
       return h("section",{className:"pm-board"},
@@ -1800,7 +1803,7 @@ window.__ModuleLoader__.load({
           h("div",null,h("h2",null,"记忆提炼"),h("small",null,last?"上次提炼 "+new Date(last).toLocaleString("zh-CN"):"尚无提炼时间",
             " · ",data.incremental?"增量检查最近 30 天":"首次批量覆盖全部历史")),
           h("div",{className:"dpm-row"},h("button",{onClick:refresh,disabled:!!request.busy},"刷新"),
-            h("button",{className:"dpm-primary",disabled:!rows.length||!!request.busy,onClick:()=>extract({})},
+            h("button",{className:"dpm-primary",disabled:running||!rows.length||!!request.busy,onClick:()=>extract({})},
               data.incremental?"提炼全库增量":"开始全库提炼"))),
         request.error&&h("small",{role:"alert",className:"dpm-error"},"更新失败，当前显示上次核对结果。",request.error),
         request.busy&&h("small",{role:"status"},data.checking?"后台核对中 · 还有 "+data.checking+" 个会话":data.scanning?"正在扫描本机会话…":"正在后台更新…"),
@@ -1839,7 +1842,7 @@ window.__ModuleLoader__.load({
           " 个 · 未生成总结 ",empty.length," 个",partial?"。部分提炼的会话也列在待处理中。":""),
         !current&&activeTab==="waiting"&&h("div",{className:"dpm-row pm-between"},
           h("small",null,"未提炼 ",waiting.length-partial-unavailable," 个 · 有新消息或未完成 ",partial," 个 · 读取失败 ",unavailable," 个"),
-          h("button",{className:"dpm-primary",disabled:!waiting.length||!!request.busy||!!request.error,
+          h("button",{className:"dpm-primary",disabled:running||!waiting.length||!!request.busy||!!request.error,
             onClick:()=>extract({queue:{ids:waiting.map(r=>r.sessionId),project,agent}})},
             "批量提炼待处理（",waiting.length,"）")),
         h("div",{className:"pm-board-feed"},feed.slice(0,limit).map(entry),
@@ -1848,52 +1851,89 @@ window.__ModuleLoader__.load({
           feed.length>limit&&h("button",{className:"pm-link",onClick:()=>more(limit+15)},"查看更多")));
     }
 
-    function DistillDialog({id,queue,close}) {
-      const dialog=useRef(null), controller=useRef(null);
-      const plan=useRequest(queue?"distill-pending-plan":"distill-plan",queue||{id});
-      const [progress,set]=useState("");
-      const [busy,run]=useState(false);
+    function useDistillTask() {
+      const [task,show]=useState(null);
+      const [hidden,dismiss]=useState(null);
+      const [error,report]=useState("");
+      const [revision,update]=useState(0);
+      const last=useRef(null);
+      const generation=useRef(0);
+      function accept(next) {
+        const previous=last.current;
+        last.current=next;
+        if(JSON.stringify(previous)!==JSON.stringify(next)) show(next);
+        report("");
+        if(previous && (previous.id!==next?.id || previous.running&&!next?.running)) update(n=>n+1);
+      }
       useEffect(()=>{
-        dialog.current.showModal();
-        return ()=>controller.current?.abort();
-      },[]);
-      async function start() {
-        const {key,ids}=plan.value;
-        controller.current=new AbortController();
-        const {signal}=controller.current;
-        run(true);
-        let skipped=0,failed=0,error="";
-        for(const [i,id] of ids.entries()) {
-          let changed=false;
+        let disposed=false,timer;
+        async function check() {
+          const seq=++generation.current;
+          clearTimeout(timer);
           try {
-            while(!signal.aborted) {
-              set("检查会话 "+(i+1)+" / "+ids.length+" · "+id.split(":")[0]);
-              const step=await call("distill-step",{key,id},signal);
-              changed ||= !step.skipped;
-              if(step.done) break;
-            }
-            if(!changed) skipped++;
-          } catch(e) {failed++;error=e.message;}
-          if(signal.aborted) {set("已停止，已完成的进度已保存。");run(false);return;}
+            const result=await call("distill-status");
+            if(!disposed && seq===generation.current) accept(result);
+          } catch {
+            if(!disposed && seq===generation.current && last.current?.running) report("进度暂时不可用，正在重连…");
+          }
+          if(!disposed && seq===generation.current && last.current?.running) timer=setTimeout(check,1000);
         }
-        set("已提炼 "+(ids.length-skipped-failed)+" 个 · 跳过 "+skipped+" 个"+
-          (failed?" · 失败 "+failed+" 个。"+error:""));
-        run(false);
+        check();
+        window.addEventListener("focus",check);
+        return ()=>{disposed=true;clearTimeout(timer);window.removeEventListener("focus",check);};
+      },[task?.id,task?.running]);
+      async function stop() {
+        try { await call("distill-stop",{id:task.id}); }
+        catch(e) {report(e.message);}
+      }
+      function started(result) {
+        generation.current++;
+        accept(result);
+      }
+      const done=task?task.processed+task.skipped+task.failed:0;
+      const bar=task&&task.id!==hidden&&h("div",{className:"pm-task-progress dpm-row pm-between"},
+        h("div",{role:"status"},task.running?"后台提炼 "+done+" / "+task.total:task.stopped?"提炼已停止":"提炼完成",
+          !task.running&&" · 已提炼 "+task.processed+" 个 · 跳过 "+task.skipped+" 个",
+          task.failed>0&&" · 失败 "+task.failed+" 个",
+          (error||task.error)&&h("small",null," ",error||task.error)),
+        task.running?h("button",{onClick:stop,disabled:!!task.stopping},task.stopping?"正在停止…":"停止提炼"):
+          h("button",{onClick:()=>dismiss(task.id)},"收起"));
+      return {running:!!task?.running,started,revision,bar};
+    }
+
+    function DistillDialog({id,queue,close,started}) {
+      const dialog=useRef(null);
+      const plan=useRequest(queue?"distill-pending-plan":"distill-plan",queue||{id});
+      const [error,report]=useState("");
+      const [busy,run]=useState(false);
+      useEffect(()=>{dialog.current.showModal();},[]);
+      async function start() {
+        run(true);
+        try {
+          const result=await call("distill-start",{key:plan.value.key});
+          started(result);
+          close();
+        } catch(e) {
+          // A dropped response may hide an accepted run. Never resubmit it automatically.
+          const current=await call("distill-status").catch(()=>null);
+          if(current?.running) {started(current);close();return;}
+          report(e.message);
+          run(false);
+        }
       }
       const p=plan.value;
-      const finish=()=>close(!!controller.current);
-      return h("dialog",{className:"dpm-dialog",ref:dialog,onClose:finish,"aria-label":"提炼搜索摘要"},
+      return h("dialog",{className:"dpm-dialog",ref:dialog,onCancel:e=>{if(busy)e.preventDefault();},onClose:close,"aria-label":"提炼搜索摘要"},
         h("h2",null,queue?"批量提炼待处理会话":id?"提炼此会话":"提炼搜索摘要"),
         queue&&h("p",null,queue.project===null?"全部项目":queue.project||"未分配项目"," · ",sources[queue.agent]?.name||"全部 Agent",
           "。仅处理当前筛选下的全部待处理会话，包括未展开的记录。不限日期，已完成的会话会跳过。"),
         p?h("p",null,queue?null:id?"仅处理当前会话。旧摘要缺少标签时会重新发送该会话全文。":p.recent?"仅检查最近 30 天有新消息的会话。":"首次全量处理历史会话，已完成的部分将跳过。",
           "将检查 ",p.ids.length," 个会话。待提炼的原文、相关上下文和同项目标签及别名会发给 ",p.provider," / ",p.name,"，长会话可能多次调用并计费。发送前会掩码可识别的凭据，仍请核对敏感内容。"):
           h("p",null,plan.error||"正在查看会话范围…"),
-        h("p",{role:"status"},progress),
+        error&&h("p",{role:"alert"},error),
+        h("small",null,"确认后将在 DSH 后台运行，可切换页面。退出 DSH 会中断任务，已保存的进度保留。"),
         h("div",{className:"dpm-row"},
-          busy?h("button",{onClick:()=>controller.current.abort()},"停止"):
-            h("button",{onClick:finish},progress?"完成":"取消"),
-          p&&!busy&&!progress&&h("button",{onClick:start},"确认发送并提炼")));
+          h("button",{disabled:busy,onClick:close},"取消"),
+          p&&h("button",{disabled:busy,onClick:start},busy?"正在启动…":"确认发送并后台提炼")));
     }
 
     function MemoryResult({row,open,highlight,label,stamp,retag}) {
@@ -2002,14 +2042,14 @@ window.__ModuleLoader__.load({
         h("small",null,m.role==="user"?"你":"助手"),h("span",null,h(Highlight,{text:m.text,query:highlight}))));
     }
 
-    function ContextSearch({open,overview,showSources}) {
+    function ContextSearch({open,overview,showSources,revision}) {
       const [query,edit]=useState(""),[committed,commit]=useState("");
       const [timeline,showTimeline]=useState(false);
       const cache=useRef([]);
       const composing=useRef(false);
       const text=committed.trim();
       const active=!!text;
-      const request=useRequest("qa-context",active && {query:text},overview.overall+":"+!!overview.scan?.active);
+      const request=useRequest("qa-context",active && {query:text},overview.overall+":"+!!overview.scan?.active+":"+revision);
       useEffect(()=>{
         if(!request.value?.matches.length) return;
         cache.current=[{text,at:Date.now(),matches:request.value.matches},
@@ -2790,6 +2830,7 @@ window.__ModuleLoader__.load({
           if (element?.isConnected) element.focus({ preventScroll: true });
         }
       }, [selected, view]);
+      const task=useDistillTask();
       const [extractTarget,extractToSearch]=useState(null);
       const [citation, openEvidence] = useState(null);
       function browse(input = {}) {
@@ -2839,7 +2880,7 @@ window.__ModuleLoader__.load({
 
       return h("section", { className: "dpm", ref: panel },
         h("style", null, css),
-        extractTarget && h(DistillDialog,{id:extractTarget.id,queue:extractTarget.queue,close:started=>{extractToSearch(null);if(started)refresh();}}),
+        extractTarget && h(DistillDialog,{id:extractTarget.id,queue:extractTarget.queue,started:task.started,close:()=>extractToSearch(null)}),
         citation && h(citation.full?SessionDialog:Context, { citation, close: () => openEvidence(null) }),
         h("datalist", { id: "dpm-paths" }, overview?.recapProjects?.map(path => h("option", { key: path, value: path }))),
         h("header", { className: "dpm-header dpm-row" },
@@ -2856,6 +2897,7 @@ window.__ModuleLoader__.load({
         h("nav", { className: "dpm-navigation dpm-row", "aria-label": "个人记忆视图" },
           sections.map(group => h("button",{ key:group[0][0], "aria-pressed":activeGroup===group,
             onClick:()=>setView(group[0][0]) },group[0][1],group[0][0]==="library" && overview && h("small",null,overview.overall)))),
+        task.bar,
         note && h(Note,{...note, close:()=>output(null)}),
         ["topics","cases","review","about","queue","routines"].includes(view) &&
           h(Desk,{key:view,view,version:version+dayKey,open:openEvidence,create:insights.create,navigate:setView,output}),
@@ -2870,8 +2912,8 @@ window.__ModuleLoader__.load({
         view === "discover" && h(Discoveries, insights),
         view === "profile" && h(Profile, { version, open: openEvidence,
           project: path => { setRecapProject(path); setView("recap"); } }),
-        h(ExtractionBoard,{active:view==="distill",version,scanRevision,extract:extractToSearch,open:openEvidence}),
-        view === "home" && (overview ? h(ContextSearch,{key:version,overview,open:openEvidence,showSources:()=>setImportSource("chatgpt")}) :
+        h(ExtractionBoard,{active:view==="distill",version,scanRevision:scanRevision+task.revision,running:task.running,extract:extractToSearch,open:openEvidence}),
+        view === "home" && (overview ? h(ContextSearch,{key:version,revision:task.revision,overview,open:openEvidence,showSources:()=>setImportSource("chatgpt")}) :
           h("p",null,library.error || "正在读取会话…")),
         view === "ask" && (overview ? h(AskHistory,{open:openEvidence,create:insights.create,returnAnswer,projects:overview.projects,browse,
           overview,showSources:()=>setImportSource("chatgpt")}) : h("p",null,library.error || "正在读取会话…")),
@@ -2959,7 +3001,7 @@ window.__ModuleLoader__.load({
                   sourceLink && h("a", { className: "dpm-button", href: sourceLink, target: "_blank", rel: "noreferrer" }, "打开原会话 ↗"),
                   h("button", { disabled: busy, "aria-pressed": favorite,
                     onClick: () => saveAnnotation({ favorite: !favorite }) }, favorite ? "★ 已收藏" : "☆ 收藏"),
-                  h("button",{onClick:()=>extractToSearch({id:detail.id})},"提炼搜索摘要"),
+                  h("button",{disabled:task.running,onClick:()=>extractToSearch({id:detail.id})},"提炼搜索摘要"),
                   !draft && h("button", { onClick: () => draftFor(detail.id, {
                     original: annotation?.note ?? "", text: annotation?.note ?? "" }) }, annotation?.note ? "编辑笔记" : "添加笔记"),
                   detail.source !== "dsh" && !detail.local && h("button", { disabled: busy, onClick: () => setAssignProject(detail.project) }, "设置项目"),
@@ -3433,6 +3475,9 @@ window.__ModuleLoader__.load({
       .pm-session .dpm-dialog-head {position:sticky;top:-20px;background:var(--pm-paper);padding:10px 0;z-index:1}
       .pm-session .dpm-message[data-hit=true] {border-left:3px solid var(--pm-accent)}
       .pm-session-summary mark,.pm-context-turn mark {color:inherit;background:color-mix(in srgb,#edbc30 30%,transparent);font-weight:600}
+      .pm-task-progress {background:var(--pm-wash);padding:5px 10px;border-radius:8px;flex-wrap:nowrap}
+      .pm-task-progress>div {min-width:0;overflow-wrap:anywhere}
+      .dpm .pm-task-progress button {flex:none;padding:4px 9px}
       .dpm .pm-settings {z-index:5}
       .pm-settings > div {display:grid;min-width:132px;box-shadow:0 8px 24px #0001}
       .pm-settings > div button {text-align:left}

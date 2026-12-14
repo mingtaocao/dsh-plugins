@@ -298,7 +298,64 @@ export async function install(ctx, local, store) {
   });
   // A plan binds the UI confirmation to the selected model and exact set of sessions.
   let plan;
-  async function extractSessions(input,signal) {
+  // The host owns the run. HTTP requests only start, observe or stop it.
+  let background;
+  function cancelDistillation() {
+    background?.controller.abort();
+    background=undefined;
+    plan=null;
+  }
+  ctx.effect(()=>cancelDistillation);
+
+  function startDistillation(key) {
+    const job=plan;
+    const selection=model();
+    if(!job || key!==job.key || job.busy || background?.status.running ||
+       selection?.model!==job.name || selection?.provider!==job.provider)
+      throw Error("提炼计划或模型已变化，请重新确认。");
+    const status={id:randomUUID(),running:true,total:job.pending.size,processed:0,skipped:0,failed:0,error:""};
+    const controller=new AbortController();
+    background={controller,status};
+    const {signal}=controller;
+    async function run() {
+      for(const id of [...job.pending.keys()]) {
+        if(signal.aborted) break;
+        let changed=false;
+        try {
+          while(true) {
+            signal.throwIfAborted();
+            const current=model();
+            if(current?.model!==job.name || current?.provider!==job.provider)
+              throw Error("模型已变化，请重新确认。");
+            const step=await extractSessions({id,key},signal,controller);
+            changed ||= !step.skipped;
+            if(step.done) break;
+          }
+          if(changed) status.processed++;
+          else status.skipped++;
+        } catch(error) {
+          if(signal.aborted) break;
+          status.failed++;
+          status.error=error.name==="TimeoutError"?"提炼超时，请重试。":error.message;
+          const current=model();
+          if(current?.model!==job.name || current?.provider!==job.provider) break;
+        }
+        // Yield even for large runs of already processed sessions.
+        if(job.pending.size) await new Promise(resolve=>setImmediate(resolve));
+      }
+    }
+    run().catch(()=>{status.error="后台提炼中断，请检查后重试。";}).finally(()=>{
+      if(plan===job) plan=null;
+      status.running=false;
+      status.stopping=false;
+      status.stopped=signal.aborted || status.processed+status.skipped+status.failed<status.total;
+    });
+    return status;
+  }
+
+  async function extractSessions(input,signal,owner) {
+    if(background?.status.running && owner!==background.controller)
+      throw Error("已有后台提炼任务，请等待完成或先停止。");
     const selection=model();
     if(!selection) throw Error("请先配置默认模型。");
     const provider=selection.provider, name=selection.model;
@@ -323,6 +380,7 @@ export async function install(ctx, local, store) {
       }
       if(!rows.length) throw Error("没有可提炼的会话。");
       signal.throwIfAborted();
+      if(background?.status.running || plan?.busy) throw Error("正在提炼，请稍后再试。");
       const pending=new Map(rows.map(r=>[r.id,r]));
       const all=!single&&!scoped;
       const recent=all && !!data.distilledOnce;
@@ -342,6 +400,7 @@ export async function install(ctx, local, store) {
         return row;
       };
       const row=await current();
+      signal.throwIfAborted();
       const saved=domain.global.get().distilled?.[match.id];
       if(job.scoped && (row.project!==match.project || row.source!==match.source))
         throw Error("会话范围已变化，请重新确认。");
@@ -802,6 +861,14 @@ export async function install(ctx, local, store) {
         op = input.op;
         let value;
         if (op === "synthesis-preview" || op === "synthesis-generate") value = await synthesisRequest(input,request.signal);
+        else if (op==="distill-start") value=startDistillation(input.key);
+        else if (op==="distill-status") value=background?.status??null;
+        else if (op==="distill-stop") {
+          if(!background || background.status.id!==input.id) throw Error("提炼任务已变化，请刷新。");
+          if(background.status.running) background.status.stopping=true;
+          background.controller.abort();
+          value=background.status;
+        }
         else if (op==="distill-list") {
           const data=domain.global.get();
           const fast=input.fast===true;
@@ -838,7 +905,7 @@ export async function install(ctx, local, store) {
           value = await write(async () => {
             autoController?.abort();
             cancelSyntheses();
-            plan=null;
+            cancelDistillation();
             await domain.global.set({ ...domain.global.get(), distilled:{}, distilledOnce:false, analyses: [], syntheses: [], automatic: undefined });
             return autoStatus();
           });
@@ -890,7 +957,7 @@ export async function install(ctx, local, store) {
             if (generating.size || input.revision !== revision) throw Error("数据正在变化，请重新预览。");
             autoController?.abort();
             cancelSyntheses();
-            plan=null;
+            cancelDistillation();
             await domain.global.set(partial ? { ...current, ...knowledge(data), allowRecall: false } : data);
             if (!partial) {
               await local.reset?.();

@@ -1893,3 +1893,86 @@ test("pending batch bypasses the global date limit and continues from a verified
   assert.deepEqual(model.calls[0].messages.map(m=>m.position),[20]);
   assert.equal((await call("distill-plan")).recent,true);
 });
+
+async function settledTask(call) {
+  for(let i=0;i<200;i++) {
+    const task=await call("distill-status");
+    if(!task?.running) return task;
+    await new Promise(resolve=>setTimeout(resolve,5));
+  }
+  assert.fail("background task did not settle");
+}
+
+test("host runs confirmed distillation independently, rejects concurrent requests and continues after one failure",async()=>{
+  let release;
+  const blocked=new Promise(resolve=>{release=resolve;});
+  const model=fakeSynthesis(async input=>{
+    await blocked;
+    if(input.source==="codex") throw Error("模拟失败");
+    return distilledExample();
+  });
+  const {call}=await fixture({sessions:synthesisSessions},model);
+  assert.equal(await call("distill-status"),null);
+  const plan=await call("distill-plan");
+  await assert.rejects(call("distill-start",{key:"invalid"}),/计划/);
+  assert.equal(model.calls.length,0);
+  const task=await call("distill-start",{key:plan.key});
+  assert.equal(task.total,2);
+  assert.equal(task.running,true);
+  assert.equal((await call("distill-status")).id,task.id);
+  await assert.rejects(call("distill-plan"),/后台/);
+  await assert.rejects(call("distill-start",{key:plan.key}),/计划/);
+  await assert.rejects(call("distill-step",{id:plan.ids[1],key:plan.key}),/后台/);
+  await assert.rejects(call("distill-stop",{id:"old"}),/变化/);
+  release();
+  const result=await settledTask(call);
+  assert.equal(result.failed,1);
+  assert.equal(result.processed,1);
+  assert.match(result.error,/模拟失败/);
+  assert.equal(model.calls.length,2);
+  assert.equal((await call("distill-plan")).recent,false);
+});
+
+test("stop keeps completed sessions and prevents late writes, next run skips saved work",async()=>{
+  let unblock,entered;
+  const inside=new Promise(resolve=>{entered=resolve;});
+  const blocked=new Promise(resolve=>{unblock=resolve;});
+  const model=fakeSynthesis(async input=>{
+    if(input.source==="claude-code"){entered();await blocked;}
+    return distilledExample();
+  });
+  const {call}=await fixture({sessions:synthesisSessions},model);
+  const {key}=await call("distill-plan");
+  const task=await call("distill-start",{key});
+  await inside;
+  assert.equal((await call("distill-status")).processed,1);
+  await call("distill-stop",{id:task.id});
+  unblock();
+  const stopped=await settledTask(call);
+  assert.equal(stopped.stopped,true);
+  assert.equal(stopped.failed,0);
+  assert.deepEqual((await call("distill-list")).rows.map(r=>r.status),["done","pending"]);
+  const retry=await call("distill-plan");
+  await call("distill-start",{key:retry.key});
+  const final=await settledTask(call);
+  assert.equal(final.skipped,1);
+  assert.equal(final.processed,1);
+  assert.equal((await call("distill-plan")).recent,true);
+});
+
+test("background queue honors the confirmed scope and clearing AI cache invalidates outstanding writes",async()=>{
+  let release,entered;
+  const inside=new Promise(resolve=>{entered=resolve;});
+  const blocked=new Promise(resolve=>{release=resolve;});
+  const model=fakeSynthesis(async()=>{entered();await blocked;return distilledExample();});
+  const {call}=await fixture({sessions:synthesisSessions},model);
+  const {key}=await call("distill-pending-plan",{ids:[synthesisSessions[0].id],project:null,agent:"codex"});
+  await call("distill-start",{key});
+  await inside;
+  await call("clear-analyses");
+  release();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(await call("distill-status"),null);
+  assert.equal((await call("auto-status")).distilled,0);
+  assert.equal(model.calls.length,1);
+});
