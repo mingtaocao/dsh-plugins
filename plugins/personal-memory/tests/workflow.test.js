@@ -2004,7 +2004,7 @@ test("my instructions counts user inputs only, preserves short prompts and links
   assert.equal((await call("instructions",{kind:"继续执行"})).unique,1);
 });
 
-test("instruction projection is lazy, memory-only and invalidated with the index",async()=>{
+test("instruction projection is lazy, cached and invalidated with the index",async()=>{
   const row={id:"codex:test",source:"codex",project:"",at:"",title:"任务",
     messages:["A","B"].map(end=>({role:"user",text:"修改".repeat(180)+end,at:""}))};
   let reads=0;
@@ -2020,7 +2020,7 @@ test("instruction projection is lazy, memory-only and invalidated with the index
   assert.equal(inputs[0].text,inputs[1].text);
   assert.notEqual(inputs[0].id,inputs[1].id);
   assert.ok(inputs[0].clipped);
-  assert.equal(store.status().entries,0);
+  assert.equal(store.status().entries,1);
   timeline.clear();
   assert.ok(lookup(row).pending);
   timeline.close();
@@ -2106,4 +2106,78 @@ test("stopping instruction analysis keeps completed batches and rejects late wri
   block.resolve();
   assert.equal((await settledTask(call)).processed,16);
   assert.equal((await call("instructions-plan")).total,4);
+});
+
+test("instruction index survives SQLite restart and only rereads changed logs",async t=>{
+  const roots=await sandbox(t);
+  const home=path.dirname(roots[0].dir);
+  const rows=Array.from({length:12},(_,i)=>({local:true,id:"codex:"+i,source:"codex",project:"/app",at:""}));
+  let reads=0,version=1;
+  const local={stamp:id=>id==="codex:2"?String(version):"1",list:async()=>({rows}),
+    read:async id=>{reads++;return {messages:[{role:"user",text:"继续 "+local.stamp(id)}]};}};
+  let store=await openIndex(home);
+  assert.ok(store.status().path);
+  const first=await fixture({},null,local,store);
+  assert.equal((await inputsReady(first.call)).total,12);
+  assert.equal(reads,12);
+  store.close();
+  store=await openIndex(home);
+  t.after(()=>store.close());
+  const second=await fixture({},null,local,store);
+  const warm=await second.call("instructions");
+  assert.equal(warm.pending,0);
+  assert.equal(warm.total,12);
+  assert.equal(reads,12);
+  version++;
+  const changed=await second.call("instructions");
+  assert.equal(changed.pending,1);
+  assert.equal(changed.total,11);
+  assert.equal((await inputsReady(second.call)).unique,2);
+  assert.equal(reads,13);
+});
+
+test("inactive DSH inputs keep counts during refresh and after failure, then retry only failed sessions",async()=>{
+  const store=await openIndex("");
+  const rows=[0,1].map(i=>({source:"dsh",id:"dsh:"+i,at:"",project:"",live:false}));
+  const reads=[0,0];
+  let fail=false;
+  const index=timelineIndex(store,{},async row=>{
+    const i=Number(row.id.slice(4));
+    reads[i]++;
+    if(fail&&i===1) throw Error("unavailable");
+    return {messages:[{role:"user",text:"继续"}]};
+  });
+  const lookup=index.instructions(rows);
+  async function settle(){
+    for(let i=0;i<50&&rows.some(r=>lookup(r).pending);i++) await new Promise(resolve=>setImmediate(resolve));
+  }
+  await settle();
+  index.close();
+  for(const k of store.keys()) store.set(k,{...store.get(k),checked:Date.now()-120000});
+  const cold=timelineIndex(store,{},async row=>{
+    const i=Number(row.id.slice(4));
+    reads[i]++;
+    if(fail&&i===1) throw Error("unavailable");
+    return {messages:[{role:"user",text:"修改"}]};
+  });
+  const current=cold.instructions(rows);
+  const {instructionReport}=await import("../instructions.js");
+  const report=()=>instructionReport(rows,current,{});
+  assert.equal(report().pending,0);
+  rows[1].live=true;
+  fail=true;
+  assert.equal(report().updating,1);
+  assert.equal(report().total,2);
+  for(let i=0;i<20&&report().pending;i++) await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(report().failed,1);
+  assert.equal(report().retained,1);
+  assert.equal(report().total,2);
+  fail=false;
+  cold.retryInputs(false);
+  for(let i=0;i<20&&report().pending;i++) await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(reads,[1,3]);
+  assert.equal(report().unique,2);
+  cold.prune([],true);
+  assert.equal(store.status().entries,0);
+  cold.close();
 });

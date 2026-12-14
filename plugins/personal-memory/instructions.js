@@ -43,12 +43,20 @@ export function instructionReport(rows, lookup, input, labels={}) {
   const seen=new Set(), analyzed=new Set();
   const groups=new Map(), counts=new Map();
   const query=String(input.query||"").normalize("NFKC").trim().toLowerCase();
-  let pending=0,failed=0,total=0,covered=0;
+  let pending=0,failed=0,total=0,covered=0,updating=0,retained=0;
   for(const row of rows) {
     if((input.project!=null && input.project!==row.project)||(input.agent && input.agent!==row.source)) continue;
     const entry=lookup(row);
-    if(entry.failed) { failed++; continue; }
-    if(entry.pending) { pending++; continue; }
+    if(entry.failed) {
+      failed++;
+      if(!entry.cached) continue;
+      retained++;
+    }
+    if(entry.pending) {
+      pending++;
+      if(!entry.cached) continue;
+      updating++;
+    }
     covered++;
     for(const {sample,...item} of entry.inputs) {
       seen.add(item.id);
@@ -82,7 +90,7 @@ export function instructionReport(rows, lookup, input, labels={}) {
   }
   list.sort((a,b)=>(input.recent?0:b.count-a.count)||time(b.hits[0])-time(a.hits[0]));
   const offset=Math.min(Math.max(0,Math.floor((Number(input.offset)||0)/30)*30),Math.max(0,Math.floor((list.length-1)/30)*30));
-  return {hasAnalysis:Object.keys(labels).length>0,analyzed:analyzed.size,distinct:seen.size,pending,failed,total,covered,offset,unique:list.length,items:list.slice(offset,offset+30),
+  return {updating,retained,hasAnalysis:Object.keys(labels).length>0,analyzed:analyzed.size,distinct:seen.size,pending,failed,total,covered,offset,unique:list.length,items:list.slice(offset,offset+30),
     kinds:[...counts].sort((a,b)=>b[1]-a[1]),
     projects:[...new Set(rows.map(r=>r.project))].sort(),agents:[...new Set(rows.map(r=>r.source))].sort()};
 }

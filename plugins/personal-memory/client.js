@@ -1872,7 +1872,7 @@ window.__ModuleLoader__.load({
         }));
     }
 
-    function Instructions({open,version,task}) {
+    function Instructions({active,open,version,task}) {
       const [preview,review]=useState(null),[working,work]=useState(false),[notice,notify]=useState("");
       async function analyze(force,key) {
         work(true);notify("");
@@ -1892,13 +1892,21 @@ window.__ModuleLoader__.load({
       }
       const [filters,setFilters]=useState({agent:"",project:null,kind:"",query:"",offset:0,recent:false});
       const [text,type]=useState(""),[reload,refresh]=useState(0),[copied,mark]=useState("");
-      const request=useRequest("instructions",filters,version+":"+reload);
+      const request=useRequest("instructions",active?filters:null,version+":"+reload);
       const [last,save]=useState(null);
       useEffect(()=>{if(request.value) save(request.value);},[request.value]);
       const data=request.value||last;
       function change(patch) {setFilters({...filters,offset:0,...patch});mark("");}
       const label=projectLabels(data?.projects||[]);
       const busy=request.loading||data?.pending>0||data?.scan?.active;
+      async function recheck(all) {
+        try {
+          notify("");
+          await call("instructions-refresh",{all});
+          refresh(n=>n+1);
+        } catch(e) {notify(e.message);}
+      }
+      if(!active) return null;
       async function copy(g) {
         try {await navigator.clipboard.writeText(g.text);mark(g.id);}
         catch {mark("error");}
@@ -1906,7 +1914,7 @@ window.__ModuleLoader__.load({
       return h("section",{className:"pm-board pm-instructions"},
         h("div",{className:"dpm-row pm-between"},h("h2",null,"我的指令"),
           h("div",{className:"dpm-row"},
-            h("button",{onClick:()=>refresh(n=>n+1)},"刷新"),
+            h("button",{onClick:()=>recheck(true)},"刷新"),
             !preview&&h("button",{className:"dpm-primary",disabled:!!busy||working||task.running,onClick:()=>analyze(false)},
               data?.hasAnalysis?"分析新增指令":"分析全库指令"),
             !preview&&data?.hasAnalysis&&h("button",{disabled:!!busy||working||task.running,onClick:()=>analyze(true)},"全量重分析"))),
@@ -1928,8 +1936,13 @@ window.__ModuleLoader__.load({
           h("button",{type:"submit"},"搜索"),
           filters.query&&h("button",{type:"button",onClick:()=>{type("");change({query:"",kind:""});}},"清除搜索")),
         request.error&&h("span",{role:"alert"},request.error),
-        h("small",{role:"status"},busy?"正在本机统计… ":"",data&&("已读取 "+data.covered+" 个会话 · "+data.total+" 次输入"+
-          (data.pending?" · 还有 "+data.pending+" 个会话":"")+(data.failed?" · "+data.failed+" 个读取失败":""))),
+        h("div",{className:"dpm-row"},
+          h("small",{role:"status"},data?data.covered+" 个会话 · "+data.total+" 次输入":busy?"正在读取指令索引…":"",
+            data?.pending>data?.updating?" · 正在补充 "+(data.pending-data.updating)+" 个会话":"",
+            data?.updating>0?" · 后台更新中":"",
+            data?.failed>0?" · "+data.failed+" 个读取失败":"",
+            data?.retained>0?"（其中 "+data.retained+" 个沿用上次结果）":""),
+          data?.failed>0&&h("button",{className:"pm-link",onClick:()=>recheck(false)},"重试失败项")),
         data&&h(React.Fragment,null,
           !filters.recent&&!data.offset&&data.items[0]?.count>1&&h("div",{className:"pm-progress-line pm-top-input"},
             h("small",null,"最常输入"),h("strong",null,data.items[0].text),h("small",null,data.items[0].count," 次")),
@@ -3151,7 +3164,7 @@ window.__ModuleLoader__.load({
         view === "discover" && h(Discoveries, insights),
         view === "profile" && h(Profile, { version, open: openEvidence,
           project: path => { setRecapProject(path); setView("recap"); } }),
-        view==="instructions"&&h(Instructions,{open:openEvidence,task,version:version+":"+task.revision}),
+        h(Instructions,{active:view==="instructions",open:openEvidence,task,version:version+":"+task.revision}),
         h(ExtractionBoard,{active:view==="distill",version,scanRevision:scanRevision+task.revision,running:task.running,extract:extractToSearch,open:openEvidence}),
         view === "home" && (overview ? h(ContextSearch,{key:version,revision:task.revision,overview,open:openEvidence,showSources:()=>setImportSource("chatgpt")}) :
           h("p",null,library.error || "正在读取会话…")),

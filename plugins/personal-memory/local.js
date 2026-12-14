@@ -127,6 +127,7 @@ export function localCatalog(roots = defaultRoots(), store) {
     if (changed) revision++;
     if (store) for (const key of store.keys()) {
       if (key.startsWith("file:") && !next.has(key.slice(5))) store.delete(key);
+      if (key.startsWith("inputs:v1:local:") && !files.has(key.slice("inputs:v1:local:".length))) store.delete(key);
       if (key.startsWith("local:") && !files.has(key.slice(6))) store.delete(key);
     }
     cache = next;

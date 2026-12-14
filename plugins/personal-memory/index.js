@@ -115,8 +115,8 @@ export async function install(ctx, local, store) {
   async function catalog(signal) {
     const service = sessionQuery;
     if (!service) return [];
-    return (await service.listSessions(signal)).filter(row => row.formatStatus !== "migration-required").map(({ header }) => ({
-      id: "dsh:" + header.id, source: "dsh", title: header.id,
+    return (await service.listSessions(signal)).filter(row => row.formatStatus !== "migration-required").map(({ header, live }) => ({
+      live, id: "dsh:" + header.id, source: "dsh", title: header.id,
       project: header.cwd ?? "", at: new Date(header.createdAt).toISOString(),
     })).sort(byDate);
   }
@@ -941,6 +941,10 @@ export async function install(ctx, local, store) {
           value=background.status;
         }
         else if (op==="instructions-plan"||op==="instructions-start") value=await analyzeInstructions(input,request.signal);
+        else if (op==="instructions-refresh") {
+          timeline.retryInputs(input.all===true);
+          value=true;
+        }
         else if (op==="instructions") {
           const data=domain.global.get();
           const [native,snapshot]=await Promise.all([catalog(request.signal),local.list(false,true)]);

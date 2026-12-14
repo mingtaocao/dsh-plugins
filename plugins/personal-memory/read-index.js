@@ -99,6 +99,16 @@ export function timelineIndex(store, local, read) {
   const jobs = new Map(), failures = new Map(), inputs = new Map();
   let generation = 0, running = false, invalidated = 0;
   const key = row => (row.local ? "local:" : "session:") + row.id;
+  const inputKey = row => "inputs:v1:" + key(row);
+  let inputsInvalidated = 0;
+  function cachedInputs(row) {
+    const k = inputKey(row);
+    if (inputs.has(k)) return inputs.get(k);
+    const entry = store.get(k);
+    if (!Array.isArray(entry?.items)) return;
+    inputs.set(k, entry);
+    return entry;
+  }
   const stamp = row => row.local ? local.stamp?.(row.id) ?? "local" :
     row.source === "dsh" ? JSON.stringify([row.project, row.at]) : transcriptDigest(row);
 
@@ -114,7 +124,11 @@ export function timelineIndex(store, local, read) {
           failures.delete(row.id);
           const checked = Date.now();
           if (job.index) store.set(key(row), { ...projectRow(full,true), version, checked });
-          if (job.withInputs) inputs.set(row.id, { version, checked, items:userInputs(full.messages) });
+          if (job.withInputs) {
+            const entry = { version, checked:Math.max(checked,inputsInvalidated+1), live:row.live, items:userInputs(full.messages) };
+            inputs.set(inputKey(row), entry);
+            store.set(inputKey(row), entry);
+          }
         }
       } catch {
         if (epoch === generation && jobs.get(row.id) === job) failures.set(row.id, { version, at: Date.now() });
@@ -129,12 +143,16 @@ export function timelineIndex(store, local, read) {
 
   function lookup(row, ai, withTech = false, withInputs = false) {
     const version = stamp(row);
-    const cached = withInputs ? inputs.get(row.id) : store.get(key(row));
+    const cached = withInputs ? cachedInputs(row) : store.get(key(row));
     const valid = cached?.version === version && (withInputs || Array.isArray(cached?.facts));
+    // DSH exposes liveness but no transcript revision. Recheck on session transitions.
+    const ttl = withInputs && row.live === false ? 86400000 : 60000;
+    const boundary = withInputs ? inputsInvalidated : invalidated;
     const fresh = valid && (withInputs || ((!withTech || Array.isArray(cached.tech)) && cached.factsVersion === 7)) &&
-      (row.source !== "dsh" || (cached.checked > invalidated && Date.now() - cached.checked < 60000));
+      (row.source !== "dsh" || ((!withInputs || cached.live === row.live) &&
+        cached.checked > boundary && Date.now() - cached.checked < ttl));
     const failure = failures.get(row.id);
-    const failed = !fresh && !!failure && failure.version === version && Date.now() - failure.at < 30000;
+    const failed = !fresh && !!failure && failure.version === version && Date.now() - failure.at < (withInputs ? 300000 : 30000);
     if (!fresh && !failed && !jobs.has(row.id)) {
       const { promise, resolve } = Promise.withResolvers();
       jobs.set(row.id, { row, version, epoch: generation, promise, resolve });
@@ -145,7 +163,7 @@ export function timelineIndex(store, local, read) {
       if (withInputs) job.withInputs = true;
       else job.index = true;
     }
-    if (withInputs) return { inputs:fresh ? cached.items : [], failed, pending:!fresh && !failed };
+    if (withInputs) return { inputs:valid ? cached.items : [], cached:valid, failed, pending:!fresh && !failed };
     const { id, title, source, project, at } = row;
     const saved = valid && ai?.digest === cached.digest ? ai : null;
     return { outline: valid ? cached.outline : undefined, tech: valid ? cached.tech : undefined, digest: valid ? cached.digest : undefined, session: { id, title, source, project, at, summary: saved?.summary,
@@ -163,7 +181,7 @@ export function timelineIndex(store, local, read) {
   return {
     lookup,
     instructions(rows) {
-      const ids = new Set(rows.map(row=>row.id));
+      const ids = new Set(rows.map(inputKey));
       for (const id of inputs.keys()) if (!ids.has(id)) inputs.delete(id);
       return row=>lookup(row,undefined,false,true);
     },
@@ -173,9 +191,14 @@ export function timelineIndex(store, local, read) {
       if (row.source==="dsh" && !(entry.checked>invalidated && Date.now()-entry.checked<60000)) return;
       return entry;
     },
-    retry() { failures.clear(); invalidated = Date.now(); },
+    retryInputs(all) {
+      failures.clear();
+      if (all) inputsInvalidated = Date.now();
+    },
+    retry() { failures.clear(); inputsInvalidated = invalidated = Date.now(); },
     remove(id) {
-      inputs.delete(id);
+      inputs.delete("inputs:v1:session:" + id);
+      store.delete("inputs:v1:session:" + id);
       jobs.get(id)?.resolve();
       jobs.delete(id);
       failures.delete(id);
@@ -186,8 +209,14 @@ export function timelineIndex(store, local, read) {
     status() { return { ...store.status(), pending: jobs.size, failed: failures.size }; },
     prune(rows, nativeAvailable) {
       const ids = new Set(rows.map(key));
-      for (const k of store.keys()) if (k.startsWith("session:") && !ids.has(k) &&
-        (nativeAvailable || !k.startsWith("session:dsh:")) && !jobs.has(k.slice(8))) store.delete(k);
+      for (const k of store.keys()) {
+        const source = k.replace(/^inputs:v1:/, "");
+        if (source.startsWith("session:") && !ids.has(source) &&
+            (nativeAvailable || !source.startsWith("session:dsh:")) && !jobs.has(source.slice(8))) {
+          inputs.delete(k);
+          store.delete(k);
+        }
+      }
     },
   };
 }
