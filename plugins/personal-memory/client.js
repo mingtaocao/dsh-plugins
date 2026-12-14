@@ -1675,11 +1675,10 @@ window.__ModuleLoader__.load({
       function distribution() {
         let top=tags.slice(0,8),tiles=tagTiles(top);
         while(tiles.some(t=>t.w<14||t.hgt<21)) tiles=tagTiles(top=top.slice(0,-1));
-        const colors=["#22796e","#3361ae","#7355a6","#a45632"];
         return h(React.Fragment,null,
-          h("small",null,"前 "+top.length+" 个标签 · 面积表示会话数，点色块筛选"),
-          h("div",{className:"pm-treemap"},tiles.map(({g,x,y,w,hgt},i)=>
-            h("button",{...hit(g),style:{left:x+"%",top:y+"%",width:w+"%",height:hgt+"%","--tile":colors[i%4]}},
+          h("small",null,"前 "+top.length+" 个标签 · 面积越大、颜色越深，会话越多"),
+          h("div",{className:"pm-treemap"},tiles.map(({g,x,y,w,hgt})=>
+            h("button",{...hit(g),style:{left:x+"%",top:y+"%",width:w+"%",height:hgt+"%","--intensity":Math.round(9+36*g.all.size/top[0].all.size)+"%"}},
               h("span",null,g.word),h("b",null,g.all.size)))),
           top.length<4&&tags.length>top.length&&h("div",{className:"dpm-row pm-facets"},tags.slice(top.length,4).map(chip)));
       }
@@ -1693,7 +1692,7 @@ window.__ModuleLoader__.load({
               g.cells.map((all,i)=>{
                 const name=g.word+" · "+ranges[i].title;
                 return h("button",{...hit({...g,all},{cell:i},name),key:i,disabled:!all.size,
-                  "aria-label":name+" · "+all.size+" 个会话",style:{"--heat":Math.round(5+35*all.size/max)+"%"}},all.size||"–");
+                  "aria-label":name+" · "+all.size+" 个会话",style:{"--intensity":Math.round(3+42*all.size/max)+"%"}},all.size||"–");
               })))));
       }
       function relations() {
@@ -1702,8 +1701,11 @@ window.__ModuleLoader__.load({
         return h(React.Fragment,null,h("small",null,"线越粗，共同出现的会话越多 · 点右侧查看交集，可在全部标签中选择中心"),
           h("div",{className:"pm-links"},h("button",hit(focus),focus.word," · ",focus.all.size),
             h("svg",{viewBox:"0 0 100 100",preserveAspectRatio:"none","aria-hidden":true},
-              peers.map((g,i)=>h("line",{key:g.key,x1:0,y1:50,x2:100,y2:100*(i+.5)/peers.length,
-                stroke:"currentColor",strokeWidth:1+4*g.all.size/peers[0].all.size,vectorEffect:"non-scaling-stroke"}))),
+              peers.map((g,i)=>{
+                const y=100*(i+.5)/peers.length;
+                return h("path",{key:g.key,d:"M0 50 C50 50 50 "+y+" 100 "+y,fill:"none",
+                stroke:"currentColor",strokeWidth:1+3*g.all.size/peers[0].all.size,vectorEffect:"non-scaling-stroke"});
+              })),
             h("div",null,peers.map(g=>h("button",hit(g,{focus:focus.key}),g.peer," · ",g.all.size)))));
       }
       function directory() {
@@ -3578,23 +3580,25 @@ window.__ModuleLoader__.load({
       .pm-board select {max-width:100%;text-overflow:ellipsis}
       .pm-board .dpm-row {min-width:0}
       .pm-session-summary .pm-tag {background:var(--pm-wash);color:var(--pm-accent);padding:1px 6px;border-radius:6px}
-      .pm-atlas {display:grid;grid-template-columns:minmax(0,1fr);gap:9px;container-type:inline-size}
+      .pm-atlas {--atlas-blue:#7492df;--atlas-ink:color-mix(in srgb,var(--pm-text) 84%,#3656aa);
+        display:grid;grid-template-columns:minmax(0,1fr);gap:9px;container-type:inline-size}
       .pm-atlas>small {margin:0}
       .pm-atlas input {max-width:100%}
       .pm-treemap {position:relative;height:176px}
-      .dpm .pm-treemap button {position:absolute;display:flex;justify-content:center;align-items:center;gap:5px;
-        border:2px solid var(--pm-paper);background:var(--tile);color:white;padding:3px 6px;overflow:hidden}
-      .dpm .pm-treemap button:hover:not(:disabled) {background:var(--tile);filter:brightness(1.12)}
+      .dpm .pm-atlas :is(.pm-treemap button,.pm-heat button:not(:nth-child(8n+1)),.pm-links>button) {
+        background:color-mix(in srgb,var(--atlas-blue) var(--intensity,25%),var(--pm-paper));color:var(--atlas-ink)}
+      .dpm .pm-atlas :is(.pm-treemap,.pm-heat,.pm-links) button:hover:enabled {
+        box-shadow:inset 0 0 0 1.5px var(--atlas-blue)}
+      .dpm .pm-treemap button {position:absolute;display:flex;justify-content:center;align-items:center;gap:8px;
+        border:3px solid var(--pm-paper);border-radius:13px;padding:3px 6px;overflow:hidden;font-weight:500}
       .pm-treemap span,.pm-heat button {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-      .pm-treemap b {font-variant-numeric:tabular-nums}
+      .pm-treemap b {font-variant-numeric:tabular-nums;font-size:12px;font-weight:600;padding:2px 6px;
+        border-radius:6px;background:color-mix(in srgb,var(--pm-paper) 48%,transparent)}
       .pm-atlas button[aria-pressed=true]:not(.pm-chart-nav button) {outline:2px solid currentColor;outline-offset:-4px}
       .pm-heat {display:grid;grid-template-columns:minmax(0,1.6fr) repeat(7,minmax(0,1fr));gap:4px;text-align:center;align-items:center}
       .dpm .pm-heat button {font-size:12px;padding:6px 1px;border:none;border-radius:5px;font-variant-numeric:tabular-nums}
-      .dpm .pm-heat button:not(:nth-child(8n+1)) {background:color-mix(in srgb,var(--pm-accent) var(--heat),var(--pm-paper))}
-      .pm-heat button:hover {outline:1px solid var(--pm-accent)}
       .pm-links {position:relative;display:grid;grid-template-columns:36% 22% 42%;align-items:center}
-      .pm-links svg {height:100%;color:var(--pm-accent);opacity:.58;position:absolute;top:0}
-      .pm-links svg {left:36%;width:22%;pointer-events:none}
+      .pm-links svg {height:100%;color:var(--atlas-blue);opacity:.72;position:absolute;top:0;left:36%;width:22%;pointer-events:none}
       .pm-links>div {grid-column:3;display:grid;gap:4px;min-width:0}
       .pm-links button {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
       @container (max-width:540px) {
@@ -3604,7 +3608,8 @@ window.__ModuleLoader__.load({
         .dpm .pm-treemap button {flex-direction:column;gap:0;font-size:12px;padding:1px}
         .pm-treemap span {max-width:100%;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;
           -webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.15}
-        .pm-treemap b {line-height:1.15}
+        .pm-treemap b {line-height:1.15;background:none;padding:0}
+        .dpm .pm-treemap button {border-width:2px;border-radius:10px}
         .pm-atlas .pm-chart-nav {gap:1px}
         .dpm .pm-atlas .pm-chart-nav button {padding:5px}
       }
