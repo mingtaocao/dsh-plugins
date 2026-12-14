@@ -1676,8 +1676,8 @@ window.__ModuleLoader__.load({
         let top=tags.slice(0,8),tiles=tagTiles(top);
         while(tiles.some(t=>t.w<14||t.hgt<21)) tiles=tagTiles(top=top.slice(0,-1));
         return h(React.Fragment,null,
-          h("small",null,"前 "+top.length+" 个标签 · 面积越大、颜色越深，会话越多"),
-          h("div",{className:"pm-treemap"},tiles.map(({g,x,y,w,hgt})=>
+
+          h("div",{className:"pm-treemap","aria-label":"高频标签，面积表示会话数"},tiles.map(({g,x,y,w,hgt})=>
             h("button",{...hit(g),style:{left:x+"%",top:y+"%",width:w+"%",height:hgt+"%","--intensity":Math.round(9+36*g.all.size/top[0].all.size)+"%"}},
               h("span",null,g.word),h("b",null,g.all.size)))),
           top.length<4&&tags.length>top.length&&h("div",{className:"dpm-row pm-facets"},tags.slice(top.length,4).map(chip)));
@@ -1686,7 +1686,7 @@ window.__ModuleLoader__.load({
         const top=tags.filter(g=>g.cells.some(c=>c.size)).slice(0,6);
         if(!top.length) return h("small",null,"没有可用的会话日期。");
         const max=Math.max(...top.flatMap(g=>g.cells.map(c=>c.size)));
-        return h(React.Fragment,null,h("small",null,"按活动日期分段，列头为截止日 · 颜色越深会话越多，忽略未知和未来日期"),
+        return h(React.Fragment,null,h("small",null,"按会话数着色 · 列头为截止日"),
           h("div",{className:"pm-heat"},h("small",null,"标签"),ranges.map(r=>h("small",{key:r.title,title:r.title},r.label)),
             top.map(g=>h(React.Fragment,{key:g.key},h("button",hit(g),g.word),
               g.cells.map((all,i)=>{
@@ -1698,7 +1698,7 @@ window.__ModuleLoader__.load({
       function relations() {
         const peers=links.slice(0,5);
         if(!peers.length) return h("small",null,"「",focus.word,"」没有共同出现的标签。可在全部标签中另选中心。");
-        return h(React.Fragment,null,h("small",null,"线越粗，共同出现的会话越多 · 点右侧查看交集，可在全部标签中选择中心"),
+        return h(React.Fragment,null,h("small",null,"共同出现的会话"),
           h("div",{className:"pm-links"},h("button",hit(focus),focus.word," · ",focus.all.size),
             h("svg",{viewBox:"0 0 100 100",preserveAspectRatio:"none","aria-hidden":true},
               peers.map((g,i)=>{
@@ -1847,11 +1847,11 @@ window.__ModuleLoader__.load({
       const peak=chart.rows[0]?.count;
       return h("section",{className:"pm-chart","aria-label":"提炼统计"},
         h("div",{className:"pm-chart-nav",role:"group","aria-label":"统计维度"},
-          charts.map(c=>h("button",{key:c.id,"aria-pressed":c===chart,onClick:()=>{
+          charts.map(c=>h("button",{key:c.id,title:c.hint,"aria-pressed":c===chart,onClick:()=>{
             pick(c.id);
             if(topic&&topic.kind!=="tags") change("activity");
           }},c.name))),
-        h("small",null,chart.hint),
+
         !peak&&h("p",null,chart.id==="common"&&project!==null?"选择全部项目后可比较不同项目。":"当前范围暂无符合条件的记录"),
         chart.rows.slice(0,5).map(row=>{
           const name=projects?label(row.key)||"未分配项目":row.name;
@@ -1870,6 +1870,23 @@ window.__ModuleLoader__.load({
               h("span",{className:"pm-chart-track","aria-hidden":true},h("span",{style:{width:100*row.count/peak+"%"}})),
             h("span",{className:"pm-chart-count"},row.extra&&h("small",null,row.extra),amount));
         }));
+    }
+
+    function BoardDetails({title,heading,actions,warning,children}) {
+      const [expanded,toggle]=useState(false);
+      return h("div",{className:"pm-board-top"},
+        h("div",{className:"dpm-row pm-between"},
+          h("h2",null,title),
+          h("div",{className:"dpm-row"},
+            h("button",{className:"pm-disclosure","aria-expanded":expanded,onClick:()=>toggle(!expanded)},
+              heading,warning>0&&h("span",{className:"pm-warning-count","aria-label":warning+" 个会话读取失败"},warning),
+              h("span",{"aria-hidden":true},expanded?"⌃":"⌄")),
+            actions)),
+        expanded&&h("div",{className:"pm-board-details"},children));
+    }
+
+    function Metric({name,value}) {
+      return h("div",{className:"pm-metric"},h("small",null,name),h("strong",null,value));
     }
 
     function Instructions({active,open,version,task}) {
@@ -1912,13 +1929,21 @@ window.__ModuleLoader__.load({
         catch {mark("error");}
       }
       return h("section",{className:"pm-board pm-instructions"},
-        h("div",{className:"dpm-row pm-between"},h("h2",null,"我的指令"),
+        h(BoardDetails,{title:"我的指令",heading:"分析详情",warning:data?.failed,
+          actions:!preview&&h("button",{className:"dpm-primary",disabled:working||task.running,onClick:()=>analyze(false)},
+            data?.hasAnalysis?"分析新增指令":"分析全库指令")},
+          data&&h("div",{className:"pm-metrics"},
+            h(Metric,{name:"会话",value:data.covered}),
+            h(Metric,{name:filters.query?"匹配次数":"输入次数",value:data.total}),
+            h(Metric,{name:"AI 已分析",value:data.analyzed+" / "+data.distinct}),
+            h(Metric,{name:"本地分类",value:data.distinct-data.analyzed})),
+          data?.failed>0&&h("div",{className:"dpm-row"},
+            h("span",null,data.failed," 个会话读取失败",data.retained?"，其中 "+data.retained+" 个沿用上次结果":""),
+            h("button",{className:"pm-link",onClick:()=>recheck(false)},"重试失败项")),
           h("div",{className:"dpm-row"},
             h("button",{onClick:()=>recheck(true)},"刷新"),
-            !preview&&h("button",{className:"dpm-primary",disabled:working||task.running,onClick:()=>analyze(false)},
-              data?.hasAnalysis?"分析新增指令":"分析全库指令"),
             !preview&&data?.hasAnalysis&&h("button",{disabled:working||task.running,onClick:()=>analyze(true)},"全量重分析"))),
-        working&&h("small",{role:"status"},preview?"正在核对已确认的指令和模型…":"正在等待扫描并核对全库指令，完成后会显示确认选项…"),
+        working&&h("small",{role:"status"},preview?"正在核对指令和模型…":"正在汇总指令…"),
         preview&&h("div",{className:"pm-progress-line"},
           h("strong",null,preview.force?"全量重分析":"分析未完成指令"," · ",preview.total," 种 · ",preview.batches," 批"),
           preview.failed>0&&h("small",null,"跳过 ",preview.failed," 个读取失败的会话"),
@@ -1926,7 +1951,6 @@ window.__ModuleLoader__.load({
           h("button",{disabled:working,onClick:()=>review(null)},"取消"),
           h("button",{className:"dpm-primary",disabled:working||task.running,onClick:()=>analyze(preview.force,preview.key)},"确认发送并后台分析")),
         notice&&h("small",{role:"status"},notice),
-        h("small",null,"当前范围 · 模型已分析 ",data?.analyzed||0," / ",data?.distinct||0," 种原话。未分析的暂用本地分类。"),
         h("form",{className:"dpm-row",onSubmit:e=>{e.preventDefault();change({query:text.trim(),kind:""});}},
           h("select",{"aria-label":"指令来源",value:filters.agent,onChange:e=>change({agent:e.target.value,kind:""})},
             h("option",{value:""},"全部 Agent"),data?.agents.map(id=>h("option",{key:id,value:id},sources[id]?.name||id))),
@@ -1937,18 +1961,12 @@ window.__ModuleLoader__.load({
           h("button",{type:"submit"},"搜索"),
           filters.query&&h("button",{type:"button",onClick:()=>{type("");change({query:"",kind:""});}},"清除搜索")),
         request.error&&h("span",{role:"alert"},request.error),
-        h("div",{className:"dpm-row"},
-          h("small",{role:"status"},data?data.covered+" 个会话 · "+data.total+" 次输入":busy?"正在读取指令索引…":"",
-            data?.pending>data?.updating?" · 正在补充 "+(data.pending-data.updating)+" 个会话":"",
-            data?.updating>0?" · 后台更新中":"",
-            data?.failed>0?" · "+data.failed+" 个读取失败":"",
-            data?.retained>0?"（其中 "+data.retained+" 个沿用上次结果）":""),
-          data?.failed>0&&h("button",{className:"pm-link",onClick:()=>recheck(false)},"重试失败项")),
+        busy&&!working&&!data?.covered&&h("small",{role:"status"},"正在整理指令…"),
         data&&h(React.Fragment,null,
           !filters.recent&&!data.offset&&data.items[0]?.count>1&&h("div",{className:"pm-progress-line pm-top-input"},
             h("small",null,"最常输入"),h("strong",null,data.items[0].text),h("small",null,data.items[0].count," 次")),
           data.kinds.length>0&&h("div",{className:"pm-chart"},
-            h("small",null,"指令类型 · 点击筛选原话"),
+            h("strong",null,"指令类型"),
             h("div",{className:"pm-command-bars"},data.kinds.map(([kind,n])=>
               h("button",{key:kind,"aria-pressed":kind===filters.kind,onClick:()=>change({kind:kind===filters.kind?"":kind})},
                 kind,h("span",{className:"pm-chart-track"},h("span",{style:{width:n*100/data.kinds[0][1]+"%"}})),n+" 次")))),
@@ -1962,10 +1980,10 @@ window.__ModuleLoader__.load({
           h("div",null,data.items.map(g=>h("article",{key:g.id,className:"pm-command"},
             h("div",{className:"dpm-row pm-between"},
               g.intent&&h("strong",null,g.intent),
-              h("small",null,g.intent?"模型 · ":"本地 · ",g.kind," · ",g.count," 次 · ",g.sessions," 个会话"),
+              h("small",{title:g.intent?"AI 分类":"本地分类"},g.kind," · ",g.count," 次"),
               !g.clipped&&h("button",{className:"pm-link",onClick:()=>copy(g)},copied===g.id?"已复制":"复制原话")),
             h("div",null,g.text,g.clipped?"…":""),
-            h("details",null,h("summary",null,"查看来源",g.count>g.hits.length?"（最近 8 次）":""),
+            h("details",null,h("summary",null,"查看来源 · ",g.sessions," 个会话",g.count>g.hits.length?"（最近 8 次）":""),
               g.hits.map(hit=>h("button",{key:JSON.stringify([hit.sessionId,hit.position]),className:"pm-context-hit",
                 onClick:()=>open({...hit,full:true,title:g.text})},
                 [boardDay(hit.at),sources[hit.source]?.name||hit.source,label(hit.project)||"未分配项目","#"+hit.position].join(" · "))))))),
@@ -2057,21 +2075,20 @@ window.__ModuleLoader__.load({
           stamp:stamp+" · "+shown.items.length+" 条"+(current?"相关":"")+"记忆"+(row.status==="partial"?" · 未提炼完":"")});
       }
       return h("section",{className:"pm-board"},
-        h("div",{className:"pm-board-top dpm-row pm-between"},
-          h("div",null,h("h2",null,"记忆提炼"),h("small",null,last?"上次提炼 "+new Date(last).toLocaleString("zh-CN"):"尚无提炼时间",
-            " · ",data.incremental?"增量检查最近 30 天":"首次批量覆盖全部历史")),
-          h("div",{className:"dpm-row"},h("button",{onClick:refresh,disabled:!!request.busy},"刷新"),
-            h("button",{className:"dpm-primary",disabled:running||!rows.length||!!request.busy,onClick:()=>extract({})},
-              data.incremental?"提炼全库增量":"开始全库提炼"))),
-        request.error&&h("small",{role:"alert",className:"dpm-error"},"更新失败，当前显示上次核对结果。",request.error),
-        request.busy&&h("small",{role:"status"},data.checking?"后台核对中 · 还有 "+data.checking+" 个会话":data.scanning?"正在扫描本机会话…":"正在后台更新…"),
-        h("div",{className:"pm-progress-line"},
-          h("strong",null,data.checking||data.scanning?"已核对范围内完成 ":"全库已完成 ",done," / ",rows.length," 个会话"),
-          h("progress",{value:done,max:rows.length||1,"aria-label":"全库提炼进度"}),
-          h("small",null,names.map(n=>{
+        h(BoardDetails,{title:"记忆提炼",heading:"提炼详情",
+          actions:h("button",{className:"dpm-primary",disabled:running||!rows.length||!!request.busy,onClick:()=>extract({})},
+            data.incremental?"提炼全库增量":"开始全库提炼")},
+          h("div",{className:"dpm-row pm-between"},
+            h("strong",null,"已提炼 ",done," / ",rows.length," 个会话"),
+            last>0&&h("small",null,"上次提炼 ",new Date(last).toLocaleString("zh-CN"))),
+          h("div",{className:"pm-metrics"},names.map(n=>{
             const subset=rows.filter(r=>r.source===n);
-            return (sources[n]?.name||n)+" "+complete(subset)+"/"+subset.length;
-          }).join("　"),ignored?"　已忽略 "+ignored+" 个空会话":"")),
+            return h(Metric,{key:n,name:sources[n]?.name||n,value:complete(subset)+" / "+subset.length});
+          }),ignored>0&&h(Metric,{name:"空会话",value:ignored})),
+          h("div",{className:"dpm-row"},h("button",{onClick:refresh,disabled:!!request.busy},"刷新"),
+            h("small",null,data.incremental?"增量提炼覆盖近 30 天":"首次提炼覆盖全部历史"))),
+        request.error&&h("small",{role:"alert",className:"dpm-error"},"更新失败，保留上次结果。",request.error),
+        request.busy&&h("small",{role:"status"},"正在更新会话…"),
         h("div",{className:"dpm-row pm-between"},
           h("div",{className:"dpm-row"},
             h("select",{"aria-label":"按项目查看",value:project===null?"":String(paths.indexOf(project)),
@@ -2079,19 +2096,19 @@ window.__ModuleLoader__.load({
               h("option",{value:""},"全部项目"),paths.map((p,i)=>h("option",{key:p,value:i},label(p)||"未分配项目"))),
             h("select",{"aria-label":"按 Agent 查看",value:agent,onChange:e=>{select(e.target.value);change("activity");}},
               h("option",{value:""},"全部 Agent"),names.map(n=>h("option",{key:n,value:n},sources[n]?.name||n)))),
-          h("small",null,"当前范围 · ",complete(scoped)," / ",scoped.length," 个会话已完成",empty.length?" · "+empty.length+" 个未生成总结":"")),
+          (project!==null||agent)&&h("small",null,"已提炼 ",complete(scoped)," / ",scoped.length)),
         stats.sessions.length>0&&h(TagAtlas,{atlas,span,setSpan,topic,current,change,focus,links}),
         h(BoardChart,{charts:snapshot.charts,kind:chart,pick:pickChart,label,project,choose,topic,change}),
         h("div",{className:"dpm-row pm-board-tabs"},buttons.map(([id,text,n])=>h("button",{key:id,
           "aria-pressed":!current&&activeTab===id,onClick:()=>change(id)},text," ",n,id==="results"?" 条":" 个"))),
         current&&h("div",{className:"dpm-row"},h("strong",null,current.word," · ",feed.length," 个会话"),
           h("small",null,topic.kind==="tags"?"按会话标签筛选":"展开仅显示相关记忆"),h("button",{className:"pm-link",onClick:()=>change("activity")},"清除筛选")),
-        !current&&activeTab==="activity"&&h("small",null,"按会话活动时间排序，展开查看提炼内容和出处。 ",
+        !current&&activeTab==="activity"&&h("small",null,
           Object.entries(stats.counts).map(([kind,n])=>kind+" "+n+" 条").join(" · ")),
         !current&&activeTab==="results"&&h("small",null,"来自 ",new Set(stats.achievements.map(a=>a.row.sessionId)).size,
-          " 个会话。一次会话可有多条成果，点开核对原文。"),
+          " 个会话"),
         !current&&activeTab==="extracted"&&h("small",null,"按提炼时间排序 · 有总结 ",stats.sessions.length,
-          " 个 · 未生成总结 ",empty.length," 个",partial?"。部分提炼的会话也列在待处理中。":""),
+          " 个 · 未生成总结 ",empty.length," 个"),
         !current&&activeTab==="waiting"&&h("div",{className:"dpm-row pm-between"},
           h("small",null,"未提炼 ",waiting.length-partial-unavailable," 个 · 有新消息或未完成 ",partial," 个 · 读取失败 ",unavailable," 个"),
           h("button",{className:"dpm-primary",disabled:running||!waiting.length||!!request.busy||!!request.error,
@@ -2342,14 +2359,13 @@ window.__ModuleLoader__.load({
         empty ? h("button",{onClick:showSources},"检查会话来源") :
         h("form",{role:"search",onSubmit:e=>e.preventDefault()},
           h("input",{type:"search",value:query,maxLength:240,"aria-label":"搜索过去的对话",
-            placeholder:"输入关键词，例如「插件」或「文章发布」",
+            placeholder:"输入关键词，例如「插件」或「文章发布」",title:"空格分隔关键词，方向键选择，回车查看",
             onCompositionStart:()=>{composing.current=true;},
             onCompositionEnd:e=>{composing.current=false;showTimeline(false);commit(e.currentTarget.value);},
             onChange:e=>{
               edit(e.target.value);showTimeline(false);
               if(!composing.current && !e.nativeEvent?.isComposing) commit(e.target.value);
             }})),
-        !empty && !text && h("small",null,"空格分隔关键词 · ↑ ↓ 选择 · 回车展开或查看原文"),
         text && h("div",{className:"dpm-row pm-between"},
           h("small",{role:"status"},timeline?"相关时间线":request.error || (!result?"正在查找…":
             !result.matches.length?(result.failed?"部分会话读取失败，暂未找到匹配。":"没找到相关对话，试试更短的关键词。"):
@@ -3157,8 +3173,7 @@ window.__ModuleLoader__.load({
         note && h(Note,{...note, close:()=>output(null)}),
         ["topics","cases","review","about","queue","routines"].includes(view) &&
           h(Desk,{key:view,view,version:version+dayKey,open:openEvidence,create:insights.create,navigate:setView,output}),
-        overview?.scan?.active && view !== "backup" && h("small", { role: "status" },
-          "正在后台扫描本机会话 · 已检查 ", overview.scan.checked, " 个文件，已解析 ", overview.scan.parsed, " 个"),
+        overview?.scan?.active && view === "library" && h("small", { role: "status" },"正在更新会话…"),
         overview?.scan?.error && h("small", { role: "alert" }, overview.scan.error),
         view === "backup" && h(React.Fragment, null,
           settings.value ? h(Automation, { refresh, settings: auto ?? settings.value, update: configure }) : h("p", null, settings.error || "读取设置…"),
@@ -3679,6 +3694,12 @@ window.__ModuleLoader__.load({
       .pm-context-head small {flex:none}
       .pm-context-turn {display:grid;grid-template-columns:30px minmax(0,1fr);gap:6px;line-height:1.65;overflow-wrap:anywhere}
       .pm-board {display:grid;grid-template-columns:minmax(0,1fr);gap:16px;width:min(100%,1040px);margin:10px auto 32px;align-content:start}
+      .dpm button.pm-disclosure {display:inline-flex;align-items:center;gap:6px;color:var(--pm-muted);border-color:transparent;padding-inline:5px}
+      .pm-warning-count {border-radius:12px;padding:1px 6px;font-size:12px;font-weight:600;background:#fff0d9;color:#8a4804}
+      .pm-board-details {display:grid;gap:12px;margin-top:10px;padding:14px;border-radius:12px;background:var(--pm-wash)}
+      .pm-metrics {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(122px,100%),1fr));gap:12px}
+      .pm-metric {display:grid;gap:4px;font-variant-numeric:tabular-nums}
+      .pm-command-bars {margin-top:8px}
       .pm-instructions select,.pm-instructions input {max-width:100%}
       .pm-top-input strong {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
       .pm-instructions .pm-chart-nav {display:flex;gap:8px}
