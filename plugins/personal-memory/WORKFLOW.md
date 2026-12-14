@@ -1,4 +1,4 @@
-# 会话知识库工作流验收
+# 拾忆工作流验收
 目标宿主 DSH 0.2.2-rc.5。沿用 index.js 的 tools.register、storageDomain.global 和 connection.fetch，页面沿用 client.js 的 main 插槽。复用现有授权边界，新增记忆读取独立授权，默认关闭。无需自动注入。
 按以下顺序在隔离 Profile 验收，使用虚构数据。
 1. 已确认规则可按需查询，关授权后查不到，不返回历史摘录。

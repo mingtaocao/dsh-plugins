@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
     const React = require("react");
     const h = React.createElement;
     const { useEffect, useRef, useState } = React;
-    const pluginName = "会话知识库";
+    const pluginName = "拾忆";
     const sources = {
       dsh: { name: "DSH", color: "#5379d9" },
       deepseek: { name: "DeepSeek 网页版", color: "#4973d0" },

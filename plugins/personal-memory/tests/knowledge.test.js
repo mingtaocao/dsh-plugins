@@ -437,6 +437,8 @@ test("the new conversation library name matches its earlier name without conflat
   const [previous,unrelated]=vectorRank("会话知识库",["个人记忆","安装 Python"]);
   assert.ok(previous>unrelated);
   const target=text=>session("dsh:test",[text+"更新失败了"]).outline.events[0].target;
+  assert.equal(target("拾忆插件"),target("个人记忆"));
+  assert.equal(target("Recollect"),target("会话知识库"));
   assert.equal(target("会话知识库插件"),target("个人记忆"));
   assert.notEqual(target("会话知识库插件"),target("知识库插件"));
 });
