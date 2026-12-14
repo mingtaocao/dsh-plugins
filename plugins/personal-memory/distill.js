@@ -115,6 +115,72 @@ export function prepareDistillation(row,saved,recent=false,now=Date.now()) {
       previousSummary:prior?.summary,previousTags:sessionTags(prior?.tags),prior:prior?.items,messages}};
 }
 
+// Only transform copies crossing the model boundary. Source text, evidence
+// positions, cursors and transcript digests must continue to match the original.
+function maskText(value) {
+  const hidden="【已掩码】";
+  return value
+    .replace(/(?:-----)?BEGIN [^\r\n-]*PRIVATE KEY(?:-----)?[\s\S]*?(?:END [^\r\n-]*PRIVATE KEY(?:-----)?|$)/gi,hidden)
+    .replace(/\b(?:sk-|ghp_|github_pat_)[\w-]{12,}/gi,hidden)
+    .replace(/\bBearer\s+[\w.+\/~=-]+/gi,hidden)
+    .replace(/(?:["']?(?:password|secret|token|api[_ -]?key|密码|密钥)["']?)\s*[:=：]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s，。；,;]+)/gi,hidden);
+}
+
+function maskedCopy(value) {
+  const json=JSON.stringify(value,(_,v)=>typeof v==="string"?maskText(v):v);
+  if(sensitive.test(json)) throw Error("仍有无法安全掩码的敏感信息，进度未更新。");
+  return JSON.parse(json);
+}
+
+// Keep the start and conclusion visible. Never shorten references or IDs.
+function shorten(value,limit) {
+  if(typeof value!=="string") return value;
+  const trimmed=value.trim();
+  if(trimmed.length<=limit&&!/[\r\n]/.test(trimmed)) return trimmed;
+  const text=trimmed.replace(/\s+/gu," ");
+  if(text.length<=limit) return text;
+  const end=Math.floor(limit/3);
+  const left=text.slice(0,limit-end-1).replace(/[\uD800-\uDBFF]$/,"");
+  const right=text.slice(-end).replace(/^[\uDC00-\uDFFF]/,"");
+  return left+"…"+right;
+}
+
+function normalizeResult(value) {
+  const result=maskedCopy(value);
+  if(!result || typeof result!=="object" || Array.isArray(result)) return result;
+  if(typeof result.summary==="string") result.summary=shorten(result.summary,60);
+  if(Array.isArray(result.tags)) for(const t of result.tags) {
+    if(!t || typeof t!=="object" || Array.isArray(t)) continue;
+    t.name=shorten(t.name,36);
+    t.aliases??=[];
+    if(Array.isArray(t.aliases)) t.aliases=t.aliases.map(a=>shorten(a,36));
+  }
+  if(Array.isArray(result.items)) for(const i of result.items) {
+    if(!i || typeof i!=="object" || Array.isArray(i)) continue;
+    i.replaces??=null;
+    i.conflictsWith??=null;
+    i.title=shorten(i.title,70);
+    i.detail=shorten(i.detail,400);
+    if(i.action!=null) i.action=shorten(i.action,36)||null;
+    if(Array.isArray(i.keywords)) i.keywords=i.keywords.map(k=>shorten(k,100));
+    if(Array.isArray(i.questions)) i.questions=i.questions.map(q=>shorten(q,150));
+  }
+  return result;
+}
+
+function validationMessage(issue,result) {
+  const names={summary:"会话总结",items:"记忆列表",tags:"标签列表",name:"名称",aliases:"别名",
+    kind:"类别",title:"标题",detail:"正文",action:"动作",basis:"依据类型",keywords:"关键词",
+    questions:"检索问题",refs:"来源消息编号",replaces:"替换关系",conflictsWith:"冲突关系"};
+  const [list,index,field,part]=issue.path;
+  const where=typeof index==="number"?"第 "+(index+1)+" 条"+(list==="tags"?"标签":"记忆")+"的":"";
+  const name=names[field??list]??"返回结构";
+  const value=issue.path.reduce((v,key)=>v?.[key],result);
+  const reason=value==null?"缺失":issue.code==="too_small"?"为空或数量不足":
+    issue.code==="too_big"?"超过上限 "+issue.maximum:"格式不符合要求";
+  return where+name+(typeof part==="number"?"第 "+(part+1)+" 项":"")+reason+"，本批进度未更新。";
+}
+
 export async function distill(runtime,selection,row,batch,signal) {
   const skill=await readFile(new URL("./skills/dsh-extract-memory/SKILL.md",import.meta.url),"utf8");
   const {input,prior,length,digest}=batch;
@@ -122,8 +188,9 @@ export async function distill(runtime,selection,row,batch,signal) {
   const old=row.messages.slice(0,length-input.messages.length).map((m,i)=>({...m,position:m.position??i+1}));
   const cited=new Set(prior?.items.flatMap(i=>i.refs));
   for(const t of input.previousTags||[]) for(const n of t.refs) cited.add(n);
+  const safeInput=maskedCopy(input);
   const run=async context=>{
-    const response=await ask(runtime,selection,skill,{...input,context},signal);
+    const response=await ask(runtime,selection,skill,{...safeInput,context:maskedCopy(context)},signal);
     try {return JSON.parse(response);} catch {throw Error("提炼结果不是有效 JSON，进度未更新。");}
   };
   let context=old.filter((m,i)=>i>=old.length-4||cited.has(m.position));
@@ -132,8 +199,11 @@ export async function distill(runtime,selection,row,batch,signal) {
     context=old;
     result=await run(context);
   }
-  const parsed=output.safeParse(result);
-  if(!parsed.success || sensitive.test(JSON.stringify(parsed.data))) throw Error("提炼结果缺少上下文、格式错误或含敏感信息，进度未更新。");
+  if(result?.error==="need_context") throw Error("模型仍无法从现有上下文判断指代，本批进度未更新。");
+  const normalized=normalizeResult(result);
+  const parsed=output.safeParse(normalized);
+  if(!parsed.success) throw Error(validationMessage(parsed.error.issues[0],normalized));
+  if(sensitive.test(JSON.stringify(parsed.data))) throw Error("压缩后仍检测到敏感信息，本批进度未更新。");
   const dates=messageDates(row,length);
   const visible=new Set([...positions,...context.map(m=>m.position)]);
   const items=new Map(prior?.items.map(i=>[i.id,i]));
@@ -147,9 +217,10 @@ export async function distill(runtime,selection,row,batch,signal) {
     const id=randomUUID();
     items.set(id,{...entry,id,confirmed:false,at:dates.itemTime(entry)});
   }
-  if(items.size && !parsed.data.summary) throw Error("缺少会话总结。");
-  const tags=parsed.data.tags?canonicalTags(parsed.data.tags,input,visible):undefined;
-  if(parsed.data.summary && !tags || tags && !parsed.data.summary) throw Error("总结和标签必须同时返回。");
+  if(parsed.data.items.length && !parsed.data.summary) throw Error("缺少会话总结。");
+  const tags=parsed.data.tags?canonicalTags(parsed.data.tags,safeInput,visible):undefined;
+  if(parsed.data.summary && !tags) throw Error("已有会话总结，但缺少标签，本批进度未更新。");
+  if(tags && !parsed.data.summary) throw Error("已有标签，但缺少会话总结，本批进度未更新。");
   return {project:row.project,length,digest,history,tags:tags||prior?.tags,extractedAt:new Date().toISOString(),activityAt:dates.activity,
     summary:parsed.data.summary||prior?.summary||"",items:[...items.values()]};
 }

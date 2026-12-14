@@ -1,6 +1,6 @@
 {
   "name": "dsh-personal-memory",
-  "version": "2.7.2",
+  "version": "2.7.3",
   "private": true,
   "type": "module",
   "description": "Local session library and on-demand recall for DeepSeek Harness",

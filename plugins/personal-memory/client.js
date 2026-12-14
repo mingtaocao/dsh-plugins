@@ -1871,7 +1871,7 @@ window.__ModuleLoader__.load({
       return h("dialog",{className:"dpm-dialog",ref:dialog,onClose:finish,"aria-label":"提炼搜索摘要"},
         h("h2",null,id?"提炼此会话":"提炼搜索摘要"),
         p?h("p",null,id?"仅处理当前会话。旧摘要缺少标签时会重新发送该会话全文。":p.recent?"仅检查最近 30 天有新消息的会话。":"首次全量处理历史会话，已完成的部分将跳过。",
-          "将检查 ",p.ids.length," 个会话。待提炼的原文、相关上下文和同项目标签及别名会发给 ",p.provider," / ",p.name,"，长会话可能多次调用并计费。"):
+          "将检查 ",p.ids.length," 个会话。待提炼的原文、相关上下文和同项目标签及别名会发给 ",p.provider," / ",p.name,"，长会话可能多次调用并计费。发送前会掩码可识别的凭据，仍请核对敏感内容。"):
           h("p",null,plan.error||"正在查看会话范围…"),
         h("p",{role:"status"},progress),
         h("div",{className:"dpm-row"},

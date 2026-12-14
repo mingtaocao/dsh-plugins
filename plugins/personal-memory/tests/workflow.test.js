@@ -1777,3 +1777,84 @@ test("fast distillation board uses local digests even beyond its read budget", a
   assert.equal(result[99].status, "checking");
   assert.equal(result[99].summary, undefined);
 });
+
+test("distillation masks both directions, preserves original evidence and bounds text without extra calls",async()=>{
+  const row=structuredClone(synthesisSessions[0]);
+  const secret="syntheticCredential9876";
+  row.messages[0].text+=' password="two words '+secret+'"\nAuthorization: Bearer '+secret+
+    '\n-----BEGIN OPENSSH PRIVATE KEY-----\n'+secret+'\n-----END OPENSSH PRIVATE KEY-----';
+  const model=fakeSynthesis(()=>{
+    const result=distilledExample();
+    result.summary="开始\n"+"😀".repeat(90)+"未通过验收";
+    result.tags[0].name="构建".repeat(40);
+    delete result.tags[0].aliases;
+    const item=result.items[0];
+    delete item.replaces;
+    delete item.conflictsWith;
+    item.title="标题".repeat(45);
+    item.detail="密钥："+secret+"，"+"说明".repeat(300)+"请复核";
+    item.keywords=["ghp_"+secret];
+    item.questions=["问".repeat(200)+"？"];
+    return result;
+  });
+  const {call}=await fixture({sessions:[row]},model);
+  const {key}=await call("distill-plan");
+  await call("distill-step",{key,id:row.id});
+  assert.equal(model.calls.length,1);
+  assert.ok(!JSON.stringify(model.calls).includes(secret));
+  const {data}=await call("backup");
+  assert.deepEqual(data.sessions[0],row);
+  const saved=data.distilled[row.id];
+  assert.equal(saved.digest,transcriptDigest(row));
+  assert.ok(!JSON.stringify(saved).includes(secret));
+  assert.ok(saved.summary.length<=60 && saved.summary.isWellFormed());
+  assert.match(saved.summary,/^开始 .*….*未通过验收$/u);
+  assert.equal(saved.tags[0].name.length,36);
+  assert.deepEqual(saved.tags[0].aliases,[]);
+  const item=saved.items[0];
+  assert.equal(item.detail.length,400);
+  assert.match(item.detail,/已掩码.*….*请复核$/);
+  assert.equal(item.title.length,70);
+  assert.equal(item.questions[0].length,150);
+  assert.equal(item.replaces,null);
+  assert.equal(item.conflictsWith,null);
+  assert.deepEqual(item.refs,[10]);
+});
+
+test("missing evidence, incomplete context and invalid types have distinct safe diagnostics and no cursor",async()=>{
+  const row=synthesisSessions[0];
+  const model=fakeSynthesis(()=>{
+    const result=distilledExample();
+    switch(model.calls.length){
+      case 1: delete result.items[0].refs;break;
+      case 2: delete result.tags[0].refs;break;
+      case 3: result.items[0].basis="不应回显的内容";break;
+      case 4: return {error:"need_context"};
+      case 5: result.items[0].questions=[];break;
+    }
+    return result;
+  });
+  const {call}=await fixture({sessions:[row]},model);
+  const {key}=await call("distill-plan");
+  for(const reason of [/第 1 条记忆的来源消息编号缺失/,/第 1 条标签的来源消息编号缺失/,/依据类型格式/,/上下文/,/检索问题为空/]){
+    await assert.rejects(call("distill-step",{key,id:row.id}),err=>reason.test(err.message)&&!err.message.includes("不应回显"));
+    assert.equal((await call("distill-list")).rows[0].status,"pending");
+  }
+  assert.equal((await call("distill-step",{key,id:row.id})).done,true);
+});
+
+test("an empty incremental result retains prior items and masks the historical context",async()=>{
+  const {prepareDistillation,distill}=await import("../distill.js");
+  const row=structuredClone(synthesisSessions[0]);
+  row.messages[0].text="token=syntheticContextSecret";
+  const prior={...distilledExample(),project:row.project,length:row.messages.length,digest:transcriptDigest(row),
+    items:[{...distilledExample().items[0],id:"old",confirmed:false}]};
+  row.messages.push({role:"user",text:"谢谢",at:"2026-12-14",position:90});
+  const model=fakeSynthesis(()=>({summary:"",tags:null,items:[]}));
+  const result=await distill(model.llm,{},row,prepareDistillation(row,prior),new AbortController().signal);
+  assert.doesNotMatch(JSON.stringify(model.calls),/syntheticContextSecret/);
+  assert.equal(result.summary,prior.summary);
+  assert.deepEqual(result.items,prior.items);
+  assert.deepEqual(result.tags,prior.tags);
+  assert.equal(result.length,row.messages.length);
+});
