@@ -381,6 +381,14 @@ test("dashboard separates current keywords, recurring work, cross-project overla
   const old=row("codex:2","/a/test",9,"dsh","检查搜索结果");
   const sameDay=row("codex:3","",1,"other","开发时间线");
   const uncertain=row("codex:4","",2,"other","开发时间线","待核实");
+  const other=row("claude:2","/b/test",1,"检索","核对检索结果");
+  other.items[0].groupAction="检查搜索结果";
+  other.items[0].groupTopic="DSH";
+  const merged=stats([first,other],now);
+  assert.equal(merged.repeated[0].all.size,2);
+  assert.equal(merged.hot[0].week.size,2);
+  other.items[0].groupAction=null;
+  assert.equal(stats([first,other],now).repeated.length,0);
   const result=stats([first,second,old,sameDay,uncertain],now);
   assert.equal(result.hot.find(g=>g.key==="dsh").week.size,2);
   assert.equal(result.repeated.length,1);

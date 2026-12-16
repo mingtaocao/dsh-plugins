@@ -1,0 +1,6 @@
+interface:
+  display_name: "归纳个人偏好"
+  short_description: "对照不同会话中的用户要求与纠正，提炼有依据的协作偏好"
+  default_prompt: "用 $dsh-consolidate-memory 归纳有明确场景和依据的个人偏好。"
+policy:
+  allow_implicit_invocation: false

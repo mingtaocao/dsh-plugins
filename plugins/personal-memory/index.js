@@ -1,3 +1,5 @@
+import {auditPlan,auditPreferences,preferencesSchema,changePreference,guide} from "./preferences.js";
+import {reviewSchema as groupReviewSchema,pruneGroups,groupPlan,groupsSchema,runGroups} from "./consolidate.js";
 import { instructionReport, instructionQueue, classification, classifyInputs, instructionBatchSize } from "./instructions.js";
 import { tagVocabulary, distillationRows, recordSchema, prepareDistillation, validPrefix, distill } from "./distill.js";
 import { investigations } from "./investigation.js";
@@ -18,8 +20,40 @@ import { checkDuplicates, relatedCards, bundleSchema, approveRecap, collectChang
 
 export const inject = ["storageDomain", "connection"];
 const route = "/api/dsh-personal-memory";
+const failureHints={
+  rate:"模型请求受限（HTTP 429），请稍后重试。",
+  auth:"模型访问被拒绝，请检查登录和模型权限。",
+  server:"模型服务暂时不可用，请稍后重试。",
+  timeout:"模型请求超时，可单独重试。",
+  evidence:"提炼结果的原文引用无效，请核对会话后重试。",
+  format:"模型返回格式不完整或不符合要求。",
+  context:"上下文不足，无法判断指代。",
+  sensitive:"检测到敏感信息，请检查原文后再决定是否重试。",
+  changed:"来源、模型或进度发生变化，请刷新后重试。",
+  request:"会话读取或模型请求失败，请检查来源和模型配置。"
+};
+function failureKind(error) {
+  if(error?.name==="TimeoutError") return "timeout";
+  const message=String(error?.message||"");
+  const http=Number(error?.status??error?.statusCode??message.match(/HTTP (\d{3})/)?.[1]);
+  if(http===429) return "rate";
+  if(http===401||http===403) return "auth";
+  if(http>=500&&http<600) return "server";
+  if(/敏感信息/.test(message)) return "sensitive";
+  if(/引用|来源消息编号/.test(message)) return "evidence";
+  if(/无法从现有上下文/.test(message)) return "context";
+  if(/已变化|发生变化|已删除/.test(message)) return "changed";
+  if(/本批进度未更新|JSON|缺少会话总结|返回结构/.test(message)) return "format";
+  return "request";
+}
 const stateSchema = z.object({
+  distillFailures:z.record(z.string(),z.object({kind:z.enum(Object.keys(failureHints)),
+    at:z.string(),attempts:z.number().int().positive()})).optional(),
   instructionLabels:z.record(z.string().regex(/^[a-f0-9]{64}$/),classification).optional(),
+  groups:groupsSchema.optional(),
+  review:groupReviewSchema.optional(),
+  preferenceReview:groupReviewSchema.optional(),
+  preferences:preferencesSchema.optional(),
   distilled:z.record(z.string(),recordSchema).optional(),
   distilledOnce:z.boolean().optional(),
   dismissed: z.array(z.string().length(64)).max(1000).optional(),
@@ -273,6 +307,7 @@ export async function install(ctx, local, store) {
     return domain.global.set({ ...data, recaps: { ...data.recaps, [project]: recap } });
   }
 
+  let grouping=false;
   function model() {
     const selection = ctx.get("agentDefaultModel")?.currentSelection();
     return selection?.provider && selection.model && ctx.get("llm") ? selection : null;
@@ -381,6 +416,16 @@ export async function install(ctx, local, store) {
     return status;
   }
 
+  // Only persist a category, timestamp and counter, never a provider response.
+  async function recordFailure(id,kind,job,signal) {
+    await write(async()=>{
+      if(signal.aborted||job!==plan) return;
+      const data=domain.global.get();
+      const attempts=(data.distillFailures?.[id]?.attempts||0)+1;
+      const entry={kind,attempts,at:new Date().toISOString()};
+      await domain.global.set({...data,distillFailures:{...data.distillFailures,[id]:entry}});
+    });
+  }
   function cancelDistillation() {
     background?.controller.abort();
     inputPreview=null;
@@ -418,7 +463,10 @@ export async function install(ctx, local, store) {
         } catch(error) {
           if(signal.aborted) break;
           status.failed++;
-          status.error=error.name==="TimeoutError"?"提炼超时，请重试。":error.message;
+          const kind=failureKind(error);
+          status.error=failureHints[kind];
+          try {await recordFailure(id,kind,job,signal);}
+          catch {status.error+=" 未能保存失败记录。";}
           const current=model();
           if(current?.model!==job.name || current?.provider!==job.provider) break;
         }
@@ -497,13 +545,21 @@ export async function install(ctx, local, store) {
       }
       const done=!batch?.remaining;
       const complete=done && job.pending.size===1 && job.all;
-      if(result || complete) await write(async()=>{
+      const resolved=done && (result || !row.messages.length ||
+        (validPrefix(row,saved) && saved.length===row.messages.length));
+      const clearFailure=resolved && domain.global.get().distillFailures?.[match.id];
+      if(result || complete || clearFailure) await write(async()=>{
         signal.throwIfAborted();
         const data=domain.global.get();
         if(plan!==job || checksum(data.distilled?.[match.id]??null)!==checksum(saved??null))
           throw Error("提炼进度已变化，请刷新。");
-        await domain.global.set({...data,...(complete && {distilledOnce:true}),
-          ...(result && {distilled:{...data.distilled,[match.id]:result}})});
+        const next={...data};
+        if(clearFailure) {
+          next.distillFailures={...data.distillFailures};
+          delete next.distillFailures[match.id];
+        }
+        await domain.global.set({...next,...(complete && {distilledOnce:true}),
+          ...(result && {...pruneGroups(data,match.id,result),distilled:{...data.distilled,[match.id]:result}})});
       });
       if(done) job.pending.delete(input.id);
       if(!job.pending.size) plan=null;
@@ -962,16 +1018,85 @@ export async function install(ctx, local, store) {
           const rows=[...native,...await externalRows(data,snapshot)];
           value={...instructionReport(rows,timeline.instructions(rows),input,data.instructionLabels),scan:snapshot.scan};
         }
-        else if (op==="distill-list") {
+        else if (["distill-list","group-preview","group-run","preference-change","preference-guide","audit-preview","audit-run"].includes(op)) {
           const data=domain.global.get();
-          const fast=input.fast===true;
+          const fast=op==="distill-list"&&input.fast===true;
           const [native,snapshot]=await Promise.all([catalog(request.signal),local.list(false,fast)]);
           const rows=[...native,...await externalRows(data,snapshot)];
           const verified=await distillationRows(rows,data.distilled,readHistory,timeline.cached,request.signal,
             fast?12:Infinity);
-          value={incremental:!!data.distilledOnce,rows:verified,
-            checking:verified.filter(row=>row.status==="checking").length,
-            scanning:!!snapshot.scan?.active};
+          const plan=groupPlan(verified,data.preferences,op==="group-preview"||op==="group-run",input.force===true);
+          if(op==="audit-preview"||op==="audit-run") {
+            const selection=model();
+            if(!selection) throw Error("请先配置默认模型。");
+            const audit=await auditPlan(plan.findings,rows,data.distilled,readHistory,request.signal);
+            const revision=d=>checksum([d.distilled,d.preferences]);
+            const expected=revision(data);
+            const key=checksum([expected,selection.provider,selection.model,audit]);
+            if(op==="audit-preview") {
+              value={key,count:audit.ids.length,model:selection.model,provider:selection.provider,
+                quotes:audit.items.reduce((n,item)=>n+item.quotes.length,0)};
+            } else {
+              if(grouping||key!==input.key||!audit.ids.length) throw Error("范围已变化或其他任务进行中，请重新预览。");
+              grouping=true;
+              try {
+                const preferences=await auditPreferences(data.preferences,audit,ctx.get("llm"),selection,request.signal);
+                value=await write(async()=>{
+                  const current=domain.global.get();
+                  request.signal.throwIfAborted();
+                  if(revision(current)!==expected) throw Error("偏好已变化，复核结果未保存。");
+                  await domain.global.set({...current,preferences});
+                  const checked=preferences.findings.filter(f=>audit.ids.includes(f.id)&&f.audit);
+                  return {count:checked.length,limited:checked.filter(f=>f.audit.verdict!=="保留").length};
+                });
+              } finally {grouping=false;}
+            }
+          } else if(op==="preference-change") {
+            value=await write(async()=>{
+              const current=domain.global.get();
+              if(checksum([data.distilled,data.preferences])!==checksum([current.distilled,current.preferences]))
+                throw Error("偏好已变化，请刷新后重试。");
+              const preferences=changePreference(current.preferences,plan.findings,input);
+              await domain.global.set({...current,preferences});
+              return {ok:true};
+            });
+          } else if(op==="preference-guide") {
+            value=guide(plan.findings,input.project,input.format);
+          } else if(op!=="distill-list") {
+            const selection=model();
+            if(!selection) throw Error("请先配置默认模型。");
+            const revision=d=>checksum([d.distilled,d.preferences]);
+            let expected=revision(data);
+            const key=checksum([expected,input.force===true,selection.provider,selection.model,plan.batches.map(b=>b.fresh.concat(b.context).map(x=>x.key))]);
+            if(op==="group-preview") {
+              value={key,count:plan.pending.length,sessions:plan.sessions,batches:plan.batches.length,context:plan.batches.reduce((n,b)=>n+b.context.length,0),model:selection.model,provider:selection.provider};
+            } else {
+              if(!plan.batches.length||grouping||key!==input.key) throw Error("归纳进行中或范围已变化，请重新预览。");
+              grouping=true;
+              try {
+                const {added,skipped}=await runGroups(plan,ctx.get("llm"),selection,request.signal,review=>write(async()=>{
+                  const current=domain.global.get();
+                  if(revision(current)!==expected) throw Error("记忆已变化，请重新归纳。");
+                  const next={...current,preferences:review};
+                  await domain.global.set(next);
+                  expected=revision(next);
+                }));
+                value={count:plan.pending.length,added,skipped};
+              } finally {grouping=false;}
+            }
+          } else {
+            for(const row of verified) {
+              const failure=data.distillFailures?.[row.sessionId];
+              if(failure&&["pending","partial","unavailable"].includes(row.status)) {
+                row.failure=failureHints[failure.kind];
+                row.failureAt=failure.at;
+                row.attempts=failure.attempts;
+              }
+            }
+            value={incremental:!!data.distilledOnce,rows:verified,findings:plan.findings,requests:plan.requests,reviewed:data.preferences?.done.length||0,
+              checking:verified.filter(row=>row.status==="checking").length,
+              scanning:!!snapshot.scan?.active};
+          }
         }
         else if (op==="distill-plan" || op==="distill-pending-plan" || op==="distill-step") value=await extractSessions(input,request.signal);
         else if (op === "desk") value = await desk(input,request.signal);
@@ -999,7 +1124,7 @@ export async function install(ctx, local, store) {
             autoController?.abort();
             cancelSyntheses();
             cancelDistillation();
-            await domain.global.set({ ...domain.global.get(), instructionLabels:{}, distilled:{}, distilledOnce:false, analyses: [], syntheses: [], automatic: undefined });
+            await domain.global.set({ ...domain.global.get(), instructionLabels:{}, groups:{}, review:undefined, preferenceReview:undefined, preferences:undefined, distilled:{}, distillFailures:{}, distilledOnce:false, analyses: [], syntheses: [], automatic: undefined });
             return autoStatus();
           });
         }
@@ -1232,7 +1357,9 @@ export async function install(ctx, local, store) {
             timeline.remove(input.id);
             const distilled={...data.distilled};
             delete distilled[input.id];
-            return domain.global.set({ ...data, distilled, saved, syntheses: [], analyses: data.analyses?.filter(a => a.id !== input.id), sessions: data.sessions.filter(row => row.id !== input.id) });
+            const distillFailures={...data.distillFailures};
+            delete distillFailures[input.id];
+            return domain.global.set({ ...data, ...pruneGroups(data,input.id), distillFailures, distilled, saved, syntheses: [], analyses: data.analyses?.filter(a => a.id !== input.id), sessions: data.sessions.filter(row => row.id !== input.id) });
           });
           value = true;
         } else if (op === "save" && typeof input.id === "string" &&

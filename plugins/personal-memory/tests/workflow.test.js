@@ -36,7 +36,7 @@ async function fixture(seed = {}, model, local = localCatalog([]), store) {
     if (!result.ok) throw Error(result.error);
     return result.value;
   }
-  return { call, tools, recall: cwd => tools.personal_memory_recall.execute({ query: "测试" },
+  return { snapshot:()=>structuredClone(data), call, tools, recall: cwd => tools.personal_memory_recall.execute({ query: "测试" },
     { agent: { session: { header: { cwd } } } }) };
 }
 
@@ -1928,7 +1928,8 @@ test("host runs confirmed distillation independently, rejects concurrent request
   const result=await settledTask(call);
   assert.equal(result.failed,1);
   assert.equal(result.processed,1);
-  assert.match(result.error,/模拟失败/);
+  assert.match(result.error,/模型请求失败/);
+  assert.doesNotMatch(result.error,/模拟失败/);
   assert.equal(model.calls.length,2);
   assert.equal((await call("distill-plan")).recent,false);
 });
@@ -2241,4 +2242,201 @@ test("instruction model errors show HTTP status without provider response text",
   assert.match(status.error,/HTTP 429/);
   assert.doesNotMatch(status.error,/sensitive/);
   assert.equal(status.processed,0);
+});
+
+test("failed sessions keep separate diagnostics and scoped retry only clears successful rows",async()=>{
+  let retry=false;
+  const model=fakeSynthesis(input=>{
+    if(input.source==="codex") {
+      if(retry) return distilledExample();
+      return {error:"need_context"};
+    }
+    throw Error("sensitive provider detail");
+  });
+  const {call}=await fixture({sessions:synthesisSessions},model);
+  const plan=await call("distill-plan");
+  await call("distill-start",{key:plan.key});
+  assert.equal((await settledTask(call)).failed,2);
+  const list=async()=> (await call("distill-list")).rows;
+  const rows=await list();
+  const target=rows.find(r=>r.source==="codex");
+  assert.match(target.failure,/上下文/);
+  assert.doesNotMatch(JSON.stringify(rows),/sensitive provider/);
+  retry=true;
+  const {key}=await call("distill-pending-plan",{ids:[target.sessionId],project:null,agent:"codex"});
+  await call("distill-start",{key});
+  assert.equal((await settledTask(call)).processed,1);
+  assert.deepEqual((await list()).filter(r=>r.failure).map(r=>r.source),["claude-code"]);
+  assert.equal(model.calls.length,3);
+  await call("clear-analyses");
+  assert.ok((await list()).every(r=>!r.failure));
+});
+
+test("failure diagnostics survive restart, redact payloads and count only actual failed attempts",async()=>{
+  const id=synthesisSessions[0].id;
+  let success=false;
+  const model=fakeSynthesis(()=>{
+    if(!success) throw Error("private provider response");
+    return distilledExample();
+  });
+  const run=async api=>{
+    const {key}=await api.call("distill-plan",{id});
+    await api.call("distill-start",{key});
+    return settledTask(api.call);
+  };
+  const first=await fixture({sessions:[synthesisSessions[0]]},model);
+  await run(first);
+  const saved=first.snapshot();
+  assert.doesNotMatch(JSON.stringify(saved),/private provider response/);
+  const second=await fixture(saved,model);
+  const row=async()=> (await second.call("distill-list")).rows[0];
+  assert.equal((await row()).attempts,1);
+  assert.ok(Date.parse((await row()).failureAt));
+  await run(second);
+  assert.equal((await row()).attempts,2);
+  success=true;
+  await run(second);
+  assert.equal((await row()).failure,undefined);
+  assert.equal(second.snapshot().distillFailures[id],undefined);
+});
+
+test("30-day skip preserves a rate-limited session until explicit retry",async()=>{
+  const session={...synthesisSessions[0],at:"2000-01-01"};
+  const model=fakeSynthesis(()=>{throw Object.assign(Error("private"),{status:429});});
+  const api=await fixture({sessions:[session],distilledOnce:true},model);
+  for(const scope of [{id:session.id},{}]) {
+    const {key}=await api.call("distill-plan",scope);
+    await api.call("distill-start",{key});
+    await settledTask(api.call);
+    const [row]=(await api.call("distill-list")).rows;
+    assert.match(row.failure,/HTTP 429/);
+    assert.equal(row.attempts,1);
+  }
+  assert.equal(model.calls.length,1);
+  await api.call("remove",{id:session.id});
+  assert.equal(api.snapshot().distillFailures[session.id],undefined);
+});
+
+const preferenceFields={category:"工作习惯",scope:"场景",duration:"长期",when:"开发时",except:"只讨论方案时",signal:"重复行为"};
+test("manual comparison requires preview and two sessions, retains sources without transmitting paths",async()=>{
+  const model=fakeSynthesis(input=>input.items?{findings:[{...preferenceFields,title:"提交前先测试",text:"两次提交都要求先运行测试，后续提交应先验证。",refs:[0,1]}]}:distilledExample());
+  const {call}=await fixture({sessions:synthesisSessions},model);
+  for(const {id} of synthesisSessions){
+    const p=await call("distill-plan",{id});
+    await call("distill-step",{key:p.key,id});
+  }
+  const preview=await call("group-preview");
+  assert.equal(preview.count,2);
+  await assert.rejects(call("group-run",{key:"bad"}));
+  assert.equal(model.calls.length,2);
+  assert.equal((await call("group-run",{key:preview.key})).added,1);
+  assert.doesNotMatch(JSON.stringify(model.calls[2]),/private|codex:one|claude-code:one/);
+  const result=await call("distill-list");
+  assert.equal(result.findings[0].refs.length,2);
+  assert.equal(result.findings[0].refs[0].position,10);
+  assert.equal((await call("group-preview")).count,0);
+  assert.equal(model.calls.length,3);
+});
+
+test("comparison resumes from last saved batch, refuses invalid refs and permits no findings",async()=>{
+  const {groupPlan,runGroups}=await import("../consolidate.js");
+  const rows=Array.from({length:50},(_,i)=>({sessionId:"codex:"+i,summary:"发布",items:[
+    {...distilledExample().items[0],basis:i===49?"待核实":"用户陈述"}
+  ]}));
+  let review;
+  const model=fakeSynthesis(()=>({findings:model.calls.length===2?[{...preferenceFields,title:"提交验证",text:"从手动执行测试改为自动化测试。",refs:[0,999]}]:[]}));
+  const run=()=>runGroups(groupPlan(rows,review),model.llm,{},new AbortController().signal,
+    saved=>{review=saved;});
+  await assert.rejects(run(),/第 2 批.*引用编号越界/);
+  assert.equal(review.done.length,48);
+  await run();
+  assert.deepEqual(model.calls.map(c=>c.items.filter(i=>i.focus).length),[48,1,1]);
+  assert.equal(groupPlan(rows,review).pending.length,0);
+  assert.deepEqual(review.findings,[]);
+});
+
+test("only repeated preferences are promoted, one-off requests stay scoped and traceable",async()=>{
+  const {groupPlan,runGroups,pruneGroups}=await import("../consolidate.js");
+  const rows=["群聊限制 120 字","群聊改为 15 字","安装记忆插件","记忆插件改为本地搜索"].map((detail,i)=>({
+    sessionId:"agent:"+i,summary:detail,at:"2026-06-0"+(i+1),items:[{...distilledExample().items[0],kind:"偏好",detail}]
+  }));
+  const findings=[
+    {...preferenceFields,title:"群聊只说结论",text:"群聊的回复上限从 120 字收紧到 15 字。",refs:[1,0]},
+    {kind:"项目演进",title:"记忆插件转向本地搜索",text:"从初次安装记忆插件到后续采用本地搜索。",refs:[2,3]}
+  ];
+  let review;
+  const model=fakeSynthesis(()=>({findings}));
+  const run=()=>runGroups(groupPlan(rows),model.llm,{},new AbortController().signal,r=>{review=r;});
+  const result=await run();
+  assert.match(result.skipped,/非个人偏好/);
+  const {findings:shown,requests}=groupPlan(rows,review);
+  assert.deepEqual(shown.map(f=>f.refs.map(r=>r.detail)),[rows.slice(0,2).map(r=>r.summary)]);
+  assert.deepEqual(requests.map(r=>r.detail),rows.slice(2).reverse().map(r=>r.summary));
+  assert.equal(groupPlan(rows.slice(1),review).findings.length,0);
+  assert.equal(pruneGroups({preferenceReview:review,distilled:{"agent:0":rows[0]}},"agent:0").preferenceReview.findings.length,0);
+  rows[1].sessionId=rows[0].sessionId;
+  findings.pop();
+  await assert.rejects(run(),/第 1 批.*仅引用同一会话/);
+});
+
+test("mixed model output keeps valid numeric-string references and reports individual errors",async()=>{
+  const {groupPlan,runGroups}=await import("../consolidate.js");
+  const rows=[0,1].map(i=>({sessionId:"agent:"+i,summary:"发布",items:[distilledExample().items[0]]}));
+  const good={...preferenceFields,title:"提交前测试",text:"两次提交前用户均明确要求先执行测试。",refs:["0","1"],confidence:1};
+  const model=fakeSynthesis(()=>({findings:[null,{...good,refs:[0,99]},good,{...good,refs:[0,0]}]}));
+  let saved;
+  const result=await runGroups(groupPlan(rows),model.llm,{},new AbortController().signal,r=>{saved=r;});
+  assert.equal(result.added,1);
+  assert.match(result.skipped,/字段格式异常 1 条、引用编号越界 1 条、仅引用同一会话 1 条/);
+  assert.equal(saved.findings[0].confidence,undefined);
+  assert.equal(saved.done.length,2);
+  assert.equal(model.calls.length,1);
+});
+
+test("one-off preferences appear locally and assistant reports never count as user evidence",async()=>{
+  const {groupPlan}=await import("../consolidate.js");
+  const rows=["用户陈述","助手报告","待核实","用户验证"].map((basis,i)=>({
+    sessionId:"a:"+i,summary:"回复格式",items:[{...distilledExample().items[0],kind:"偏好",basis,
+      conflictsWith:i===3?"earlier":null}]
+  }));
+  const plan=groupPlan(rows);
+  assert.equal(plan.pending.length,1);
+  assert.equal(plan.batches.length,1);
+  assert.deepEqual(plan.requests.map(r=>r.sessionId),["a:0"]);
+});
+
+test("preference lifecycle through DSH preview, audit, edit, confirm, export, archive and deletion",async()=>{
+  const item={...preferenceFields,title:"提交前测试",text:"提交代码之前先执行项目测试。",signal:"明确声明"};
+  const model=fakeSynthesis(input=>input.prior?{findings:[{...item,refs:[0]}]}:input.items?
+    {checks:[{...item,n:0,reason:"只在这次提出",verdict:"仅本次"}]}:distilledExample());
+  const id=synthesisSessions[0].id;
+  const {call}=await fixture({sessions:[synthesisSessions[0]]},model);
+  const first=await call("distill-plan",{id});
+  await call("distill-step",{id,key:first.key});
+  const preview=await call("group-preview");
+  await call("group-run",{key:preview.key});
+  const audit=await call("audit-preview");
+  assert.equal(audit.count,1);
+  assert.equal(audit.quotes,1);
+  await assert.rejects(call("audit-run",{key:"expired"}));
+  assert.equal(model.calls.length,2);
+  assert.equal((await call("audit-run",{key:audit.key})).limited,1);
+  assert.equal((await call("audit-preview")).count,0);
+  const list=async()=>(await call("distill-list")).findings;
+  const change=async(action,fields)=>{
+    const {id,revision}=(await list())[0];
+    return call("preference-change",{id,revision,action,fields});
+  };
+  assert.equal((await list())[0].duration,"临时");
+  await assert.rejects(call("preference-guide",{}));
+  await change("编辑",item);
+  await change("确认");
+  const guide=await call("preference-guide",{format:"AGENTS.md"});
+  assert.equal(guide.name,"AGENTS.md");
+  assert.match(guide.text,/提交前测试/);
+  await change("停用");
+  await assert.rejects(call("preference-guide",{}));
+  await change("删除");
+  assert.equal((await list()).length,0);
+  assert.equal(model.calls.length,3);
 });

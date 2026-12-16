@@ -703,7 +703,7 @@ window.__ModuleLoader__.load({
           h("button", { disabled: busy || !chosen.length || !settings.model, onClick: () => save(chosen) }, "确认授权"),
           settings.sources.length > 0 && h("button", { disabled: busy, onClick: () => save([]) }, "停止自动分析")),
         h("button", { disabled: busy || (!settings.cached && !settings.synthesized && !settings.distilled), onClick: async () => {
-          if (!window.confirm("停止自动分析并清空指令分类、所有 AI 摘要与跨会话归纳？已确认记忆和原始会话将保留。")) return;
+          if (!window.confirm("停止自动分析并清空指令分类、所有 AI 摘要与跨会话归纳？个人偏好及其修订历史也会清空。已确认记忆和原始会话将保留。")) return;
           wait(true);
           try { update(await call("clear-analyses")); choose([]); refresh(); }
           catch (error) { report(error.message); }
@@ -1748,14 +1748,15 @@ window.__ModuleLoader__.load({
         for(const item of row.items) {
           if(Object.hasOwn(counts,item.kind)) counts[item.kind]++;
           if(item.kind==="成果") achievements.push({row,item});
-          if(item.action && item.basis!=="待核实" && !item.conflictsWith && boardTime(item.at)) {
-            const key=keywordKey(item.action);
-            if(!actions.has(key)) actions.set(key,{key,word:item.action,all:new Set(),days:new Set()});
+          const activity=item.groupAction===undefined?item.action:item.groupAction;
+          if(activity && item.basis!=="待核实" && !item.conflictsWith && boardTime(item.at)) {
+            const key=keywordKey(activity);
+            if(!actions.has(key)) actions.set(key,{key,word:activity,all:new Set(),days:new Set()});
             const action=actions.get(key);
             action.all.add(row.sessionId);
             action.days.add(boardDay(item.at));
           }
-          for(const word of item.keywords) {
+          for(const word of item.groupTopic?[item.groupTopic,...item.keywords]:item.keywords) {
             const key=keywordKey(word);
             if(!key || ["项目","优化","工作","用户","助手","会话"].includes(key)) continue;
             if(!groups.has(key)) groups.set(key,{key,word,all:new Set(),week:new Set(),days:new Set(),projects:new Set()});
@@ -1945,6 +1946,7 @@ window.__ModuleLoader__.load({
             !preview&&data?.hasAnalysis&&h("button",{disabled:working||task.running,onClick:()=>analyze(true)},"全量重分析"))),
         working&&h("small",{role:"status"},preview?"正在核对指令和模型…":"正在汇总指令…"),
         preview&&h("div",{className:"pm-progress-line"},
+          preview.audit?h("p",null,"将 ",preview.count," 条尚未人工修改的候选和 ",preview.quotes," 段相关用户原话、每项最多 3 段初始任务摘录发给 ",preview.provider," / ",preview.model,"。原话每段最多 480 字，任务每段最多 240 字，可能计费。仅修订待确认项，保留历史。"):
           h("strong",null,preview.force?"全量重分析":"分析未完成指令"," · ",preview.total," 种 · ",preview.batches," 批"),
           preview.failed>0&&h("small",null,"跳过 ",preview.failed," 个读取失败的会话"),
           h("span",null,"将向 ",preview.provider," / ",preview.model," 发送全部项目和 Agent 中去重的用户输入，忽略当前筛选。每条最多 640 字符，长文本取首尾。可能产生费用。"),
@@ -1990,7 +1992,134 @@ window.__ModuleLoader__.load({
           h(Pager,{offset:data.offset,total:data.unique,move:offset=>change({offset})})));
     }
 
-    function ExtractionBoard({active,version,scanRevision,running,open,extract}) {
+    function Preferences({data,open,refresh,running,go}) {
+      const [busy,work]=useState(""),[notice,tell]=useState(""),[preview,review]=useState(null);
+      const [bucket,switchBucket]=useState("待确认");
+      const [filter,select]=useState("全部"),[category,choose]=useState("全部类别"),[draft,edit]=useState(null);
+      const [project,pick]=useState(""),[format,type]=useState("USER.md"),[doc,show]=useState(null);
+      const [exporting,expand]=useState(false);
+      const categories=["沟通习惯","工作习惯","技术偏好","审美偏好","交付标准","行为边界"];
+      const scopes=["全局","场景","项目"],durations=["长期","阶段性","临时"];
+      const all=[...(data.findings||[])].reverse();
+      const projects=[...new Set(all.filter(f=>f.scope==="项目").map(f=>f.refs[0].project))];
+      const isVisible=(f,v)=>v==="全部"||f.status===v||f.scope===v||f.duration===v;
+      const bucketOf=f=>["已停用","已替代"].includes(f.status)?"已归档":
+        f.audit?.verdict==="证据不足"?"证据不足":f.duration==="临时"?"仅本次":f.status;
+      const list=all.filter(f=>bucketOf(f)===bucket&&isVisible(f,filter)&&(category==="全部类别"||category===f.category));
+      const disabled=!!busy||running;
+      function dropdown(label,value,values,fn) {
+        return h("select",{"aria-label":label,disabled:!!draft&&["范围或期限","类别"].includes(label)&&values[0].startsWith("全部"),value,onChange:e=>fn(e.target.value)},values.map(v=>h("option",{key:v,value:v},v)));
+      }
+      async function execute(label,task) {
+        work(label);tell("");show(null);
+        try {await task();} catch(e){tell(e.message);await refresh();} finally {work("");}
+      }
+      function audit() {
+        execute("正在核对原文…",async()=>{
+          const p=await call("audit-preview");
+          if(!p.count) return tell("没有未复核的原始候选。");
+          review({...p,audit:true});
+        });
+      }
+      function plan(force=false) {
+        execute("正在核对原文…",async()=>{
+          const p=await call("group-preview",{force});
+          if(!p.count) return tell("暂无新增依据。可以先在记忆提炼页处理新会话。");
+          review({...p,force});
+        });
+      }
+      function run() {
+        execute("模型正在对照偏好，请留在此页…",async()=>{
+          review(null);
+          if(preview.audit) {
+            const result=await call("audit-run",{key:preview.key});
+            tell("复核 "+result.count+" 条，其中 "+result.limited+" 条需限定范围或补充依据。");
+            await refresh();
+            return;
+          }
+          const r=await call("group-run",{key:preview.key,force:preview.force});
+          switchBucket("待确认");select("全部");choose("全部类别");
+          tell("已核对 "+r.count+" 条记忆，新增 "+r.added+" 条待确认偏好。"+(r.skipped?" 已跳过"+r.skipped+"。":""));
+          await refresh();
+        });
+      }
+      function change(f,action,other) {
+        if(action==="删除"&&!window.confirm("删除这条偏好和修订历史？原始记忆会保留。")) return;
+        execute("正在保存…",async()=>{
+          await call("preference-change",{id:f.id,revision:f.revision,action,
+            fields:action==="编辑"?draft:undefined,replaceRevision:other?.revision});
+          if(action==="编辑") {switchBucket(draft.duration==="临时"?"仅本次":"待确认");choose("全部类别");select("全部");}
+          edit(null);review(null);tell(action==="编辑"?"修改已保存，请重新确认。":"已"+action+"。");
+          await refresh();
+        });
+      }
+      function download() {
+        const a=document.createElement("a");
+        a.href=URL.createObjectURL(new Blob([doc.text],{type:"text/markdown;charset=utf-8"}));
+        a.download=doc.name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1500);
+      }
+      function entry(f) {
+        const other=all.find(o=>o.id===f.related&&o.status==="已确认");
+        const button=(title,fn,primary=false)=>h("button",{disabled:disabled||!!draft&&draft.id!==f.id,className:primary?"dpm-primary":"",onClick:fn},title);
+        const field=(k,label,values,maxLength)=>h("label",null,label,values?
+          dropdown(label,draft[k],values,v=>edit({...draft,[k]:v})):
+          h("input",{value:draft[k],maxLength,onChange:e=>edit({...draft,[k]:e.target.value})}));
+        return h("article",{className:"pm-pref-card",key:f.id},
+          h("div",{className:"dpm-row pm-between"},h("small",null,f.category," · ",f.scope,
+            f.scope==="项目"?" · "+projectName(f.refs[0].project):""," · ",f.duration),h("strong",null,f.status)),
+          draft?.id===f.id?h("div",{className:"pm-pref-edit"},
+            field("title","标题",null,60),field("text","下次怎么做",null,300),
+            field("when","适用条件",null,160),field("except","例外",null,160),
+            h("div",{className:"dpm-row"},field("category","类别",categories),field("scope","范围",scopes),field("duration","期限",durations)),
+            h("div",{className:"dpm-row"},button("保存修改",()=>change(f,"编辑"),true),button("取消",()=>edit(null)))):
+          h(React.Fragment,null,h("h3",null,f.title),h("p",null,f.text),
+            h("p",null,h("small",null,"适用　"),f.when),h("p",null,h("small",null,"例外　"),f.except),
+            f.audit&&h("p",null,h("small",null,"原话复核　"),f.audit.verdict," · ",f.audit.reason,f.audit.verdict==="证据不足"?" 请核实并编辑，或停用。":""),
+            other&&h("p",null,"确认将替代「",other.title,"」　",other.text),
+            h("div",{className:"dpm-row"},
+              f.status==="待确认"&&!(f.audit?.verdict==="证据不足")&&button(other?"确认并替代":"确认",()=>change(f,"确认",other),true),
+              button("编辑",()=>edit(f)),
+              ["已停用","已替代"].includes(f.status)?button("恢复待确认",()=>change(f,"恢复")):button("停用",()=>change(f,"停用")),
+              button("删除",()=>change(f,"删除")))),
+          h("details",null,h("summary",null,f.signal," · ",new Set(f.refs.map(r=>r.sessionId)).size," 个会话 · 查看依据"),
+            f.refs.map((r,i)=>h("div",{key:i},h("button",{className:"pm-link",onClick:()=>open({...r,full:true})},
+              day(r.at)," · ",r.title||"查看原文"," ↗"),h("p",null,r.basis," · ",r.detail)))),
+          !!f.history.length&&h("details",null,h("summary",null,"修订记录 · ",f.history.length),
+            [...f.history].reverse().map((v,i)=>h("p",{key:i},day(v.at)," · ",v.status," · ",v.scope," · ",v.duration," · ",v.title,"　",v.text,"（",v.when,"，",v.except,"）",v.audit?.reason))));
+      }
+      return h("section",{className:"pm-pref"},
+        h("div",{className:"dpm-row pm-between"},h("h2",null,"个人偏好"),
+          h("div",{className:"dpm-row"},h("button",{disabled,onClick:()=>{expand(!exporting);show(null);}},exporting?"收起导出":"导出指南"),
+            all.some(f=>(!f.revision||f.revision===1&&f.audit&&!f.audit.version)&&f.status==="待确认")&&h("button",{disabled:disabled||!!preview||!!draft,onClick:audit},"复核原话"),
+            !!data.reviewed&&h("button",{disabled:disabled||!!preview||!!draft,onClick:()=>plan(true)},"重新核对全库"),
+            h("button",{disabled:disabled||!!preview||!!draft,className:"dpm-primary",onClick:()=>plan()},data.reviewed?"提炼新增":"提炼偏好"))),
+        h("small",null,"已核对 ",data.reviewed||0," 条记忆 · 仅导出已确认的非临时偏好，不会自动修改 Agent 设置。"),
+        (busy||notice)&&h("p",{role:"status"},busy||notice),
+        preview&&h("div",{className:"pm-pref-card"},
+          preview.audit?h("p",null,"将 ",preview.count," 条尚未人工修改的候选和 ",preview.quotes," 段相关用户原话、每项最多 3 段初始任务摘录发给 ",preview.provider," / ",preview.model,"。原话每段最多 480 字，任务每段最多 240 字，可能计费。仅修订待确认项，保留历史。"):
+          h("strong",null,preview.force?"重新核对 ":"核对新增 ",preview.count," 条依据 · ",preview.batches," 批"),
+          !preview.audit&&h("p",null,"将记忆标题、详情、日期、依据类型、临时编号、",preview.context," 条次参考记忆与已有偏好发送给 ",preview.provider," / ",preview.model,"。可能包含原文片段并产生费用。"),
+          h("div",{className:"dpm-row"},h("button",{onClick:()=>review(null)},"取消"),h("button",{className:"dpm-primary",onClick:run},preview.audit?"确认复核":"确认提炼"))),
+        exporting&&h("div",{className:"pm-pref-card"},
+          h("div",{className:"dpm-row"},dropdown("文件格式",format,["USER.md","AGENTS.md","CLAUDE.md"],v=>{type(v);show(null);}),
+            h("select",{"aria-label":"导出项目",value:project,onChange:e=>{pick(e.target.value);show(null);}},
+              h("option",{value:""},"全局与场景偏好"),projects.map(p=>h("option",{key:p,value:p},"额外包含 "+p))),
+            h("button",{disabled,onClick:()=>execute("生成中…",async()=>show(await call("preference-guide",{project,format})))},"预览指南")),
+          doc&&h("pre",{style:{whiteSpace:"pre-wrap"}},doc.text),doc&&h("button",{onClick:download},"下载 "+doc.name)),
+        h("div",{className:"dpm-row"},["待确认","已确认","仅本次","证据不足","已归档"].map(b=>
+          h("button",{key:b,"aria-pressed":bucket===b,disabled:!!draft,onClick:()=>{switchBucket(b);choose("全部类别");select("全部");}},
+            b," ",all.filter(f=>bucketOf(f)===b).length))),
+        h("div",{className:"dpm-row"},dropdown("类别",category,["全部类别",...categories],choose),
+          dropdown("范围或期限",filter,["全部",...scopes,...durations],select),
+          h("small",null,list.length," 条")),
+        list.map(entry),
+        !list.length&&h("p",null,all.length?"当前筛选下没有偏好。":"先从已提炼的记忆中识别偏好，逐条核对后再导出。"),
+        !!data.requests?.length&&h("details",null,h("summary",null,"尚未归纳的单次要求 · ",data.requests.length),
+          data.requests.map((r,i)=>h("p",{key:i},h("button",{className:"pm-link",onClick:()=>open({...r,full:true})},r.label," ↗")))),
+        h("button",{className:"pm-link",onClick:go},"查看记忆提炼 →"));
+    }
+
+    function ExtractionBoard({active,preferences,go,version,scanRevision,running,open,extract}) {
       const request=useDistillation(active,version,scanRevision);
       const refresh=request.refresh;
       const [project,choose]=useState(null), [agent,select]=useState("");
@@ -2018,6 +2147,7 @@ window.__ModuleLoader__.load({
       if(!data) return h("div",{className:"dpm-row",role:"status"},request.error||"正在核对提炼记录…",
         request.error&&h("button",{onClick:refresh},"重试"));
       const {rows,scoped,stats}=snapshot;
+      if(preferences) return h(Preferences,{data,open,refresh,running,go:()=>go("distill")});
       const available=data.rows.filter(r=>r.status!=="empty");
       const ignored=data.rows.length-available.length;
       const names=[...new Set(available.map(r=>r.source))].sort();
@@ -2029,6 +2159,7 @@ window.__ModuleLoader__.load({
       const done=complete(rows);
       const last=rows.reduce((latest,r)=>Math.max(latest,boardTime(r.extractedAt)),0);
       const waiting=scoped.filter(r=>r.status!=="done").sort((a,b)=>boardTime(b.at)-boardTime(a.at));
+      const failedIds=waiting.filter(r=>r.failure).map(r=>r.sessionId);
       const empty=scoped.filter(r=>r.status==="done"&&!r.summary);
       function change(next,tag=null) {switchTab(next);filter(tag);more(15);}
       let current=topic?.kind==="tags"?target:topic&&stats[topic.kind].find(g=>g.key===topic.key);
@@ -2063,12 +2194,13 @@ window.__ModuleLoader__.load({
           return h("div",{className:"pm-board-wait dpm-row pm-between",key:row.sessionId},
             h("div",null,h("small",null,meta.join(" · ")," · ",state),
               h("button",{className:"pm-link",onClick:()=>open({sessionId:row.sessionId,full:true,title:row.title})},
-                row.title||row.sessionId)),
-            row.status!=="done"&&h("button",{disabled:running,onClick:()=>extract({id:row.sessionId})},"单独提炼"));
+                row.title||row.sessionId),
+              row.failure&&h("small",{className:"dpm-error"},"失败 ",row.attempts," 次 · ",new Date(row.failureAt).toLocaleString("zh-CN")," · ",row.failure)),
+            row.status!=="done"&&h("button",{disabled:running,onClick:()=>extract({id:row.sessionId})},row.failure?"重试":"单独提炼"));
         }
         const matched=i=>topic?.kind==="repeated"?
-          i.action&&keywordKey(i.action)===current.key&&i.basis!=="待核实"&&!i.conflictsWith&&boardTime(i.at):
-          i.keywords.some(k=>keywordKey(k)===current?.key)&&(topic?.kind!=="hot"||stats.recent(i.at));
+          i.groupAction!==null&&i.action&&keywordKey(i.groupAction||i.action)===current.key&&i.basis!=="待核实"&&!i.conflictsWith&&boardTime(i.at):
+          [i.groupTopic,...i.keywords].some(k=>k&&keywordKey(k)===current?.key)&&(topic?.kind!=="hot"||stats.recent(i.at));
         const shown=current&&topic.kind!=="tags"?{...row,items:row.items.filter(matched)}:row;
         const stamp=activeTab==="extracted"?(row.extractedAt?"提炼于 "+boardDay(row.extractedAt):"提炼时间未知"):boardDay(row.at);
         return h(MemoryResult,{key:row.sessionId,row:shown,retag:running?null:()=>extract({id:row.sessionId}),open,highlight:current?.word||"",label:title,
@@ -2076,8 +2208,10 @@ window.__ModuleLoader__.load({
       }
       return h("section",{className:"pm-board"},
         h(BoardDetails,{title:"记忆提炼",heading:"提炼详情",
-          actions:h("button",{className:"dpm-primary",disabled:running||!rows.length||!!request.busy,onClick:()=>extract({})},
-            data.incremental?"提炼全库增量":"开始全库提炼")},
+          actions:h(React.Fragment,null,
+            h("button",{onClick:()=>go("preferences")},"个人偏好"),
+            h("button",{className:"dpm-primary",disabled:running||!rows.length||!!request.busy,onClick:()=>extract({})},
+            data.incremental?"提炼全库增量":"开始全库提炼"))},
           h("div",{className:"dpm-row pm-between"},
             h("strong",null,"已提炼 ",done," / ",rows.length," 个会话"),
             last>0&&h("small",null,"上次提炼 ",new Date(last).toLocaleString("zh-CN"))),
@@ -2111,6 +2245,8 @@ window.__ModuleLoader__.load({
           " 个 · 未生成总结 ",empty.length," 个"),
         !current&&activeTab==="waiting"&&h("div",{className:"dpm-row pm-between"},
           h("small",null,"未提炼 ",waiting.length-partial-unavailable," 个 · 有新消息或未完成 ",partial," 个 · 读取失败 ",unavailable," 个"),
+          failedIds.length>0&&h("button",{disabled:running||!!request.busy||!!request.error,
+            onClick:()=>extract({queue:{ids:failedIds,project,agent,retry:true}})},"仅重试失败项（",failedIds.length,"）"),
           h("button",{className:"dpm-primary",disabled:running||!waiting.length||!!request.busy||!!request.error,
             onClick:()=>extract({queue:{ids:waiting.map(r=>r.sessionId),project,agent}})},
             "批量提炼待处理（",waiting.length,"）")),
@@ -2161,7 +2297,7 @@ window.__ModuleLoader__.load({
       }
       const done=task?task.processed+task.skipped+task.failed:0;
       const action=task?.type==="instructions"?"指令分析":"提炼";
-      const outcome=task?.type==="instructions"&&task.error&&!task.processed?"失败":task?.stopped?"已停止":"完成";
+      const outcome=task?.stopped?"已停止":task?.failed||task?.error?(task.processed?"部分完成":"失败"):"完成";
       const bar=task&&task.id!==hidden&&h("div",{className:"pm-task-progress dpm-row pm-between"},
         h("div",{role:"status"},task.running?"后台"+action+" "+done+" / "+task.total:action+outcome,
           task.running&&task.type==="instructions"&&task.batch&&
@@ -2196,9 +2332,9 @@ window.__ModuleLoader__.load({
       }
       const p=plan.value;
       return h("dialog",{className:"dpm-dialog",ref:dialog,onCancel:e=>{if(busy)e.preventDefault();},onClose:close,"aria-label":"提炼搜索摘要"},
-        h("h2",null,queue?"批量提炼待处理会话":id?"提炼此会话":"提炼搜索摘要"),
+        h("h2",null,queue?.retry?"重试失败会话":queue?"批量提炼待处理会话":id?"提炼此会话":"提炼搜索摘要"),
         queue&&h("p",null,queue.project===null?"全部项目":queue.project||"未分配项目"," · ",sources[queue.agent]?.name||"全部 Agent",
-          "。仅处理当前筛选下的全部待处理会话，包括未展开的记录。不限日期，已完成的会话会跳过。"),
+          queue.retry?"。仅重试当前筛选下失败的会话，不限日期，已完成的会话会跳过。":"。仅处理当前筛选下的全部待处理会话，包括未展开的记录。不限日期，已完成的会话会跳过。"),
         p?h("p",null,queue?null:id?"仅处理当前会话。旧摘要缺少标签时会重新发送该会话全文。":p.recent?"仅检查最近 30 天有新消息的会话。":"首次全量处理历史会话，已完成的部分将跳过。",
           "将检查 ",p.ids.length," 个会话。待提炼的原文、相关上下文和同项目标签及别名会发给 ",p.provider," / ",p.name,"，长会话可能多次调用并计费。发送前会掩码可识别的凭据，仍请核对敏感内容。"):
           h("p",null,plan.error||"正在查看会话范围…"),
@@ -2944,7 +3080,7 @@ window.__ModuleLoader__.load({
     function Workspace({ openDsh, restored }) {
       const [view, setView] = useState("home");
       const [note, output] = useState(null);
-      const sections = [[["home","首页"]],[["library","全部会话"]],[["distill","记忆提炼"]],[["instructions","我的指令"]]];
+      const sections = [[["home","首页"]],[["library","全部会话"]],[["distill","记忆提炼"]],[["preferences","个人偏好"]],[["instructions","我的指令"]]];
       const activeGroup = sections.find(group => group.some(([id]) => id===view));
       const panel = useRef(null);
       React.useLayoutEffect(() => { panel.current.scrollTop = 0; }, [view]);
@@ -3184,7 +3320,7 @@ window.__ModuleLoader__.load({
         view === "profile" && h(Profile, { version, open: openEvidence,
           project: path => { setRecapProject(path); setView("recap"); } }),
         h(Instructions,{active:view==="instructions",open:openEvidence,task,version:version+":"+task.revision}),
-        h(ExtractionBoard,{active:view==="distill",version,scanRevision:scanRevision+task.revision,running:task.running,extract:extractToSearch,open:openEvidence}),
+        h(ExtractionBoard,{active:view==="distill"||view==="preferences",preferences:view==="preferences",go:setView,version,scanRevision:scanRevision+task.revision,running:task.running,extract:extractToSearch,open:openEvidence}),
         view === "home" && (overview ? h(ContextSearch,{key:version,revision:task.revision,overview,open:openEvidence,showSources:()=>setImportSource("chatgpt")}) :
           h("p",null,library.error || "正在读取会话…")),
         view === "ask" && (overview ? h(AskHistory,{open:openEvidence,create:insights.create,returnAnswer,projects:overview.projects,browse,
@@ -3334,6 +3470,15 @@ window.__ModuleLoader__.load({
     }
 
     const css = `
+      .pm-pref,.pm-pref-card,.pm-pref-edit {display:grid;gap:12px;min-width:0}
+      .pm-pref {max-width:900px;margin:18px auto}
+      .pm-pref-card {border:1px solid var(--pm-line);border-radius:12px;padding:16px;overflow-wrap:anywhere}
+      .pm-pref-card p,.pm-pref-card h3 {margin:0;line-height:1.6}
+      .pm-pref-card strong {color:var(--pm-accent)}
+      .pm-pref summary {cursor:pointer;color:var(--pm-muted)}
+      .pm-pref-edit label {display:grid;gap:5px}
+      .pm-pref input,.pm-pref select {max-width:100%;min-width:0}
+
       .dpm {
         --pm-paper: var(--dsw-alias-bg-layer-1, Canvas);
         --pm-text: var(--dsw-alias-label-primary, CanvasText);
