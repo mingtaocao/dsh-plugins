@@ -13,12 +13,12 @@ const item = (title, scope = "") => ({ category: "rule", title, detail: "测试�
 const card = id => ({ ...item(id), id, at: "2026-01-01", evidence: [] });
 
 async function fixture(seed = {}, model, local = localCatalog([]), store) {
-  let endpoint, data;
+  let endpoint, data, writes=0;
   const tools = {};
   await install({
     storageDomain: { open({ global: { schema, initial } }) {
       data = schema.parse({ ...initial, ...seed });
-      return { global: { get: () => data, set: value => { data = schema.parse(value); } } };
+      return { global: { get: () => data, set: value => { data = schema.parse(value); writes++; } } };
     } },
     connection: { fetch: { register: config => { endpoint = config.fetch; } } },
     effect: run => run(),
@@ -36,7 +36,7 @@ async function fixture(seed = {}, model, local = localCatalog([]), store) {
     if (!result.ok) throw Error(result.error);
     return result.value;
   }
-  return { snapshot:()=>structuredClone(data), call, tools, recall: cwd => tools.personal_memory_recall.execute({ query: "测试" },
+  return { writes:()=>writes, snapshot:()=>structuredClone(data), call, tools, recall: cwd => tools.personal_memory_recall.execute({ query: "测试" },
     { agent: { session: { header: { cwd } } } }) };
 }
 
@@ -2439,4 +2439,65 @@ test("preference lifecycle through DSH preview, audit, edit, confirm, export, ar
   await change("删除");
   assert.equal((await list()).length,0);
   assert.equal(model.calls.length,3);
+});
+
+test("preference mutations read only referenced sessions and batch 100 confirmations in one atomic write",async()=>{
+  const {groupPlan}=await import("../consolidate.js");
+  const {makeCard}=await import("../preferences.js");
+  const docs=Array.from({length:501},(_,i)=>({...structuredClone(synthesisSessions[0]),id:"codex:perf-"+i,local:true}));
+  const distilled=Object.fromEntries(docs.map(doc=>[doc.id,{
+    ...distilledExample(),project:doc.project,length:doc.messages.length,digest:transcriptDigest(doc),
+    items:[{...distilledExample().items[0],id:"item",confirmed:false}]
+  }]));
+  const plan=groupPlan([{sessionId:docs[0].id,project:docs[0].project,summary:"测试",items:distilled[docs[0].id].items}]);
+  const cards=Array.from({length:102},(_,i)=>makeCard({...preferenceFields,signal:"明确声明",title:"规则 "+i,text:"执行验证"},plan.pending,[]));
+  const reads=[];
+  const model=fakeSynthesis(()=>{throw Error("must not call model");});
+  const local={
+    current:()=>({rows:docs.map(({messages,...row})=>row),scan:{active:true}}),
+    list:async()=>{throw Error("must not trigger a scan");},
+    read:async id=>{reads.push(id);return docs.find(doc=>doc.id===id);}
+  };
+  const api=await fixture({distilled,preferences:{done:[],findings:cards}},model,local);
+  const arg=f=>({id:f.id,revision:f.revision});
+  const start=performance.now();
+  const result=await api.call("preference-change",{...arg(cards[0]),action:"确认"});
+  const singleMs=performance.now()-start;
+  assert.equal(result.changed[0].status,"已确认");
+  assert.deepEqual(reads,[docs[0].id]);
+  assert.equal(api.writes(),1);
+  const items=cards.slice(1,101).map(arg);
+  await assert.rejects(api.call("preference-confirm-batch",{items:[items[0],{...items[1],revision:99}]}),/版本/);
+  assert.equal(api.writes(),1);
+  reads.length=0;
+  const batchStart=performance.now();
+  const batch=await api.call("preference-confirm-batch",{items});
+  const batchMs=performance.now()-batchStart;
+  assert.equal(batch.changed.length,100);
+  assert.ok(batch.changed.every(f=>f.status==="已确认"&&f.history.length===1&&f.revision===1));
+  assert.deepEqual(reads,[docs[0].id]);
+  assert.equal(api.writes(),2);
+  assert.equal(model.calls.length,0);
+  const last=cards.at(-1);
+  docs[0].messages[0].text="来源已修改";
+  await assert.rejects(api.call("preference-confirm-batch",{items:[arg(last)]}),/依据/);
+  assert.equal(api.writes(),2);
+  assert.equal(api.snapshot().preferences.findings.at(-1).status,"待确认");
+  console.log("preference mutation fixture: single "+singleMs.toFixed(1)+" ms, batch100 "+batchMs.toFixed(1)+" ms");
+});
+
+test("concurrent preference confirmations cannot overwrite each other",async()=>{
+  const {groupPlan}=await import("../consolidate.js");
+  const {makeCard}=await import("../preferences.js");
+  const doc={...synthesisSessions[0]};
+  const record={...distilledExample(),project:doc.project,length:doc.messages.length,digest:transcriptDigest(doc),
+    items:[{...distilledExample().items[0],id:"item",confirmed:false}]};
+  const plan=groupPlan([{sessionId:doc.id,project:doc.project,summary:record.summary,items:record.items}]);
+  const f=makeCard({...preferenceFields,signal:"明确声明",title:"测试",text:"执行验证"},plan.pending,[]);
+  const api=await fixture({sessions:[doc],distilled:{[doc.id]:record},preferences:{done:[],findings:[f]}});
+  const args={id:f.id,revision:0,action:"确认"};
+  const results=await Promise.allSettled([api.call("preference-change",args),api.call("preference-change",args)]);
+  assert.equal(results.filter(r=>r.status==="fulfilled").length,1);
+  assert.equal(api.writes(),1);
+  assert.equal(api.snapshot().preferences.findings[0].history.length,1);
 });

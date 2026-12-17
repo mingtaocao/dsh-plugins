@@ -479,3 +479,43 @@ test("tag atlas uses distinct sessions, local calendar windows, aliases and co-o
   assert.ok(Math.abs(tiles[0].w*tiles[0].hgt-10000*5/7)<1e-6);
   assert.equal(api.atlasData([],28,now).tags.length,0);
 });
+
+test("preference list selects only eligible filtered cards and submits one batch without refresh",async()=>{
+  let render, cursor=0, data, delta, refreshes=0;
+  const states=[],requests=[];
+  const react={
+    createElement:(tag,props,...children)=>({tag,props,children}),
+    useState:initial=>{
+      const i=cursor++;
+      if(!(i in states)) states[i]=initial;
+      return [states[i],next=>{states[i]=typeof next==="function"?next(states[i]):next;}];
+    },
+    Fragment:"fragment"
+  };
+  const card=(id,category="沟通习惯")=>({id,title:id,category,status:"待确认",duration:"长期",scope:"场景",
+    text:"规则",when:"开发",except:"无",signal:"明确声明",revision:0,refs:[{sessionId:"codex:1"}],history:[]});
+  data={findings:[card("A"),card("B","工作习惯"),{...card("C"),audit:{verdict:"证据不足"}},{...card("D"),status:"已确认"}]};
+  vm.runInNewContext(source.replace("    const css = ","    return Preferences; const css = "),{
+    URL,document:{baseURI:"http://localhost/"},window:{__ModuleLoader__:{load(mod){render=mod.factory(()=>react);}}},
+    fetch:async(_url,options)=>{
+      const request=JSON.parse(options.body);
+      requests.push(request);
+      return {ok:true,json:async()=>({ok:true,value:{changed:[{id:"A",status:"已确认",revision:1}],removed:[]}})};
+    }
+  });
+  const nodes=n=>Array.isArray(n)?n.flatMap(nodes):n?.children?[n,...nodes(n.children)]:[];
+  const view=()=>{cursor=0;return nodes(render({data,refresh:()=>{refreshes++;},applyPreferenceChanges:r=>{delta=r;data={findings:data.findings.map(f=>r.changed.some(c=>c.id===f.id)?{...f,...r.changed.find(c=>c.id===f.id)}:f)};}}));};
+  let tree=view();
+  assert.equal(tree.filter(n=>n.tag==="input"&&n.props.type==="checkbox").length,3);
+  tree.find(n=>n.tag==="select"&&n.props["aria-label"]==="类别").props.onChange({target:{value:"沟通习惯"}});
+  tree=view();
+  tree.find(n=>n.tag==="input"&&n.props.type==="checkbox"&&!n.props["aria-label"]).props.onChange({target:{checked:true}});
+  tree=view();
+  assert.equal(tree.find(n=>n.tag==="button"&&n.children.includes("批量确认")).props.disabled,false);
+  tree.find(n=>n.tag==="button"&&n.children.includes("批量确认")).props.onClick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(requests,[{op:"preference-confirm-batch",items:[{id:"A",revision:0}]}]);
+  assert.equal(delta.changed[0].status,"已确认");
+  assert.equal(refreshes,0);
+  assert.equal(view().some(n=>n.props?.["aria-label"]==="选择 A"),false);
+});

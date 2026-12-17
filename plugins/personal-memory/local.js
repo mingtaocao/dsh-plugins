@@ -154,6 +154,11 @@ export function localCatalog(roots = defaultRoots(), store) {
   const matchFor = id => (snapshot ?? job)?.files.get(id);
   return {
     progress,
+    // A mutation of an already displayed card must not trigger a new scan.
+    current() {
+      const data=snapshot??(job?materialize(job):null);
+      return data?{rows:data.rows,scan:progress()}:undefined;
+    },
     stamp(id) { return matchFor(id)?.file.stamp; },
     async close() { closed = true; await stop(); },
     async reset() {

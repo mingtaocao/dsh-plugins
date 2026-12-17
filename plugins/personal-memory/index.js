@@ -1,5 +1,5 @@
-import {auditPlan,auditPreferences,preferencesSchema,changePreference,guide} from "./preferences.js";
-import {reviewSchema as groupReviewSchema,pruneGroups,groupPlan,groupsSchema,runGroups} from "./consolidate.js";
+import {auditPlan,auditPreferences,preferencesSchema,changePreference,confirmPreferences,guide} from "./preferences.js";
+import {reviewSchema as groupReviewSchema,pruneGroups,groupPlan,groupsSchema,runGroups,keyFor} from "./consolidate.js";
 import { instructionReport, instructionQueue, classification, classifyInputs, instructionBatchSize } from "./instructions.js";
 import { tagVocabulary, distillationRows, recordSchema, prepareDistillation, validPrefix, distill } from "./distill.js";
 import { investigations } from "./investigation.js";
@@ -980,6 +980,55 @@ export async function install(ctx, local, store) {
     });
   }
 
+  // Mutations only need the evidence referenced by the selected cards.
+  // Resolve hashes from stored summaries, never from client-provided paths.
+  async function preferenceMutation(input,signal) {
+    const batch=input.op==="preference-confirm-batch";
+    const selected=batch?z.array(z.object({id:z.string(),revision:z.number().int(),
+      replaceRevision:z.number().int().optional()})).min(1).parse(input.items):[input];
+    const data=domain.global.get();
+    const store=data.preferences;
+    const ids=new Set(selected.map(i=>i.id));
+    const cards=(store?.findings||[]).filter(f=>ids.has(f.id));
+    if(cards.length!==selected.length||selected.some(i=>cards.find(f=>f.id===i.id)?.revision!==i.revision))
+      throw Error("偏好或版本已变化，请刷新后重试。");
+    const keys=new Set(cards.flatMap(f=>f.refs));
+    const sourceIds=new Set();
+    for(const [id,record] of Object.entries(data.distilled||{})) {
+      if(record.items.some(item=>keys.has(keyFor({sessionId:id},item)))) sourceIds.add(id);
+    }
+    // Only request catalogs for the sources involved. Use an existing local
+    // catalog without waiting for unrelated background scanning.
+    const needsNative=[...sourceIds].some(id=>id.startsWith("dsh:"));
+    const needsLocal=[...sourceIds].some(id=>/^(codex|claude-code):/.test(id));
+    const [native,snapshot]=await Promise.all([
+      needsNative?catalog(signal):[],
+      needsLocal?(local.current?.()??local.list(false,true)):{rows:[]}
+    ]);
+    const listed=[...native,...await externalRows(data,snapshot)];
+    const rows=listed.filter(row=>sourceIds.has(row.id));
+    const records=Object.fromEntries(rows.map(row=>[row.id,data.distilled[row.id]]));
+    // Force verification of the relevant transcripts; do not trust old index
+    // digests if a source has been edited since the last scan.
+    const verified=await distillationRows(rows,records,readHistory,()=>undefined,signal);
+    const visible=groupPlan(verified,{done:[],findings:cards},false).findings;
+    return write(async()=>{
+      signal.throwIfAborted();
+      const current=domain.global.get();
+      if(checksum(store??null)!==checksum(current.preferences??null)||
+        [...sourceIds].some(id=>checksum(data.distilled[id])!==checksum(current.distilled?.[id]??null)))
+        throw Error("偏好或依据已变化，请刷新后重试。");
+      const preferences=batch?confirmPreferences(current.preferences,visible,selected):
+        changePreference(current.preferences,visible,input);
+      const previous=new Map(current.preferences.findings.map(f=>[f.id,f]));
+      const changed=preferences.findings.filter(f=>f!==previous.get(f.id)).map(({refs,...f})=>({...f,related:f.related??null,audit:f.audit??null}));
+      const remaining=new Set(preferences.findings.map(f=>f.id));
+      const removed=current.preferences.findings.filter(f=>!remaining.has(f.id)).map(f=>f.id);
+      await domain.global.set({...current,preferences});
+      return {ok:true,changed,removed};
+    });
+  }
+
   ctx.effect(() => ctx.connection.fetch.register({
     path: route, methods: ["POST"], requestBody: "buffered",
     async fetch(request) {
@@ -1018,7 +1067,8 @@ export async function install(ctx, local, store) {
           const rows=[...native,...await externalRows(data,snapshot)];
           value={...instructionReport(rows,timeline.instructions(rows),input,data.instructionLabels),scan:snapshot.scan};
         }
-        else if (["distill-list","group-preview","group-run","preference-change","preference-guide","audit-preview","audit-run"].includes(op)) {
+        else if (op==="preference-change"||op==="preference-confirm-batch") value=await preferenceMutation(input,request.signal);
+        else if (["distill-list","group-preview","group-run","preference-guide","audit-preview","audit-run"].includes(op)) {
           const data=domain.global.get();
           const fast=op==="distill-list"&&input.fast===true;
           const [native,snapshot]=await Promise.all([catalog(request.signal),local.list(false,fast)]);
@@ -1051,15 +1101,6 @@ export async function install(ctx, local, store) {
                 });
               } finally {grouping=false;}
             }
-          } else if(op==="preference-change") {
-            value=await write(async()=>{
-              const current=domain.global.get();
-              if(checksum([data.distilled,data.preferences])!==checksum([current.distilled,current.preferences]))
-                throw Error("偏好已变化，请刷新后重试。");
-              const preferences=changePreference(current.preferences,plan.findings,input);
-              await domain.global.set({...current,preferences});
-              return {ok:true};
-            });
           } else if(op==="preference-guide") {
             value=guide(plan.findings,input.project,input.format);
           } else if(op!=="distill-list") {

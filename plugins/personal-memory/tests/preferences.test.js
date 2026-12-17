@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {changePreference,guide,makeCard,preferencesSchema} from "../preferences.js";
+import {changePreference,confirmPreferences,guide,makeCard,preferencesSchema} from "../preferences.js";
 import {groupPlan} from "../consolidate.js";
 
 const fields={title:"先给结论",text:"先给结论，追问时再展开。",scope:"场景",when:"群聊",except:"用户要求详细说明时",duration:"长期",category:"沟通习惯",signal:"用户纠正"};
@@ -89,4 +89,24 @@ test("Skill audit narrows temporary requirements, never grants confirmation or e
   assert.equal(result.findings[0].duration,"临时");
   assert.equal(result.findings[0].status,"待确认");
   assert.equal(result.findings[0].history[0].duration,"长期");
+});
+
+test("batch confirmation preserves replacement history and rejects conflicting or unreviewed candidates",()=>{
+  const old=update(store(make()),"确认").findings[0];
+  const a=makeCard({...fields,title:"替代规则",related:0},plan.pending,[old]);
+  const b=makeCard({...fields,title:"另一替代",related:0},plan.pending,[old]);
+  const c=make({title:"独立规则"});
+  const d=store(old,a,b,c);
+  const arg=f=>({id:f.id,revision:f.revision,replaceRevision:f.related?old.revision:undefined});
+  assert.throws(()=>confirmPreferences(d,view(d),[arg(a),arg(b)]),/同一规则/);
+  assert.throws(()=>confirmPreferences(d,view(d),[arg(a),{...arg(c),revision:98}]),/版本/);
+  assert.throws(()=>confirmPreferences(d,view(d),[arg(c),arg(c)]),/条目/);
+  assert.throws(()=>confirmPreferences(d,view(d),[{...arg(a),replaceRevision:99}]),/核对/);
+  const result=confirmPreferences(d,view(d),[arg(a),arg(c)]);
+  assert.deepEqual(result.findings.map(f=>f.status),["已替代","已确认","待确认","已确认"]);
+  assert.equal(result.findings[0].history.at(-1).status,"已确认");
+  assert.equal(d.findings[1].status,"待确认");
+  const invalid={...c,audit:{verdict:"证据不足",reason:"缺少依据",at:c.at}};
+  const bad=store(a,invalid);
+  assert.throws(()=>confirmPreferences(bad,view(bad),[{...arg(a),replaceRevision:undefined},arg(invalid)]),/核实/);
 });

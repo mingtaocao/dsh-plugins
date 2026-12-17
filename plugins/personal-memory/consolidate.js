@@ -9,7 +9,7 @@ const name=z.string().trim().min(1).max(36).nullable();
 const label=z.object({action:name,topic:name}).strict();
 export const groupsSchema=z.record(z.string(),label);
 const size=48;
-const keyFor=(row,item)=>createHash("sha256").update(JSON.stringify(
+export const keyFor=(row,item)=>createHash("sha256").update(JSON.stringify(
   [row.sessionId,item.id,item.kind,item.title,item.detail,item.action,item.refs,item.basis]
 )).digest("hex");
 

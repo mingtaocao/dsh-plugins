@@ -1824,7 +1824,20 @@ window.__ModuleLoader__.load({
       useEffect(()=>{
         if(active) load(!!job.current && job.current.revision!==scanRevision);
       },[active,version,scanRevision]);
-      return {...state,value:state.version===version?state.value:null,refresh:()=>load(true)};
+      function applyPreferenceChanges({changed,removed}) {
+        cancel();
+        fresh.current=null;
+        const updates=new Map(changed.map(f=>[f.id,f]));
+        const deleted=new Set(removed);
+        set(old=>old.version!==version||!old.value?old:{
+          ...old,busy:false,value:{...old.value,findings:old.value.findings
+            .filter(f=>!deleted.has(f.id)).map(f=>updates.has(f.id)?{...f,...updates.get(f.id)}:f)}
+        });
+        // A partial first paint or deletion needs a new background snapshot.
+        // Never make the save wait for it.
+        if(state.value?.checking||state.value?.scanning||removed.length) void load(true);
+      }
+      return {...state,value:state.version===version?state.value:null,refresh:()=>load(true),applyPreferenceChanges};
     }
 
     function chartRows(stats,projects) {
@@ -1992,12 +2005,13 @@ window.__ModuleLoader__.load({
           h(Pager,{offset:data.offset,total:data.unique,move:offset=>change({offset})})));
     }
 
-    function Preferences({data,open,refresh,running,go}) {
+    function Preferences({data,open,refresh,applyPreferenceChanges,running,go}) {
       const [busy,work]=useState(""),[notice,tell]=useState(""),[preview,review]=useState(null);
       const [bucket,switchBucket]=useState("待确认");
       const [filter,select]=useState("全部"),[category,choose]=useState("全部类别"),[draft,edit]=useState(null);
       const [project,pick]=useState(""),[format,type]=useState("USER.md"),[doc,show]=useState(null);
       const [exporting,expand]=useState(false);
+      const [selection,setSelection]=useState([]);
       const categories=["沟通习惯","工作习惯","技术偏好","审美偏好","交付标准","行为边界"];
       const scopes=["全局","场景","项目"],durations=["长期","阶段性","临时"];
       const all=[...(data.findings||[])].reverse();
@@ -2007,12 +2021,33 @@ window.__ModuleLoader__.load({
         f.audit?.verdict==="证据不足"?"证据不足":f.duration==="临时"?"仅本次":f.status;
       const list=all.filter(f=>bucketOf(f)===bucket&&isVisible(f,filter)&&(category==="全部类别"||category===f.category));
       const disabled=!!busy||running;
+      const eligible=bucket==="待确认"?list.filter(f=>f.status==="待确认"&&f.audit?.verdict!=="证据不足"):[];
+      const selected=eligible.filter(f=>selection.some(i=>i.id===f.id&&i.revision===f.revision));
+      const selectable=!disabled&&!draft&&!preview;
+      function selectionItem(f) {
+        return {id:f.id,revision:f.revision,
+          replaceRevision:all.find(o=>o.id===f.related&&o.status==="已确认")?.revision};
+      }
+      function toggle(f,checked) {
+        setSelection(old=>checked?[...old.filter(i=>i.id!==f.id),selectionItem(f)]:old.filter(i=>i.id!==f.id));
+      }
+      function bulkConfirm() {
+        const items=selected.map(f=>selection.find(i=>i.id===f.id));
+        const replacements=selected.filter(f=>all.some(o=>o.id===f.related&&o.status==="已确认"));
+        if(replacements.length&&!window.confirm("确认 "+items.length+" 条偏好，其中 "+replacements.length+" 条将替代旧规则？")) return;
+        execute("正在保存…",async()=>{
+          const result=await call("preference-confirm-batch",{items});
+          applyPreferenceChanges(result);
+          setSelection([]);
+          tell("已确认 "+items.length+" 条偏好。");
+        });
+      }
       function dropdown(label,value,values,fn) {
         return h("select",{"aria-label":label,disabled:!!draft&&["范围或期限","类别"].includes(label)&&values[0].startsWith("全部"),value,onChange:e=>fn(e.target.value)},values.map(v=>h("option",{key:v,value:v},v)));
       }
       async function execute(label,task) {
         work(label);tell("");show(null);
-        try {await task();} catch(e){tell(e.message);await refresh();} finally {work("");}
+        try {await task();} catch(e){tell(e.message);void refresh();} finally {work("");}
       }
       function audit() {
         execute("正在核对原文…",async()=>{
@@ -2046,11 +2081,12 @@ window.__ModuleLoader__.load({
       function change(f,action,other) {
         if(action==="删除"&&!window.confirm("删除这条偏好和修订历史？原始记忆会保留。")) return;
         execute("正在保存…",async()=>{
-          await call("preference-change",{id:f.id,revision:f.revision,action,
+          const result=await call("preference-change",{id:f.id,revision:f.revision,action,
             fields:action==="编辑"?draft:undefined,replaceRevision:other?.revision});
           if(action==="编辑") {switchBucket(draft.duration==="临时"?"仅本次":"待确认");choose("全部类别");select("全部");}
           edit(null);review(null);tell(action==="编辑"?"修改已保存，请重新确认。":"已"+action+"。");
-          await refresh();
+          applyPreferenceChanges(result);
+          setSelection(old=>old.filter(i=>i.id!==f.id));
         });
       }
       function download() {
@@ -2065,8 +2101,13 @@ window.__ModuleLoader__.load({
           dropdown(label,draft[k],values,v=>edit({...draft,[k]:v})):
           h("input",{value:draft[k],maxLength,onChange:e=>edit({...draft,[k]:e.target.value})}));
         return h("article",{className:"pm-pref-card",key:f.id},
-          h("div",{className:"dpm-row pm-between"},h("small",null,f.category," · ",f.scope,
-            f.scope==="项目"?" · "+projectName(f.refs[0].project):""," · ",f.duration),h("strong",null,f.status)),
+          h("div",{className:"dpm-row pm-between"},
+            h("div",{className:"dpm-row"},
+              eligible.includes(f)&&h("input",{type:"checkbox","aria-label":"选择 "+f.title,
+                disabled:!selectable,checked:selected.includes(f),onChange:e=>toggle(f,e.target.checked)}),
+              h("small",null,f.category," / ",f.scope,
+                f.scope==="项目"?" / "+projectName(f.refs[0].project):""," / ",f.duration)),
+            h("strong",null,f.status)),
           draft?.id===f.id?h("div",{className:"pm-pref-edit"},
             field("title","标题",null,60),field("text","下次怎么做",null,300),
             field("when","适用条件",null,160),field("except","例外",null,160),
@@ -2107,11 +2148,16 @@ window.__ModuleLoader__.load({
             h("button",{disabled,onClick:()=>execute("生成中…",async()=>show(await call("preference-guide",{project,format})))},"预览指南")),
           doc&&h("pre",{style:{whiteSpace:"pre-wrap"}},doc.text),doc&&h("button",{onClick:download},"下载 "+doc.name)),
         h("div",{className:"dpm-row"},["待确认","已确认","仅本次","证据不足","已归档"].map(b=>
-          h("button",{key:b,"aria-pressed":bucket===b,disabled:!!draft,onClick:()=>{switchBucket(b);choose("全部类别");select("全部");}},
+          h("button",{key:b,"aria-pressed":bucket===b,disabled:!!draft,onClick:()=>{switchBucket(b);choose("全部类别");select("全部");setSelection([]);}},
             b," ",all.filter(f=>bucketOf(f)===b).length))),
-        h("div",{className:"dpm-row"},dropdown("类别",category,["全部类别",...categories],choose),
-          dropdown("范围或期限",filter,["全部",...scopes,...durations],select),
+        h("div",{className:"dpm-row"},dropdown("类别",category,["全部类别",...categories],v=>{choose(v);setSelection([]);}),
+          dropdown("范围或期限",filter,["全部",...scopes,...durations],v=>{select(v);setSelection([]);}),
           h("small",null,list.length," 条")),
+        !!eligible.length&&h("div",{className:"dpm-row pm-between"},
+          h("label",{className:"dpm-row"},h("input",{type:"checkbox",disabled:!selectable,
+            checked:selected.length===eligible.length,onChange:e=>setSelection(e.target.checked?eligible.map(selectionItem):[])}),"全选当前列表"),
+          h("small",null,"已选 "+selected.length+" 条"),
+          h("button",{className:"dpm-primary",disabled:!selectable||!selected.length,onClick:bulkConfirm},"批量确认")),
         list.map(entry),
         !list.length&&h("p",null,all.length?"当前筛选下没有偏好。":"先从已提炼的记忆中识别偏好，逐条核对后再导出。"),
         !!data.requests?.length&&h("details",null,h("summary",null,"尚未归纳的单次要求 · ",data.requests.length),
@@ -2137,7 +2183,7 @@ window.__ModuleLoader__.load({
         for(const row of rows) if(row.summary&&(!agent||agent===row.source))
           projects.set(row.project,(projects.get(row.project)||0)+1);
         return {rows,scoped,stats,charts:chartRows(stats,projects)};
-      },[data,project,agent]);
+      },[data?.rows,project,agent]);
       const atlas=React.useMemo(()=>atlasData(snapshot?.stats.sessions||[],span),[snapshot,span]);
       const tags=atlas.tags;
       const target=topic?.kind==="tags"?tags.find(g=>g.key===topic.key):null;
@@ -2147,7 +2193,7 @@ window.__ModuleLoader__.load({
       if(!data) return h("div",{className:"dpm-row",role:"status"},request.error||"正在核对提炼记录…",
         request.error&&h("button",{onClick:refresh},"重试"));
       const {rows,scoped,stats}=snapshot;
-      if(preferences) return h(Preferences,{data,open,refresh,running,go:()=>go("distill")});
+      if(preferences) return h(Preferences,{data,open,refresh,applyPreferenceChanges:request.applyPreferenceChanges,running,go:()=>go("distill")});
       const available=data.rows.filter(r=>r.status!=="empty");
       const ignored=data.rows.length-available.length;
       const names=[...new Set(available.map(r=>r.source))].sort();
@@ -3478,6 +3524,7 @@ window.__ModuleLoader__.load({
       .pm-pref summary {cursor:pointer;color:var(--pm-muted)}
       .pm-pref-edit label {display:grid;gap:5px}
       .pm-pref input,.pm-pref select {max-width:100%;min-width:0}
+      .dpm .pm-pref input[type=checkbox] {appearance:auto;accent-color:var(--pm-accent);width:16px;height:16px;padding:0;margin:0;flex:none}
 
       .dpm {
         --pm-paper: var(--dsw-alias-bg-layer-1, Canvas);

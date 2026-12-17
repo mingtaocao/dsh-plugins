@@ -55,7 +55,10 @@ export function changePreference(store,visible,input) {
     const parsed=fields.safeParse(input.fields);
     if(!parsed.success) throw Error("请检查分类、范围及各项内容，所有字段均须填写。");
     patch={...parsed.data,status:"待确认",audit:undefined};
-  } else if(action==="确认") patch={status:"已确认"};
+  } else if(action==="确认") {
+    if(old.status!=="待确认") throw Error("仅能确认待确认偏好。");
+    patch={status:"已确认"};
+  }
   else if(action==="停用") patch={status:"已停用"};
   else if(action==="恢复") patch={status:"待确认"};
   else throw Error("未知的偏好操作。");
@@ -64,10 +67,29 @@ export function changePreference(store,visible,input) {
     throw Error("项目偏好必须有来自同一明确项目的依据。");
   const other=store.findings.find(f=>f.id===old.related);
   if(action==="确认"&&old.audit?.verdict==="证据不足") throw Error("请先编辑并核实这条偏好。");
-  if(action==="确认"&&other?.status==="已确认"&&input.replaceRevision!==other.revision)
+  if(action==="确认"&&(other?.status==="已确认"||input.replaceRevision!==undefined)&&
+    (other?.status!=="已确认"||input.replaceRevision!==other.revision))
     throw Error("请核对要替代的已确认偏好。");
   return {...store,findings:store.findings.map(f=>f.id===old.id?updated:
     action==="确认"&&f.id===old.related&&f.status==="已确认"?revise(f,{status:"已替代"}):f)};
+}
+
+// Validate a complete batch before returning any state for persistence.
+export function confirmPreferences(store,visible,inputs) {
+  const ids=new Set(inputs.map(i=>i.id));
+  if(!inputs.length||ids.size!==inputs.length) throw Error("请检查批量确认条目。");
+  const cards=new Map(store.findings.map(f=>[f.id,f]));
+  const replaced=new Set();
+  for(const input of inputs) {
+    const f=cards.get(input.id);
+    if(!f||f.status!=="待确认") throw Error("待确认偏好已变化，请刷新后重试。");
+    if(f.related&&ids.has(f.related)) throw Error("存在相互关联的偏好，请分别确认。");
+    if(cards.get(f.related)?.status==="已确认") {
+      if(replaced.has(f.related)) throw Error("多条偏好试图替代同一规则，请分别确认。");
+      replaced.add(f.related);
+    }
+  }
+  return inputs.reduce((next,input)=>changePreference(next,visible,{...input,action:"确认"}),store);
 }
 
 export function guide(visible,project,format) {
